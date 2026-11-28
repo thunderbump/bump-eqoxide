@@ -210,7 +210,7 @@ This is the complete list. A PR that adds a code adds it here.
 | Precondition at dispatch or claim | `entity_not_received`, `entity_out_of_range`, `entity_dead`, `entity_not_lootable`, `quantity_exceeds_stack`, `no_live_npc_target_in_range`, `item_not_in_slot`, `catalog_slot_not_received`, `merchant_closed`, `inventory_revision_required_or_stale`, `merchant_revision_required_or_stale`, `transaction_outcome_unknown_relog_required`, `stand_before_moving`, `not_grounded`, `in_water`, `not_in_zone_line`, `region_data_unavailable` |
 | After the claim | `partial_send`, `no_server_receipt_in_protocol`, `no_server_evidence_within_window`, `tracking_lost` |
 | Fences | `not_ready`, `zone_epoch_changed`, `dead` |
-| Server rejections, per registry row | `sell_vetoed`, `zone_change_rejected` (`SendZoneError`), `server_refused` (an awaited merchant open or buy the server refused; prose in `detail`) |
+| Server rejections, per registry row | `sell_vetoed`, `zone_change_rejected` (`SendZoneError`), `server_refused` (an awaited merchant open or buy, or a loot, that the server refused; prose in `detail`) |
 
 `entity_dead` (a `target` or `merchant_open` on a received dead entity), `entity_not_lootable`
 (`loot` on a living entity or a player corpse) and `quantity_exceeds_stack` (`sell` above the
