@@ -924,3 +924,162 @@ async fn a_v1_off_over_a_queued_v2_attack_supersedes_it() {
     session.assert_packets("attack", &[]).await;
     assert_eq!(attack_rows(&session.packets("").await).len(), 1, "the off");
 }
+
+/// Coordination's lease requirement 1: a renewal while attack is on extends the lease and puts
+/// nothing on the wire. Its receipt names the attack that turned attack on.
+#[tokio::test]
+async fn an_attack_renewal_sends_nothing() {
+    let mut session = Session::new().await;
+    session.dispatch("attack", json!({"kind":"attack","lease_ms":1000})).await;
+    session.drain();
+    session.dispatch("renew", json!({"kind":"attack","lease_ms":1000})).await;
+    session.drain();
+    session.assert_packets("attack", &[OP_AUTO_ATTACK]).await;
+    session.assert_packets("renew", &[]).await;
+    assert_eq!(attack_rows(&session.packets("").await).len(), 1, "one on, for the off-to-on transition");
+    let receipt = session.host.control.command("renew").unwrap();
+    assert_eq!(receipt.status, Status::AppliedLocal);
+    assert_eq!(receipt.evidence,
+        Some(json!({"kind":"lease_extended","extends":"attack","lease_ms":1000})), "{receipt:?}");
+}
+
+/// Coordination's lease requirement 2: while attack is on, a renewal is admitted with no target,
+/// so a script can hold attack across a target's death. Starting attack still needs one.
+#[tokio::test]
+async fn an_attack_renewal_needs_no_target_while_on() {
+    let mut session = Session::new().await;
+    session.dispatch("attack", json!({"kind":"attack","lease_ms":1000})).await;
+    session.drain();
+    session.gs.target_id = None;
+    session.dispatch("renew", json!({"kind":"attack","lease_ms":1000})).await;
+    assert_eq!(session.host.control.command("renew").unwrap().status, Status::AppliedLocal);
+    session.drain();
+    session.assert_packets("renew", &[]).await;
+
+    let mut off = Session::new().await;
+    off.gs.target_id = None;
+    off.dispatch("start", json!({"kind":"attack","lease_ms":1000})).await;
+    assert_eq!(off.host.control.command("start").unwrap().status, Status::Refused,
+        "starting attack from off still requires a live NPC target");
+}
+
+/// Coordination's lease requirement 3: the lease stays the safety stop. A renewal moves its end,
+/// and at that end `OP_AutoAttack 0` is still sent, once.
+#[tokio::test]
+async fn a_renewed_lease_still_expires_with_attack_off() {
+    let mut session = Session::new().await;
+    let floor = floor();
+    session.gs.world.zone_name = "synthetic".into();
+    let start = Instant::now();
+    session.dispatch("attack", json!({"kind":"attack","lease_ms":200})).await;
+    session.drain();
+    let first_end = session.host.attack_until.unwrap();
+    session.dispatch("renew", json!({"kind":"attack","lease_ms":5000})).await;
+    let renewed_end = session.host.attack_until.unwrap();
+    assert!(renewed_end > first_end, "the renewal moves the lease end");
+    session.host.step(&session.gs, Some(&floor), true, first_end + Duration::from_millis(1), 0.02);
+    session.drain();
+    assert_eq!(attack_rows(&session.packets("").await).len(), 1, "no off at the old end");
+    session.host.step(&session.gs, Some(&floor), true, renewed_end + Duration::from_millis(1), 0.02);
+    session.drain();
+    let rows = attack_rows(&session.packets("raw=1").await);
+    assert_eq!(rows.len(), 2, "one off at the renewed end: {rows:?}");
+    assert_eq!(rows[1]["payload_hex"], "00000000");
+    assert!(renewed_end <= start + Duration::from_millis(5100), "5000 ms maximum lease");
+}
+
+/// Attack with an off already queued (a halt) is about to be off: a new `attack` is not a renewal,
+/// so it does not report a lease on an attack that is being stopped.
+#[tokio::test]
+async fn an_attack_with_an_off_queued_is_not_a_renewal() {
+    let mut session = Session::new().await;
+    session.dispatch("attack", json!({"kind":"attack","lease_ms":1000})).await;
+    session.drain();
+    session.host.halt("not_ready", None);
+    session.dispatch("again", json!({"kind":"attack","lease_ms":1000})).await;
+    let receipt = session.host.control.command("again").unwrap();
+    assert_ne!(receipt.evidence.as_ref().map(|e| e["kind"].clone()), Some(json!("lease_extended")),
+        "{receipt:?}");
+}
+
+/// Round-1 review of PR #9: once attack is off at the network owner, a new `attack` starts it
+/// again and sends `OP_AutoAttack 1`. The host's lease and a stale snapshot can no longer say "on".
+#[tokio::test]
+async fn an_attack_after_attack_went_off_starts_it_again() {
+    // Lease expiry, its off drained, then a fresh attack with the host still holding the old
+    // snapshot.
+    let mut session = Session::new().await;
+    let floor = floor();
+    session.gs.world.zone_name = "synthetic".into();
+    session.dispatch("attack", json!({"kind":"attack","lease_ms":200})).await;
+    session.drain();
+    let stale = session.gs.clone();
+    let end = session.host.attack_until.unwrap();
+    session.host.step(&session.gs, Some(&floor), true, end + Duration::from_millis(1), 0.02);
+    session.drain();
+    session.admit("again", json!({"kind":"attack","lease_ms":1000})).await;
+    for command in session.host.control.drain_actions() {
+        session.host.dispatch(command, &stale, true, Instant::now()).await;
+    }
+    session.drain();
+    session.assert_packets("again", &[OP_AUTO_ATTACK]).await;
+
+    // A v1 or UI off, sent, then an attack.
+    let mut v1 = Session::new().await;
+    v1.dispatch("attack", json!({"kind":"attack","lease_ms":1000})).await;
+    v1.drain();
+    assert!(v1.host.command.request_attack(false));
+    v1.drain();
+    v1.dispatch("again", json!({"kind":"attack","lease_ms":1000})).await;
+    v1.drain();
+    v1.assert_packets("again", &[OP_AUTO_ATTACK]).await;
+
+    // A v1 off that superseded a queued attack whose on was never sent, then an attack.
+    let mut superseded = Session::new().await;
+    superseded.dispatch("attack", json!({"kind":"attack","lease_ms":1000})).await;
+    assert!(superseded.host.command.request_attack(false));
+    superseded.drain();
+    superseded.dispatch("again", json!({"kind":"attack","lease_ms":1000})).await;
+    superseded.drain();
+    superseded.assert_packets("again", &[OP_AUTO_ATTACK]).await;
+}
+
+/// A second `attack` behind an on that is queued but not yet sent is not a renewal of it.
+#[tokio::test]
+async fn an_attack_behind_a_queued_on_is_not_a_renewal() {
+    let mut session = Session::new().await;
+    session.dispatch("attack", json!({"kind":"attack","lease_ms":1000})).await;
+    session.dispatch("second", json!({"kind":"attack","lease_ms":1000})).await;
+    let receipt = session.host.control.command("second").unwrap();
+    assert_ne!(receipt.status, Status::AppliedLocal, "{receipt:?}");
+}
+
+/// Attack turned on by a v1 or UI toggle has no v2 command: a renewal names `extends: null`, and
+/// from then on the lease owns it, so expiry turns it off.
+#[tokio::test]
+async fn a_renewal_of_a_v1_attack_names_no_origin() {
+    let mut session = Session::new().await;
+    assert!(session.host.command.request_attack(true));
+    session.drain();
+    session.gs.target_id = None;
+    session.dispatch("renew", json!({"kind":"attack","lease_ms":1000})).await;
+    let receipt = session.host.control.command("renew").unwrap();
+    assert_eq!(receipt.evidence, Some(json!({"kind":"lease_extended","extends":null,"lease_ms":1000})));
+}
+
+/// The new zone's server starts with attack off, so the first `attack` there starts attack and
+/// sends `OP_AutoAttack 1`; it is not a renewal of the departed zone's attack.
+#[tokio::test]
+async fn the_first_attack_in_a_new_zone_starts_attack() {
+    let mut session = Session::new().await;
+    session.dispatch("attack", json!({"kind":"attack","lease_ms":1000})).await;
+    session.drain();
+    session.gs.zone_epoch += 1;
+    session.drain();
+    session.host.epoch = session.gs.zone_epoch;
+    session.host.control.publish_state(session.host.epoch, json!({})).unwrap();
+    session.host.control.set_ready(true);
+    session.dispatch("again", json!({"kind":"attack","lease_ms":1000})).await;
+    session.drain();
+    session.assert_packets("again", &[OP_AUTO_ATTACK]).await;
+}

@@ -100,7 +100,7 @@ A command ID is never reusable in a session, including an ID refused at admissio
 Do not retry an uncertain transaction under a new ID.
 
 The CPU owner expires movement after 1–2000ms and attack after a 1–5000ms lease independently of
-caller silence. A new `attack` command renews the lease. Movement uses the shared 35 units/sec
+caller silence. A new `attack` while attack is on renews the lease: it sends nothing (`OP_AutoAttack 1` goes out only when attack turns on), needs no target, and its receipt is `applied_local` with evidence `{"kind":"lease_extended","extends":<the attack that turned it on>,"lease_ms":N}`. "On" is the network owner's record of its last attack request: an `attack` behind an off or an on still queued is not a renewal. A renewal sets the lease to end `lease_ms` from now, so it can also shorten it. `extends` is null when attack was turned on by a v1 or UI toggle; from then on the lease owns that attack. The lease stays the safety stop: when it ends, `OP_AutoAttack 0` is sent. Movement uses the shared 35 units/sec
 intent and real collision; a local result does not prove the server accepted the resulting position.
 Stop, attack-off, death, connection loss, shutdown and a new zone entry stop applicable control.
 `stop` stops movement; use `attack_off` separately to stop attacking.
@@ -129,7 +129,7 @@ Attack-off on the wire.
 | `move_for` | `east`, `north` in [-1,1], `duration_ms` 1–2000; normalized direction, stand first |
 | `stop` | none; priority movement stop |
 | `target` | `entity_id` from the current received roster |
-| `attack` | `lease_ms` 1–5000; live received NPC target within 30 units |
+| `attack` | `lease_ms` 1–5000; turning attack on needs a live received NPC target within 30 units; a renewal while on needs none |
 | `attack_off` | none; priority attack stop; always sends its own `OP_AutoAttack 0` while its zone lasts |
 | `loot` | `entity_id` of a received dead NPC within 20 units; ordinary loot protocol |
 | `sit`, `stand` | none; sit stops movement and attack (attack-off only if attack is on) |

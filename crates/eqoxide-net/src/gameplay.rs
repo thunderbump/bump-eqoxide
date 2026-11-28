@@ -659,6 +659,7 @@ pub async fn run_gameplay_phase(
                         merchant:            action_loop.merchant_shared(),
                         task_offers:         action_loop.task_offers_shared(),
                         world:               action_loop.world_slots(),
+                        command:             Some(action_loop.command_state()),
                     },
                     ZONE_ENTRY_HANDSHAKE_DEADLINE,
                 ).await;
@@ -713,6 +714,7 @@ pub async fn run_gameplay_phase(
                             merchant:            action_loop.merchant_shared(),
                             task_offers:         action_loop.task_offers_shared(),
                             world:               action_loop.world_slots(),
+                            command:             Some(action_loop.command_state()),
                         },
                         ZONE_ENTRY_HANDSHAKE_DEADLINE,
                     ).await;
@@ -1008,6 +1010,9 @@ struct ZoneEntryHandles<'a> {
     merchant:            &'a eqoxide_ipc::MerchantShared,
     task_offers:         &'a eqoxide_ipc::TaskOffersShared,
     world:               &'a eqoxide_ipc::WorldSlots,
+    /// The attack slot's owner: zone entry resets its record of attack to off, as the new zone's
+    /// server starts with attack off. `None` only in tests that have no command state.
+    command:             Option<&'a eqoxide_command::CommandState>,
 }
 
 /// Drives the OP_ZoneEntry → OP_NewZone → OP_Weather → OP_SendExpZonein handshake after connecting to
@@ -1057,6 +1062,7 @@ async fn run_zone_entry_handshake(
 ) -> bool {
     let ZoneEntryHandles {
         net_health, game_state_snapshot, controller, doors, dialogue, merchant, task_offers, world,
+        command,
     } = handles;
     // Purge the previous zone's spawns/doors now, before OP_ReqClientSpawn asks for the new zone's
     // stream, and re-arm the once-per-zone-in OP_NewZone apply so the repeat OP_NewZone this
@@ -1067,6 +1073,11 @@ async fn run_zone_entry_handshake(
     // controller view's disclosures into `gs` unconditionally and would put the departed zone's
     // hold straight back. This clears the view too. See that method's doc.
     controller.begin_zone_in(gs);
+    // In the same step as the epoch change: a renewal must not extend the departed zone's attack
+    // while the handshake runs and no gameplay drain has reset it yet.
+    if let Some(command) = command {
+        command.attack_wire_reset();
+    }
 
     // ...and the PUBLISHED half of the door purge (#934 review B1, #891). `begin_zone_in` empties
     // `gs.world.doors`. Before #937 the shared roster mirrored from it was republished only by
@@ -1947,6 +1958,7 @@ mod zone_entry_handshake_publish_tests {
         merchant:    eqoxide_ipc::MerchantShared,
         task_offers: eqoxide_ipc::TaskOffersShared,
         world:       eqoxide_ipc::WorldSlots,
+        command:     eqoxide_command::CommandState,
     }
 
     impl HandleFixture {
@@ -1964,6 +1976,7 @@ mod zone_entry_handshake_publish_tests {
                 merchant:    &self.merchant,
                 task_offers: &self.task_offers,
                 world:       &self.world,
+                command:     Some(&self.command),
             }
         }
     }
@@ -1983,6 +1996,29 @@ mod zone_entry_handshake_publish_tests {
     /// loop and the count climbs above 1 → this goes RED. (A retransmit of the SAME unacked datagram by
     /// `poll_resend` is fine and is not counted here — `sent_app_packets` reports distinct tracked
     /// sends; a genuine app-level re-send uses a NEW sequence and would appear as a 2nd entry.)
+    /// PR #9 round 2: the new zone's server starts with attack off, so zone entry clears the
+    /// network owner's record of attack in the same step as the epoch change, before any gameplay
+    /// drain. Otherwise a renewal during the handshake extends the departed zone's attack.
+    /// MUTATION CHECK: drop the `attack_wire_reset` call in `run_zone_entry_handshake` → RED.
+    #[tokio::test]
+    async fn zone_entry_clears_attack_before_any_drain() {
+        let (mut stream, _unused_rx) = test_stream(0, 0).await;
+        let (_tx, mut net_rx) = tokio::sync::mpsc::unbounded_channel::<AppPacket>();
+        let (mut gs, snapshot, health) = fresh_gs_snapshot();
+        let fx = HandleFixture::default();
+        assert!(fx.command.request_attack(true));
+        fx.command.take_attack_request(None).unwrap();
+        assert!(matches!(fx.command.start_or_renew_attack(false), eqoxide_command::AttackStart::Renewed(_)),
+            "premise: attack is on before the zone change");
+        let _ = run_zone_entry_handshake(
+            &mut stream, &mut net_rx, &mut gs, "Tester",
+            fx.handles(&health, &snapshot),
+            Duration::from_millis(50),
+        ).await;
+        assert_eq!(fx.command.start_or_renew_attack(false), eqoxide_command::AttackStart::NoTarget,
+            "after zone entry attack is off: a new attack must start it, not renew the old zone's");
+    }
+
     #[tokio::test]
     async fn never_sends_a_second_zone_entry_on_a_single_session() {
         let (mut stream, _unused_rx) = test_stream(0, 0).await;

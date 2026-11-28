@@ -27,6 +27,15 @@ fn drain_stale(offs: &mut Vec<ExplicitAttackOff>, current: u64) -> Vec<ExplicitA
     stale
 }
 
+/// See [`CommandState::start_or_renew_attack`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum AttackStart {
+    Renewed(Option<std::sync::Arc<str>>),
+    MailboxBusy,
+    NoTarget,
+    Queued,
+}
+
 /// One drained attack request; see [`CommandState::take_attack_request`].
 #[derive(Debug)]
 pub struct AttackDrain {
@@ -115,6 +124,44 @@ impl CommandState {
         });
     }
 
+    /// A headless `attack`, decided in one step under the attack slot's lock (design A2.4):
+    /// - `Renewed(origin)`: the network owner's last attack request left attack on and nothing is
+    ///   queued behind it. Nothing is queued or sent; `origin` is the command that turned attack
+    ///   on (`None` for a v1 or UI toggle).
+    /// - `MailboxBusy`: a request is already queued (an off about to stop attack, or an on not
+    ///   yet taken).
+    /// - `NoTarget`: attack would have to start, and `can_start` (a live NPC target in range) is
+    ///   false.
+    /// - `Queued`: the on is queued, attributed through the caller's tracker context.
+    ///
+    /// One step, so an on taken by the network owner between a check and an enqueue can never
+    /// let a second on through.
+    pub fn start_or_renew_attack(&self, can_start: bool) -> AttackStart {
+        let key = std::sync::Arc::as_ptr(&self.combat.attack) as usize;
+        let mut slot = self.combat.attack.lock().unwrap();
+        {
+            let wire = self.combat.attack_wire.lock().unwrap();
+            if slot.is_none() && wire.on {
+                return AttackStart::Renewed(wire.origin.clone());
+            }
+        }
+        if slot.is_some() {
+            return AttackStart::MailboxBusy;
+        }
+        if !can_start {
+            return AttackStart::NoTarget;
+        }
+        *slot = Some(true);
+        self.actions.accept(key, false, Action::CombatAttack);
+        AttackStart::Queued
+    }
+
+    /// The network owner's zone change: the new zone's server starts with attack off.
+    pub fn attack_wire_reset(&self) {
+        let _slot = self.combat.attack.lock().unwrap();
+        *self.combat.attack_wire.lock().unwrap() = Default::default();
+    }
+
     /// Consider a spawn (POST /v1/combat/consider, the Consider button) — con color/faction reply.
     pub fn request_consider(&self, spawn_id: u32) -> bool {
         self.enqueue(&self.combat.consider, spawn_id, false, Action::CombatConsider)
@@ -197,6 +244,12 @@ impl CommandState {
             Ok(command) => command,
             Err(()) if !explicit.is_empty() => None,
             Err(()) => return None,
+        };
+        // Whatever the network owner then sends, this request decides the state: an on turns
+        // attack on, owned by its command; any off leaves it off.
+        *self.combat.attack_wire.lock().unwrap() = eqoxide_ipc::AttackWire {
+            on,
+            origin: if on { command.clone() } else { None },
         };
         Some(AttackDrain { on, command, explicit })
     }
@@ -309,5 +362,26 @@ mod tests {
         assert_eq!(cs.take_target(), None);
         assert_eq!(cs.take_attack(), None);
         assert!(cs.take_cast().is_none())
+    }
+
+    /// PR #9 round 2: renewal and enqueue are one decision. An on queued and then taken by the
+    /// network owner makes the next attack a renewal; it can never queue a second on.
+    #[test]
+    fn start_or_renew_never_queues_a_second_on() {
+        let cs = CommandState::default();
+        assert_eq!(cs.start_or_renew_attack(true), super::AttackStart::Queued);
+        assert_eq!(cs.start_or_renew_attack(true), super::AttackStart::MailboxBusy,
+            "an on queued and not yet taken: not a renewal, and no second on");
+        let drained = cs.take_attack_request(None).unwrap();
+        assert!(drained.on);
+        assert_eq!(cs.start_or_renew_attack(true), super::AttackStart::Renewed(None),
+            "taken: attack is on, so this is a renewal and nothing is queued");
+        assert!(cs.take_attack_request(None).is_none(), "no second on in the slot");
+        cs.overwrite_attack_off(None);
+        assert_eq!(cs.start_or_renew_attack(true), super::AttackStart::MailboxBusy,
+            "an off queued: not a renewal");
+        cs.take_attack_request(None).unwrap();
+        assert_eq!(cs.start_or_renew_attack(false), super::AttackStart::NoTarget,
+            "off, and no target to start with");
     }
 }

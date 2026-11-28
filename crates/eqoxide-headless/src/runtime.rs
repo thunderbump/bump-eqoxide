@@ -579,6 +579,7 @@ impl Host {
                 let context = tracker
                     .begin_for_zone("headless_command", self.epoch)
                     .with_packet_command(&id);
+                let mut renewed: Option<(Option<Arc<str>>, u64)> = None;
                 let accepted = context
                     .scope(async {
                         match operation {
@@ -591,22 +592,28 @@ impl Host {
                                 observed_entity(gs, me, entity_id as u32, 500.0)
                                     && self.command.request_target(entity_id as u32)
                             }
+                            // Design A2.4 and coordination's lease rule (2026-11-27): a new
+                            // `attack` while attack is on is a renewal. It extends the lease and
+                            // nothing else: `OP_AutoAttack 1` goes out only on the off-to-on
+                            // transition, and no target is needed. Starting needs a live NPC
+                            // target in range. "On" is the network owner's own record, decided
+                            // with the enqueue in one step under the slot lock.
                             Operation::Attack { lease_ms } => {
-                                if gs
+                                let can_start = gs
                                     .target_id
                                     .and_then(|id| gs.world.entities.get(&id))
-                                    .is_none_or(|e| {
-                                        e.dead || !e.is_npc || !within(me, e, 30.0)
-                                    })
-                                {
-                                    false
-                                } else {
-                                    let accepted = self.command.request_attack(true);
-                                    if accepted {
+                                    .is_some_and(|e| !e.dead && e.is_npc && within(me, e, 30.0));
+                                match self.command.start_or_renew_attack(can_start) {
+                                    eqoxide_command::AttackStart::Queued => {
                                         self.attack_until =
                                             Some(now + Duration::from_millis(lease_ms));
+                                        true
                                     }
-                                    accepted
+                                    eqoxide_command::AttackStart::Renewed(origin) => {
+                                        renewed = Some((origin, lease_ms));
+                                        false
+                                    }
+                                    _ => false,
                                 }
                             }
                             Operation::Sit => {
@@ -669,6 +676,16 @@ impl Host {
                         }
                     })
                     .await;
+                if let Some((origin, lease_ms)) = renewed {
+                    tracker.discard(context.id());
+                    self.attack_until = Some(now + Duration::from_millis(lease_ms));
+                    self.outcome(&id, Status::AppliedLocal, None, Some(json!({
+                        "kind": "lease_extended",
+                        "extends": origin.as_deref(),
+                        "lease_ms": lease_ms,
+                    })));
+                    return;
+                }
                 if accepted && context.accepted() {
                     if transaction {
                         self.transaction_uncertain.store(true, Ordering::Release);

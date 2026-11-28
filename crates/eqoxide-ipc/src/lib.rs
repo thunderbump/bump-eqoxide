@@ -2057,6 +2057,13 @@ pub struct ExplicitAttackOff {
     pub zone_epoch: Option<u64>,
 }
 
+/// See [`CombatSlots::attack_wire`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AttackWire {
+    pub on: bool,
+    pub origin: Option<Arc<str>>,
+}
+
 /// The end of one attributed explicit attack-off.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttackOffSettled {
@@ -2088,6 +2095,11 @@ pub struct CombatSlots {
     /// How each attributed explicit off ended, for the host to publish as its receipt: sent, or
     /// dropped because its zone ended first. Lock order: `attack`, then this.
     pub attack_off_settled: Arc<Mutex<Vec<AttackOffSettled>>>,
+    /// What the network owner has made of the attack slot: whether its last attack request left
+    /// attack on, and which v2 command turned it on (`None` for a v1 or UI toggle). Written under
+    /// the `attack` lock when the request is taken, so a reader holding that lock sees it agree
+    /// with the slot. Lock order: `attack`, then this.
+    pub attack_wire: Arc<Mutex<AttackWire>>,
     pub cast:     CastReq,
     /// The honest awaited-cast slot (A3 Migration 3, #448) — sibling of `cast`. See [`CastAwaitReq`].
     pub cast_await: CastAwaitReq,
