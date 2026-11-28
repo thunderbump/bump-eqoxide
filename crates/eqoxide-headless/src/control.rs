@@ -731,7 +731,13 @@ impl Control {
             Some("not_ready".to_owned())
         } else if !safety
             && journal.live.iter().any(|live| {
-                journal.entries.get(live).is_some_and(|e| !e.is_priority() && e.receipt.status.busy())
+                journal.entries.get(live).is_some_and(|e| {
+                    // A2.4: an `attack` never blocks another `attack`; the later one is a lease
+                    // renewal, admitted while the attack that turned attack on is still live.
+                    let renewal = matches!(request.operation, Operation::Attack { .. })
+                        && e.request.as_ref().is_some_and(|r| matches!(r.operation, Operation::Attack { .. }));
+                    !e.is_priority() && e.receipt.status.busy() && !renewal
+                })
             })
         {
             Some("busy".to_owned())

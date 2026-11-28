@@ -115,6 +115,11 @@ impl CommandState {
         });
     }
 
+    /// Whether an off is waiting in the attack slot for the network owner.
+    pub fn attack_off_queued(&self) -> bool {
+        *self.combat.attack.lock().unwrap() == Some(false)
+    }
+
     /// Consider a spawn (POST /v1/combat/consider, the Consider button) — con color/faction reply.
     pub fn request_consider(&self, spawn_id: u32) -> bool {
         self.enqueue(&self.combat.consider, spawn_id, false, Action::CombatConsider)

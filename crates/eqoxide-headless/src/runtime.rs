@@ -120,6 +120,8 @@ struct Host {
     motion: Option<Motion>,
     ending_motion: Option<Arc<str>>,
     attack_until: Option<Instant>,
+    /// The `attack` that turned auto-attack on, named by a renewal's `extends` (design A2.4).
+    attack_origin: Option<String>,
     action_ids: HashMap<u64, (String, bool)>,
     transaction_uncertain: Arc<AtomicBool>,
     inventory_revision: u64,
@@ -204,6 +206,12 @@ impl Host {
             }
         }
     }
+    /// Attack is on, as far as a renewal is concerned: this host holds a lease, or the network
+    /// owner last sent an on (`gs.auto_attack`, which also covers a v1 or UI toggle). An off already
+    /// queued means it is about to be off, so a new `attack` then turns it on again instead.
+    fn attack_is_on(&self, gs: &GameState) -> bool {
+        (self.attack_until.is_some() || gs.auto_attack) && !self.command.attack_off_queued()
+    }
     fn outcome(&self, id: &str, status: Status, reason: Option<&str>, evidence: Option<Value>) {
         let _ = self
             .control
@@ -222,6 +230,7 @@ impl Host {
                 .publish_event(json!({"kind":"motion_stopped","id":motion.id.as_ref(),"reason":reason}));
         }
         self.attack_until = None;
+        self.attack_origin = None;
         // LAST-WINS: safety off must replace an attack still waiting in the net mailbox.
         self.command.overwrite_attack_off(command);
     }
@@ -245,6 +254,7 @@ impl Host {
         }
         if self.attack_until.is_some_and(|until| now >= until) {
             self.attack_until = None;
+            self.attack_origin = None;
             self.command.overwrite_attack_off(None); // LAST-WINS: lease expiry
             self.control
                 .publish_event(json!({"kind":"attack_lease_expired"}));
@@ -499,8 +509,21 @@ impl Host {
                     Some(json!({"kind":"controller_stopped"})),
                 );
             }
+            // A renewal while attack is on (design A2.4, coordination 2026-11-27): it extends the
+            // lease and nothing else. `OP_AutoAttack 1` goes out only on the off-to-on transition,
+            // and no target is needed, so a script can hold attack across a target's respawn.
+            // The lease stays the safety stop: its expiry still sends `OP_AutoAttack 0`.
+            Operation::Attack { lease_ms } if self.attack_is_on(gs) => {
+                self.attack_until = Some(now + Duration::from_millis(lease_ms));
+                self.outcome(&id, Status::AppliedLocal, None, Some(json!({
+                    "kind": "lease_extended",
+                    "extends": self.attack_origin,
+                    "lease_ms": lease_ms,
+                })));
+            }
             Operation::AttackOff => {
                 self.attack_until = None;
+                self.attack_origin = None;
                 // LAST-WINS, always sent in its zone: explicit safety request. The receipt stays
                 // `accepted` until the network owner settles it (`settle_attack_offs`).
                 self.command.force_attack_off(Some(&id), Some(self.epoch));
@@ -605,6 +628,7 @@ impl Host {
                                     if accepted {
                                         self.attack_until =
                                             Some(now + Duration::from_millis(lease_ms));
+                                        self.attack_origin = Some(id.clone());
                                     }
                                     accepted
                                 }
@@ -616,6 +640,7 @@ impl Host {
                                         self.ending_motion = Some(motion.id);
                                     }
                                     self.attack_until = None;
+                                    self.attack_origin = None;
                                 }
                                 accepted
                             }
@@ -1069,6 +1094,7 @@ pub async fn run(profile: Profile) -> Result<(), String> {
         motion: None,
         ending_motion: None,
         attack_until: None,
+        attack_origin: None,
         action_ids: HashMap::new(),
         transaction_uncertain: Arc::new(AtomicBool::new(false)),
         inventory_revision: 0,
@@ -1229,6 +1255,7 @@ mod tests {
             motion: None,
             ending_motion: None,
             attack_until: None,
+            attack_origin: None,
             action_ids: HashMap::new(),
             transaction_uncertain: Arc::new(AtomicBool::new(false)),
             inventory_revision: 0,
@@ -1589,6 +1616,7 @@ mod transaction_admission_tests {
             motion: None,
             ending_motion: None,
             attack_until: None,
+            attack_origin: None,
             action_ids: HashMap::new(),
             transaction_uncertain: Arc::new(AtomicBool::new(false)),
             inventory_revision: 0,

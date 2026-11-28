@@ -352,6 +352,15 @@ async fn scripted_session(resume: Resume) {
     s.put("attack", json!({"kind":"attack","lease_ms":200})).await;
     s.ticks(3).await;
     assert_eq!(exact(&s.phase("attack on")), expect(&[("OP_AUTO_ATTACK on (attack)", 1)]));
+    // Renewals while on send nothing, with or without a target (central-6ly1.7 lease change).
+    s.put("renew", json!({"kind":"attack","lease_ms":200})).await;
+    s.ticks(2).await;
+    assert_eq!(exact(&s.phase("renewal")), expect(&[]));
+    s.gs.target_id = None;
+    s.put("renew-untargeted", json!({"kind":"attack","lease_ms":200})).await;
+    s.ticks(2).await;
+    assert_eq!(exact(&s.phase("renewal without target")), expect(&[]));
+    s.gs.target_id = Some(7);
     s.ticks(15).await;
     assert_eq!(exact(&s.phase("lease expiry")), expect(&[(OFF, 1)]), "expiry sends attack-off once");
     s.ticks(5).await;
