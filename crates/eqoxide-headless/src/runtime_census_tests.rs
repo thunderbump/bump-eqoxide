@@ -131,14 +131,20 @@ impl Census {
         self.host.drain_completions();
         let link = || Link { tick_age: 0, inbound_age: 0, link_age: 0, dropped: false };
         let shutdown = self.shutdown;
+        let shutdown_reads = std::cell::Cell::new(0);
+        let observe_shutdown = || {
+            shutdown_reads.set(shutdown_reads.get() + 1);
+            shutdown
+        };
         let ready = self
             .host
             .frame(
-                &snapshot, &mut self.frame, &self.terminal, &|| shutdown, &link, now, TICK.as_secs_f32(),
+                &snapshot, &mut self.frame, &self.terminal, &observe_shutdown, &link, now, TICK.as_secs_f32(),
                 self.started, &self.collision,
                 &mut |_| Ok((Arc::new(floor()), json!({"status":"loaded"}))),
             )
             .unwrap();
+        assert_eq!(shutdown_reads.get(), 1);
         self.ready = ready;
         for command in self.host.control.drain_actions() {
             self.host.dispatch(command, &snapshot, ready, now).await;
@@ -482,8 +488,14 @@ async fn a_zone_end_before_the_session_end_keeps_its_reason() {
 async fn shutdown_closes_admission() {
     let mut s = Census::new(Resume::AfterGeometry).await;
     s.enter_zone("qeynos2").await;
+    s.net_running = false;
+    s.put("queued", json!({"kind":"attack_off"})).await;
+    s.tick().await;
+    assert_eq!(s.host.control.command("queued").unwrap().status, Status::Accepted);
     s.shutdown = true;
     s.tick().await;
+    let queued = s.host.control.command("queued").unwrap();
+    assert_eq!((queued.status, queued.reason.as_deref()), (Status::Refused, Some("not_ready")));
     s.put_any("late", json!({"kind":"attack_off"})).await;
     let receipt = s.host.control.command("late").unwrap();
     assert_eq!((receipt.status, receipt.reason.as_deref()), (Status::Refused, Some("not_ready")), "{receipt:?}");

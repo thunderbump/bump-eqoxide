@@ -117,7 +117,7 @@ mod tests {
         blob[26..28].copy_from_slice(&slot.to_le_bytes());
         let mut p = 0x66u32.to_le_bytes().to_vec();
         p.extend(blob);
-        AppPacket {
+        AppPacket { trace_n: None,
             opcode: OP_ITEM_PACKET,
             payload: p,
         }
@@ -139,7 +139,7 @@ mod tests {
         assert!(flow
             .next_request(&mut gs, now + Duration::from_secs(1))
             .is_none());
-        let ack = AppPacket {
+        let ack = AppPacket { trace_n: None,
             opcode: OP_LOOT_ITEM,
             payload: request.to_vec(),
         };
@@ -167,7 +167,7 @@ mod tests {
         wrong[0..4].copy_from_slice(&17u32.to_le_bytes());
         flow.observe(
             &mut gs,
-            &AppPacket {
+            &AppPacket { trace_n: None,
                 opcode: OP_LOOT_ITEM,
                 payload: wrong.to_vec(),
             },
@@ -176,7 +176,7 @@ mod tests {
         assert!(flow.next_request(&mut gs, now).is_none());
         flow.observe(
             &mut gs,
-            &AppPacket {
+            &AppPacket { trace_n: None,
                 opcode: OP_LOOT_ITEM,
                 payload: first.to_vec(),
             },

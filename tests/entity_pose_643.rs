@@ -65,7 +65,7 @@ fn position_update(spawn_id: u16, x: f32, y: f32, z: f32, gait: u32) -> Vec<u8> 
 /// Run the packet through the REAL opcode dispatcher (`apply_packet`), not a private handler —
 /// so the test also proves the opcode is actually routed, not just that a handler exists.
 fn feed(gs: &mut eqoxide::game_state::GameState, opcode: u16, payload: &[u8]) {
-    apply_packet(gs, &eqoxide::eq_net::transport::AppPacket { opcode, payload: payload.to_vec() });
+    apply_packet(gs, &eqoxide::eq_net::transport::AppPacket { trace_n: None, opcode, payload: payload.to_vec() });
 }
 
 /// The action string the renderer would pick for `spawn_id` this frame.

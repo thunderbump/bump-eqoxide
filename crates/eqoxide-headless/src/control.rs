@@ -1,6 +1,7 @@
 //! Single-writer command admission. The CPU host owns execution and physical deadlines.
 //! Bind the returned router to a loopback listener; do not mount legacy mutation routes.
 
+use eqoxide_command::{ClaimSlot, ClaimState};
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{Request, StatusCode},
@@ -83,6 +84,18 @@ pub enum Operation {
 impl Operation {
     pub fn is_priority(&self) -> bool {
         matches!(self, Self::Stop | Self::AttackOff)
+    }
+
+    pub(crate) fn is_camp_toggle(&self) -> bool {
+        matches!(self, Self::Say { text } if text.trim().eq_ignore_ascii_case("/camp"))
+    }
+
+    fn spans_fences(&self) -> bool {
+        matches!(self, Self::Camp) || self.is_camp_toggle()
+    }
+
+    pub(crate) fn allowed_while_dead(&self) -> bool {
+        self.is_priority() || self.spans_fences()
     }
 
     fn validate(&self) -> Result<(), &'static str> {
@@ -187,6 +200,8 @@ pub struct CommandReceipt {
 pub struct AdmittedCommand {
     pub id: String,
     pub request: CommandRequest,
+    pub claim: Arc<ClaimSlot>,
+    pub mailbox_busy: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -211,7 +226,8 @@ struct Entry {
     /// caught the same way whether the receipt is retained or already evicted.
     payload: [u8; 16],
     receipt: CommandReceipt,
-    dispatched: bool,
+    claim: Option<Arc<ClaimSlot>>,
+    mailbox_busy: bool,
     /// The newest event cursor right after this command's admission event, for replays.
     event_cursor: String,
 }
@@ -237,6 +253,7 @@ struct Tombstone {
 struct Journal {
     zone_epoch: u64,
     ready: bool,
+    dead: bool,
     /// The session is over: nothing is admitted, safety commands included.
     closed: bool,
     revision: u64,
@@ -270,6 +287,7 @@ struct Shared {
     safety_reserve: usize,
     event_capacity: usize,
     started: Instant,
+    mutation: Mutex<()>,
     journal: Mutex<Journal>,
     changed: watch::Sender<u64>,
 }
@@ -329,9 +347,11 @@ impl Control {
                 event_capacity,
                 started,
                 changed,
+                mutation: Mutex::new(()),
                 journal: Mutex::new(Journal {
                     zone_epoch: 0,
                     ready: false,
+                    dead: false,
                     revision: 0,
                     state: json!({"phase":"starting"}),
                     entries: HashMap::new(),
@@ -383,12 +403,13 @@ impl Control {
         if !state.is_object() {
             return Err("state must be a JSON object".into());
         }
-        let mut journal = self.shared.journal.lock().unwrap();
+        let _mutation = self.mutation();
+        let mut journal = self.journal();
         if zone_epoch < journal.zone_epoch {
             return Err("zone epoch cannot decrease".into());
         }
         if zone_epoch != journal.zone_epoch {
-            self.fence_locked(&mut journal, "zone_epoch_changed", false);
+            journal = self.fence(journal, "zone_epoch_changed", |op| !op.spans_fences());
             journal.zone_epoch = zone_epoch;
         }
         journal.state = state;
@@ -396,30 +417,68 @@ impl Control {
         Ok(())
     }
 
+    pub fn fence_zone(&self, zone_epoch: u64) -> Result<(), String> {
+        let _mutation = self.mutation();
+        let mut journal = self.journal();
+        if zone_epoch < journal.zone_epoch {
+            return Err("zone epoch cannot decrease".into());
+        }
+        if zone_epoch != journal.zone_epoch {
+            journal = self.fence(journal, "zone_epoch_changed", |op| !op.spans_fences());
+            journal.zone_epoch = zone_epoch;
+        }
+        Ok(())
+    }
+
     /// The host gates ordinary admission on real session readiness. Safety verbs bypass this gate.
     /// A readiness drop (death, a stale link, geometry loading) does not fence `attack_off`: it is
     /// the safety stop for exactly that moment (design A2.5), and the network owner settles it.
     pub fn set_ready(&self, ready: bool) {
-        let mut journal = self.shared.journal.lock().unwrap();
+        let _mutation = self.mutation();
+        let mut journal = self.journal();
         if journal.ready && !ready {
-            self.fence_locked(&mut journal, "not_ready", true);
+            journal = self.fence(journal, "not_ready", |op| !op.is_priority() && !op.spans_fences());
         }
         journal.ready = ready;
     }
 
-    /// Shutdown has begun: admit nothing more, safety commands included. Live commands are left to
-    /// their owners; `end_session` ends what remains.
-    pub fn close_admission(&self) {
-        self.shared.journal.lock().unwrap().closed = true;
+    pub fn set_dead(&self, dead: bool) {
+        let _mutation = self.mutation();
+        let mut journal = self.journal();
+        if dead && !journal.dead {
+            journal = self.fence(journal, "dead", |op| !op.allowed_while_dead());
+        }
+        journal.dead = dead;
     }
 
-    /// The session is over: fence everything still live, `attack_off` included, since no network
-    /// owner is left to settle it, and refuse every later command at admission.
-    pub fn end_session(&self, reason: &str) {
-        let mut journal = self.shared.journal.lock().unwrap_or_else(|poison| poison.into_inner());
-        self.fence_locked(&mut journal, reason, false);
+    pub fn start_lifecycle(&self, id: &str) {
+        let _mutation = self.mutation();
+        let journal = self.journal();
+        let entries = Self::live_claims(&journal, |op| !op.is_priority() && !op.spans_fences());
+        drop(journal);
+        self.cancel_claims(entries.into_iter().filter(|entry| entry.0 != id), "lifecycle_pending", true);
+    }
+
+    pub fn close_admission(&self) {
+        let _mutation = self.mutation();
+        self.journal().closed = true;
+    }
+
+    pub fn begin_shutdown(&self) {
+        let _mutation = self.mutation();
+        let mut journal = self.journal();
         journal.ready = false;
         journal.closed = true;
+        drop(self.fence(journal, "not_ready", |op| !op.spans_fences()));
+    }
+
+    /// Close admission and settle live receipts after the network session ends.
+    pub fn end_session(&self, reason: &'static str) {
+        let _mutation = self.mutation();
+        let mut journal = self.journal();
+        journal.ready = false;
+        journal.closed = true;
+        drop(self.fence(journal, reason, |_| true));
     }
 
     #[cfg(test)]
@@ -459,23 +518,58 @@ impl Control {
             .filter_map(|id| {
                 let entry = journal.entries.get(&id)?;
                 let request = entry.request.clone()?;
+                let claim = entry.claim.clone()?;
                 (entry.receipt.status == CommandStatus::Accepted).then(|| AdmittedCommand {
-                    id,
-                    request,
+                    id, request, claim, mailbox_busy: entry.mailbox_busy,
                 })
             })
             .collect()
     }
 
-    /// Atomically claim execution before side effects. This supplies no packet-send evidence.
+    #[cfg(test)]
     pub fn mark_dispatched(&self, id: &str) -> Result<(), String> {
-        let mut journal = self.shared.journal.lock().unwrap();
-        let entry = journal.entries.get_mut(id).ok_or("unknown command id")?;
-        if entry.receipt.status != CommandStatus::Accepted {
-            return Err("command no longer accepted".into());
+        let (claim, epoch) = {
+            let journal = self.journal();
+            (journal.entries.get(id).and_then(|entry| entry.claim.clone()), journal.zone_epoch)
+        };
+        claim.ok_or("unknown command id")?.try_claim(epoch, Instant::now()).map_err(str::to_owned)
+    }
+
+    pub fn retry_mailbox(&self, id: String) {
+        let mut journal = self.journal();
+        if let Some(entry) = journal.entries.get_mut(&id).filter(|entry| !entry.receipt.terminal) {
+            entry.mailbox_busy = true;
+            journal.ordinary.push_back(id);
         }
-        entry.dispatched = true;
-        Ok(())
+    }
+
+    pub fn mailbox_enqueued(&self, id: &str) {
+        if let Some(entry) = self.journal().entries.get_mut(id) {
+            entry.mailbox_busy = false;
+        }
+    }
+
+    pub fn poll_claims(&self, now: Instant) {
+        let _mutation = self.mutation();
+        let journal = self.journal();
+        let entries = Self::live_claims(&journal, |_| true);
+        drop(journal);
+        for (id, claim) in entries {
+            let (state, packets) = claim.progress();
+            if !packets.is_empty() {
+                let mut journal = self.journal();
+                self.publish_sent_locked(&mut journal, &id, &packets);
+            }
+            if let ClaimState::Cancelled(reason) = state {
+                self.settle_cancel(&id, state, reason, &packets);
+            } else if state == ClaimState::Unclaimed && now >= claim.deadline() {
+                let busy = self.journal().entries.get(&id).is_some_and(|entry| entry.mailbox_busy);
+                let reason = if busy { "network_mailbox_busy" } else { "dispatch_timeout" };
+                if let Some(state) = claim.cancel_unclaimed(reason) {
+                    self.settle_cancel(&id, state, reason, &[]);
+                }
+            }
+        }
     }
 
     /// Outcomes come only from the host's actual local or server observations.
@@ -515,7 +609,19 @@ impl Control {
         {
             return Err("refused/unknown outcomes require a reason".into());
         }
-        let mut journal = self.shared.journal.lock().unwrap();
+        let _mutation = self.mutation();
+        let claim = self.journal().entries.get(id).and_then(|entry| entry.claim.clone());
+        let packets = claim.map(|claim| {
+            if status == CommandStatus::Refused {
+                claim.cancel_unclaimed("cancelled");
+            }
+            claim.progress().1
+        }).unwrap_or_default();
+        let mut journal = self.journal();
+        if !packets.is_empty() {
+            self.publish_sent_locked(&mut journal, id, &packets);
+        }
+        let evidence = Self::with_packets(evidence, &packets);
         let now_ms = self.now_ms();
         let entry = journal.entries.get_mut(id).ok_or("unknown command id")?;
         let previous = entry.receipt.status;
@@ -600,6 +706,7 @@ impl Control {
             journal.retained.push_back(id.to_owned());
             if let Some(entry) = journal.entries.get_mut(id) {
                 entry.request = None;
+                entry.claim = None;
             }
         }
         while journal.retained.len() > self.shared.retain_capacity {
@@ -639,48 +746,105 @@ impl Control {
 
     /// Fences touch only non-terminal receipts (design A2.2). Never-dispatched work is refused;
     /// dispatched work is unknown.
-    fn fence_locked(&self, journal: &mut Journal, reason: &str, spare_attack_off: bool) {
-        let spared = |entry: &Entry| {
-            spare_attack_off
-                && entry.request.as_ref().is_some_and(|r| matches!(r.operation, Operation::AttackOff))
-        };
-        let priority = std::mem::take(&mut journal.priority);
-        journal.priority = priority
-            .into_iter()
-            .filter(|id| journal.entries.get(id).is_some_and(|entry| spared(entry)))
-            .collect();
-        journal.ordinary.clear();
-        let now_ms = self.now_ms();
-        let mut live: Vec<String> = journal.live.iter().cloned().collect();
-        live.sort();
-        let mut changes = Vec::new();
-        for id in live {
-            let Some(entry) = journal.entries.get_mut(&id) else { continue };
-            if spared(entry) {
-                continue;
-            }
-            let attack_off = entry.request.as_ref().is_some_and(|r| matches!(r.operation, Operation::AttackOff));
-            entry.receipt.status = if entry.receipt.status == CommandStatus::Accepted && !entry.dispatched {
-                CommandStatus::Refused
-            } else {
-                CommandStatus::Unknown
-            };
-            entry.receipt.terminal = true;
-            entry.receipt.reason = Some(reason.into());
-            entry.receipt.updated_at_ms = now_ms;
-            if attack_off && entry.receipt.status == CommandStatus::Refused {
-                // One shape for an off whose zone ended before it was sent, wherever it stopped.
-                if reason == "zone_epoch_changed" {
-                    entry.receipt.reason = Some("stale_zone_epoch_before_dispatch".into());
+    fn mutation(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.shared.mutation.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn journal(&self) -> std::sync::MutexGuard<'_, Journal> {
+        self.shared.journal.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn live_claims(journal: &Journal, select: impl Fn(&Operation) -> bool) -> Vec<(String, Arc<ClaimSlot>)> {
+        let mut claims: Vec<_> = journal.live.iter().filter_map(|id| {
+            let entry = journal.entries.get(id)?;
+            select(&entry.request.as_ref()?.operation).then_some((id.clone(), entry.claim.clone()?))
+        }).collect();
+        claims.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        claims
+    }
+
+    // Writers serialize with the mutation guard. Drop the journal before taking any claim lock.
+    fn fence<'a>(
+        &'a self,
+        journal: std::sync::MutexGuard<'a, Journal>,
+        reason: &'static str,
+        select: impl Fn(&Operation) -> bool,
+    ) -> std::sync::MutexGuard<'a, Journal> {
+        let claims = Self::live_claims(&journal, select);
+        drop(journal);
+        self.cancel_claims(claims, reason, false);
+        self.journal()
+    }
+
+    fn cancel_claims(
+        &self,
+        claims: impl IntoIterator<Item = (String, Arc<ClaimSlot>)>,
+        reason: &'static str,
+        only_unclaimed: bool,
+    ) {
+        for (id, claim) in claims {
+            if only_unclaimed {
+                if let Some(state) = claim.cancel_unclaimed(reason) {
+                    self.settle_cancel(&id, state, reason, &[]);
                 }
-                entry.receipt.evidence = Some(attack_off_not_sent());
+            } else {
+                let (state, packets) = claim.try_cancel(reason);
+                self.settle_cancel(&id, state, reason, &packets);
             }
-            changes.push(entry.receipt.clone());
-            self.retire_locked(journal, &id);
         }
-        for receipt in changes {
-            self.event_locked(journal, json!({"kind":"command","command":receipt}));
+    }
+
+    fn settle_cancel(&self, id: &str, state: ClaimState, reason: &'static str, packets: &[u64]) {
+        let mut journal = self.journal();
+        self.publish_sent_locked(&mut journal, id, packets);
+        let Some(entry) = journal.entries.get_mut(id).filter(|entry| !entry.receipt.terminal) else { return };
+        let attack_off = entry.request.as_ref().is_some_and(|req| matches!(req.operation, Operation::AttackOff));
+        let (status, reason) = match state {
+            ClaimState::Cancelled("zone_epoch_changed") if attack_off =>
+                (CommandStatus::Refused, "stale_zone_epoch_before_dispatch"),
+            ClaimState::Cancelled(reason) => (CommandStatus::Refused, reason),
+            _ => (CommandStatus::Unknown, reason),
+        };
+        entry.receipt.status = status;
+        entry.receipt.terminal = true;
+        entry.receipt.reason = Some(reason.into());
+        entry.receipt.evidence = if attack_off && status == CommandStatus::Refused {
+            Some(attack_off_not_sent())
+        } else {
+            Self::with_packets(entry.receipt.evidence.take(), packets)
+        };
+        entry.receipt.updated_at_ms = self.now_ms();
+        let receipt = entry.receipt.clone();
+        self.retire_locked(&mut journal, id);
+        self.event_locked(&mut journal, json!({"kind":"command","command":receipt}));
+    }
+
+    fn with_packets(evidence: Option<Value>, packets: &[u64]) -> Option<Value> {
+        if packets.is_empty() {
+            return evidence;
         }
+        let mut evidence = evidence.unwrap_or_else(|| json!({"kind":"transport_accepted"}));
+        if let Some(fields) = evidence.as_object_mut() {
+            fields.insert("packets".into(), json!(packets));
+        }
+        Some(evidence)
+    }
+
+    fn publish_sent_locked(&self, journal: &mut Journal, id: &str, packets: &[u64]) {
+        if packets.is_empty() {
+            return;
+        }
+        let Some(entry) = journal.entries.get_mut(id) else { return };
+        if entry.receipt.status != CommandStatus::Accepted
+            || entry.request.as_ref().is_some_and(|req| matches!(req.operation, Operation::AttackOff))
+        {
+            return;
+        }
+        entry.receipt.status = CommandStatus::Sent;
+        entry.receipt.evidence = Self::with_packets(None, &packets[..1]);
+        entry.receipt.updated_at_ms = self.now_ms();
+        let receipt = entry.receipt.clone();
+        self.event_locked(journal, json!({"kind":"command","command":receipt}));
     }
 
     /// PUT processing in the frozen order of design A3: validate the ID, answer a known ID, run
@@ -691,7 +855,9 @@ impl Control {
             return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_command_id".into(), None));
         }
         let payload = digest(canonical(&identity).as_bytes());
-        let mut journal = self.shared.journal.lock().unwrap();
+        let _mutation = self.mutation();
+        let mut journal = self.journal();
+        let accepted = Instant::now();
         let now_ms = self.now_ms();
         if let Some(existing) = journal.entries.get(&id) {
             return if existing.payload == payload {
@@ -760,6 +926,8 @@ impl Control {
             Some("invalid_operation".to_owned())
         } else if journal.closed || (!safety && !journal.ready) {
             Some("not_ready".to_owned())
+        } else if journal.dead && !request.operation.allowed_while_dead() {
+            Some("dead".to_owned())
         } else if !safety
             && journal.live.iter().any(|live| {
                 journal.entries.get(live).is_some_and(|e| {
@@ -768,6 +936,8 @@ impl Control {
                     let renewal = matches!(request.operation, Operation::Attack { .. })
                         && e.request.as_ref().is_some_and(|r| matches!(r.operation, Operation::Attack { .. }));
                     !e.is_priority() && e.receipt.status.busy() && !renewal
+                        && !(request.operation.is_camp_toggle()
+                            && e.request.as_ref().is_some_and(|r| r.operation.spans_fences()))
                 })
             })
         {
@@ -793,35 +963,12 @@ impl Control {
             admitted: (status == CommandStatus::Refused).then_some(false),
         };
         if status == CommandStatus::Accepted {
-            // A queued move must not restart immediately after a higher-priority stop.
-            let mut superseded = Vec::new();
             if safety {
-                let mut live: Vec<String> = journal.live.iter().cloned().collect();
-                live.sort();
-                for live_id in live {
-                    let Some(entry) = journal.entries.get_mut(&live_id) else { continue };
-                    let Some(live_request) = entry.request.as_ref() else { continue };
-                    let cancel = matches!(
-                        (&request.operation, &live_request.operation),
+                journal = self.fence(journal, "superseded_by_safety_command", |op| {
+                    matches!((&request.operation, op),
                         (Operation::Stop, Operation::MoveFor { .. })
-                            | (Operation::AttackOff, Operation::Attack { .. })
-                    );
-                    if cancel && entry.receipt.status == CommandStatus::Accepted {
-                        entry.receipt.status = if entry.dispatched {
-                            CommandStatus::Unknown
-                        } else {
-                            CommandStatus::Refused
-                        };
-                        entry.receipt.terminal = true;
-                        entry.receipt.reason = Some("superseded_by_safety_command".into());
-                        entry.receipt.updated_at_ms = now_ms;
-                        superseded.push(entry.receipt.clone());
-                    }
-                }
-            }
-            for canceled in superseded {
-                self.retire_locked(&mut journal, &canceled.id);
-                self.event_locked(&mut journal, json!({"kind":"command","command":canceled}));
+                        | (Operation::AttackOff, Operation::Attack { .. }))
+                });
             }
             if safety {
                 journal.priority.push_back(id.clone());
@@ -833,7 +980,9 @@ impl Control {
         journal.entries.insert(
             id.clone(),
             Entry {
-                dispatched: false,
+                claim: (status == CommandStatus::Accepted)
+                    .then(|| Arc::new(ClaimSlot::new(request.zone_epoch, accepted))),
+                mailbox_busy: false,
                 request: Some(request),
                 payload,
                 receipt: receipt.clone(),

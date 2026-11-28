@@ -164,8 +164,8 @@ impl SessionTrace {
         payload: &[u8],
         wire_seq: Option<u16>,
         command_id: Option<Arc<str>>,
-    ) {
-        self.capture_with_receive(dir, opcode, payload, wire_seq, command_id, ReceiveEvidence::default(), None);
+    ) -> u64 {
+        self.capture_with_receive(dir, opcode, payload, wire_seq, command_id, ReceiveEvidence::default(), None)
     }
 
     pub fn capture_with_receive(
@@ -212,6 +212,15 @@ impl SessionTrace {
             payload_hex: None,
         }));
         n
+    }
+
+    /// Attach the command only after packet handling correlates this inbound row.
+    pub fn attribute(&self, n: u64, command: &Arc<str>) {
+        let mut state = self.lock_for_recording();
+        let first = state.last_n - state.packets.len() as u64 + 1;
+        if let Some(row) = n.checked_sub(first).and_then(|i| state.packets.get_mut(i as usize)) {
+            Arc::make_mut(row).command_id = Some(command.clone());
+        }
     }
 
     fn clock_ms(&self, at: Instant) -> u64 {

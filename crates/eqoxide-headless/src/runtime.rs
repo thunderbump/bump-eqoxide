@@ -4,7 +4,7 @@ use crate::{
     process::{Exit, Process, Status as ExitStatus, LOGOUT_DEADLINE},
     profile::Profile,
 };
-use eqoxide_command::CommandState;
+use eqoxide_command::{ClaimSlot, ClaimState, CommandState};
 use eqoxide_core::{game_state::GameState, region_map::RegionMap};
 use eqoxide_ipc as ipc;
 use eqoxide_net::{
@@ -125,6 +125,10 @@ struct Host {
     motion: Option<Motion>,
     ending_motion: Option<Arc<str>>,
     attack_until: Option<Instant>,
+    attack_start: Option<Arc<ClaimSlot>>,
+    /// An explicit off replaces the lease only after the network owner claims it.
+    attack_off_claim: Option<Arc<ClaimSlot>>,
+    halt_on_claim: Option<(Arc<ClaimSlot>, &'static str)>,
     action_ids: HashMap<u64, (String, bool)>,
     transaction_uncertain: Arc<AtomicBool>,
     inventory_revision: u64,
@@ -230,6 +234,9 @@ impl Host {
                 .publish_event(json!({"kind":"motion_stopped","id":motion.id.as_ref(),"reason":reason}));
         }
         self.attack_until = None;
+        self.attack_start = None;
+        self.halt_on_claim = None;
+        self.attack_off_claim = None;
         // LAST-WINS: safety off must replace an attack still waiting in the net mailbox.
         self.command.overwrite_attack_off(command);
     }
@@ -242,8 +249,25 @@ impl Host {
         dt: f32,
     ) {
         if !ready {
+            self.command.actions().fence_loot(if player_dead(gs) { "dead" } else { "not_ready" });
             self.halt("not_ready", None);
             return;
+        }
+        if let Some((claim, reason)) = self.halt_on_claim.take() {
+            let (state, packets) = claim.progress();
+            match state {
+                ClaimState::Unclaimed | ClaimState::Claimed => self.halt_on_claim = Some((claim, reason)),
+                ClaimState::Cancelled(_) => {}
+                ClaimState::Done if packets.is_empty() => {}
+                _ => {
+                    if let Some(motion) = self.motion.take() {
+                        self.control.publish_event(json!({"kind":"motion_stopped","id":motion.id.as_ref(),"reason":reason}));
+                        self.ending_motion = Some(motion.id);
+                    }
+                    self.attack_until = None;
+                    self.attack_start = None;
+                }
+            }
         }
         if self.motion.as_ref().is_some_and(|m| now >= m.until) {
             let motion = self.motion.take().unwrap();
@@ -251,8 +275,23 @@ impl Host {
                 .publish_event(json!({"kind":"motion_expired","id":motion.id.as_ref()}));
             self.ending_motion = Some(motion.id);
         }
+        if let Some(claim) = self.attack_off_claim.take() {
+            match claim.progress().0 {
+                ClaimState::Unclaimed => self.attack_off_claim = Some(claim),
+                ClaimState::Cancelled(_) => {}
+                _ => {
+                    self.attack_until = None;
+                    self.attack_start = None;
+                }
+            }
+        }
+        if self.attack_start.as_ref().is_some_and(|claim| matches!(claim.progress().0, ClaimState::Cancelled(_))) {
+            self.attack_until = None;
+            self.attack_start = None;
+        }
         if self.attack_until.is_some_and(|until| now >= until) {
             self.attack_until = None;
+            self.attack_start = None;
             self.command.overwrite_attack_off(None); // LAST-WINS: lease expiry
             self.control
                 .publish_event(json!({"kind":"attack_lease_expired"}));
@@ -327,6 +366,7 @@ impl Host {
         }
     }
     fn update_knowledge(&mut self, gs: &GameState) {
+        self.control.poll_claims(Instant::now());
         let inventory = json!({"known":gs.inventory_received,"items":gs.inventory,"coin":gs.coin,"coin_confirmed":gs.coin_confirmed});
         if inventory != self.inventory_value {
             self.inventory_revision += 1;
@@ -398,24 +438,35 @@ impl Host {
         }
         for event in self.command.actions().take_events() {
             if let Some((id, transaction)) = self.action_ids.remove(&event.id) {
-                let status = match event.result.as_str() {
+                let mut status = match event.result.as_str() {
                     "confirmed" => Status::Confirmed,
                     "refused" => Status::Refused,
+                    "applied_local" => Status::AppliedLocal,
                     _ => Status::Unknown,
                 };
-                let evidence = (status==Status::Confirmed).then(||json!({"kind":"server_action_receipt","action":event.kind,"detail":event.reason}));
+                let evidence = match status {
+                    Status::Confirmed => Some(json!({"kind":"server_action_receipt","action":event.kind,"detail":event.reason})),
+                    Status::AppliedLocal => Some(json!({"kind":event.reason,"cancels":event.related_command.as_deref()})),
+                    _ => None,
+                };
                 // Translate at the v2 boundary so the network drain and v1 feed keep their codes.
                 let (reason, detail) = match (status, event.reason.as_str()) {
-                    (Status::Confirmed, _) => (None, None),
+                    (Status::Confirmed | Status::AppliedLocal, _) => (None, None),
                     (Status::Refused, "target_missing") => (Some("entity_not_received".into()), None),
                     (Status::Refused, "item_missing") => (Some("item_not_in_slot".into()), None),
+                    (Status::Unknown, "camp_already_running") =>
+                        (Some("tracking_lost".into()), Some("A camp was already running.".into())),
                     (Status::Unknown, "loot_open_timeout") => (Some("no_server_evidence_within_window".into()), None),
-                    (Status::Refused, "stale_zone_epoch_before_dispatch" | "superseded_by_safety_command") => {
+                    (Status::Refused, "stale_zone_epoch_before_dispatch" | "superseded_by_safety_command" | "dispatch_timeout" | "cancelled" | "dead") => {
                         (Some(event.reason), None)
                     }
                     // The remaining refusal is the loot server's reply. Even its one-word
                     // fallback ("refused") is detail.
-                    (Status::Refused, _) => (Some("server_refused".into()), Some(event.reason)),
+                    (Status::Refused, _) if event.kind == "loot" => (Some("server_refused".into()), Some(event.reason)),
+                    (Status::Refused, _) => {
+                        status = Status::Unknown;
+                        (Some("tracking_lost".into()), Some(event.reason))
+                    }
                     _ => (Some(event.reason), None),
                 };
                 let _ = self.control.publish_outcome_with_detail(
@@ -430,6 +481,8 @@ impl Host {
                 }
             }
         }
+        self.action_ids.retain(|_, (id, _)| self.control.settled_status(id)
+            .is_some_and(|status| !status.terminal()));
     }
     async fn dispatch(
         &mut self,
@@ -438,22 +491,26 @@ impl Host {
         ready: bool,
         now: Instant,
     ) {
-        let id = command.id;
-        let req = command.request;
+        let AdmittedCommand { id, request: req, claim, mailbox_busy } = command;
         let me = self.published_position;
-        if req.zone_epoch != self.epoch {
-            let evidence = matches!(req.operation, Operation::AttackOff)
-                .then(crate::control::attack_off_not_sent);
-            self.outcome(&id, Status::Refused, Some("stale_zone_epoch_before_dispatch"), evidence);
+        if matches!(claim.progress().0, ClaimState::Cancelled(_)) {
+            self.control.poll_claims(now);
             return;
         }
-        if !ready && !req.operation.is_priority() {
-            self.outcome(&id, Status::Refused, Some("not_ready"), None);
-            return;
-        }
-        // Claim under the journal lock before any side effect. A priority command may have
-        // superseded this drained entry while the host was waiting to dispatch it.
-        if self.control.mark_dispatched(&id).is_err() {
+        let refusal = if req.zone_epoch != self.epoch {
+            Some("stale_zone_epoch_before_dispatch")
+        } else if now >= claim.deadline() {
+            Some(if mailbox_busy { "network_mailbox_busy" } else { "dispatch_timeout" })
+        } else if !ready && !req.operation.is_priority() {
+            Some("not_ready")
+        } else if player_dead(gs) && !req.operation.allowed_while_dead() {
+            Some("dead")
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            claim.try_cancel(reason);
+            self.control.poll_claims(now);
             return;
         }
         let operation = req.operation;
@@ -491,6 +548,22 @@ impl Host {
                 return;
             }
         }
+        if operation.is_camp_toggle() {
+            match self.command.cancel_queued_camp(&claim, self.epoch, now) {
+                Ok(Some(original)) => {
+                    self.control.poll_claims(now);
+                    self.outcome(&id, Status::AppliedLocal, None, Some(json!({
+                        "kind":"camp_cancelled", "cancels":original.as_ref(), "packets":[]
+                    })));
+                    return;
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    self.outcome(&id, Status::Refused, Some(reason), None);
+                    return;
+                }
+            }
+        }
         match operation {
             Operation::MoveFor {
                 east,
@@ -499,6 +572,10 @@ impl Host {
             } => {
                 if gs.sitting || self.body.is_none() {
                     self.outcome(&id, Status::Refused, Some("stand_before_moving"), None);
+                    return;
+                }
+                if claim.try_claim(self.epoch, now).is_err() {
+                    self.control.poll_claims(now);
                     return;
                 }
                 let (wish, heading) = manual_wish([east, north]);
@@ -510,12 +587,18 @@ impl Host {
                     wish,
                     until: now + Duration::from_millis(duration_ms),
                 });
+                claim.finish();
                 self.outcome(&id,Status::AppliedLocal,None,Some(json!({"kind":"controller_intent","duration_ms":duration_ms,"server_position_confirmed":false})));
             }
             Operation::Stop => {
+                if claim.try_claim(self.epoch, now).is_err() {
+                    self.control.poll_claims(now);
+                    return;
+                }
                 if let Some(motion) = self.motion.take() {
                     self.ending_motion = Some(motion.id);
                 }
+                claim.finish();
                 self.outcome(
                     &id,
                     Status::AppliedLocal,
@@ -524,10 +607,12 @@ impl Host {
                 );
             }
             Operation::AttackOff => {
-                self.attack_until = None;
-                // LAST-WINS, always sent in its zone: explicit safety request. The receipt stays
-                // `accepted` until the network owner settles it (`settle_attack_offs`).
-                self.command.force_attack_off(Some(&id), Some(self.epoch));
+                self.attack_off_claim = Some(claim.clone());
+                let tracker = self.command.actions();
+                let context = tracker.begin_claim("attack_off", &id, claim.clone(), false);
+                context.scope(async {
+                    self.command.force_attack_off(Some(&id), Some(self.epoch));
+                }).await;
             }
             Operation::MerchantOpen { entity_id } => {
                 if let Err(reason) = require_live_entity(gs, me, entity_id as u32, 30.0) {
@@ -535,21 +620,23 @@ impl Host {
                     return;
                 }
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                let context = self
-                    .command
-                    .actions()
-                    .begin_for_zone("merchant_open", self.epoch)
-                    .with_packet_command(&id);
+                let tracker = self.command.actions();
+                let context = tracker.begin_claim("merchant_open", &id, claim.clone(), false);
                 if !context
                     .scope(async { self.command.request_open_await(entity_id as u32, tx) })
                     .await
                 {
-                    self.outcome(&id, Status::Refused, Some("network_mailbox_busy"), None);
+                    tracker.discard(context.id());
+                    self.control.retry_mailbox(id);
                     return;
                 }
+                self.control.mailbox_enqueued(&id);
                 let done = self.completions.0.clone();
                 tokio::spawn(async move {
-                    let _ = done.send(await_outcome(id, rx, "server_merchant_open", false).await);
+                    let outcome = await_outcome(id, rx, "server_merchant_open", false).await;
+                    tracker.discard(context.id());
+                    claim.finish();
+                    let _ = done.send(outcome);
                 });
             }
             Operation::Buy { slot, quantity: _ } => {
@@ -571,22 +658,24 @@ impl Host {
                     return;
                 }
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                let context = self
-                    .command
-                    .actions()
-                    .begin_for_zone("buy", self.epoch)
-                    .with_packet_command(&id);
+                let tracker = self.command.actions();
+                let context = tracker.begin_claim("buy", &id, claim.clone(), false);
                 if !context
                     .scope(async { self.command.request_buy_await(merchant, slot, tx) })
                     .await
                 {
-                    self.outcome(&id, Status::Refused, Some("network_mailbox_busy"), None);
+                    tracker.discard(context.id());
+                    self.control.retry_mailbox(id);
                     return;
                 }
                 self.transaction_uncertain.store(true, Ordering::Release);
+                self.control.mailbox_enqueued(&id);
                 let done = self.completions.0.clone();
                 tokio::spawn(async move {
-                    let _ = done.send(await_outcome(id, rx, "server_buy_receipt", true).await);
+                    let outcome = await_outcome(id, rx, "server_buy_receipt", true).await;
+                    tracker.discard(context.id());
+                    claim.finish();
+                    let _ = done.send(outcome);
                 });
             }
             operation => {
@@ -595,9 +684,14 @@ impl Host {
                     Operation::Sell { .. } | Operation::InventoryMove { .. }
                 );
                 let tracker = self.command.actions();
-                let context = tracker
-                    .begin_for_zone("headless_command", self.epoch)
-                    .with_packet_command(&id);
+                let explicit_camp = matches!(operation, Operation::Camp);
+                let camp = explicit_camp || operation.is_camp_toggle();
+                let kind = if camp { "camp" } else if matches!(operation, Operation::Loot { .. }) {
+                    "loot"
+                } else {
+                    "headless_command"
+                };
+                let context = tracker.begin_claim(kind, &id, claim.clone(), camp);
                 let mut renewed: Option<(Option<Arc<str>>, u64)> = None;
                 let dispatch = context
                     .scope(async {
@@ -633,6 +727,8 @@ impl Host {
                                     eqoxide_command::AttackStart::Queued => {
                                         self.attack_until =
                                             Some(now + Duration::from_millis(lease_ms));
+                                        self.attack_start = Some(claim.clone());
+                                        self.attack_off_claim = None;
                                         true
                                     }
                                     eqoxide_command::AttackStart::Renewed(origin) => {
@@ -642,22 +738,24 @@ impl Host {
                                     eqoxide_command::AttackStart::MailboxBusy => {
                                         return Err("network_mailbox_busy");
                                     }
+                                    eqoxide_command::AttackStart::ClaimRefused(reason) => return Err(reason),
                                     eqoxide_command::AttackStart::NoTarget => {
                                         return Err("no_live_npc_target_in_range");
                                     }
                                 }
                             }
                             Operation::Sit => {
-                                let accepted = self.command.request_sit_with_attack_off(&id);
+                                let accepted = self.command.request_sit(true);
                                 if accepted {
-                                    if let Some(motion) = self.motion.take() {
-                                        self.ending_motion = Some(motion.id);
-                                    }
-                                    self.attack_until = None;
+                                    self.halt_on_claim = Some((claim.clone(), "sit"));
                                 }
                                 accepted
                             }
                             Operation::Stand => self.command.request_sit(false),
+                            Operation::Say { .. } if camp => {
+                                self.command.request_camp_with_command(ipc::CampCmd::Toggle, Some(&id));
+                                true
+                            }
                             Operation::Say { text } => self.command.request_say(text),
                             Operation::Tell { recipient, text } => {
                                 self.command.request_chat_send(ipc::ChatSend {
@@ -694,7 +792,6 @@ impl Host {
                                 self.command.request_inventory_move(from_slot, to_slot)
                             }
                             Operation::Camp => {
-                                self.halt("camp", Some(&id));
                                 self.command.request_camp_with_command(
                                     ipc::CampCmd::StartInZone(self.epoch), Some(&id),
                                 );
@@ -710,7 +807,11 @@ impl Host {
                     .await;
                 if let Some((origin, lease_ms)) = renewed {
                     tracker.discard(context.id());
+                    self.control.mailbox_enqueued(&id);
+                    claim.finish();
                     self.attack_until = Some(now + Duration::from_millis(lease_ms));
+                    self.attack_start = None;
+                    self.attack_off_claim = None;
                     self.outcome(&id, Status::AppliedLocal, None, Some(json!({
                         "kind": "lease_extended",
                         "extends": origin.as_deref(),
@@ -720,6 +821,13 @@ impl Host {
                 }
                 match dispatch {
                     Ok(()) if context.accepted() => {
+                        self.control.mailbox_enqueued(&id);
+                        if camp {
+                            self.control.start_lifecycle(&id);
+                            if explicit_camp {
+                                self.halt_on_claim = Some((claim.clone(), "camp"));
+                            }
+                        }
                         if transaction {
                             self.transaction_uncertain.store(true, Ordering::Release);
                         }
@@ -728,6 +836,10 @@ impl Host {
                     Ok(()) => {
                         tracker.discard(context.id());
                         self.outcome(&id, Status::Unknown, Some("no_server_receipt_in_protocol"), None);
+                    }
+                    Err("network_mailbox_busy") => {
+                        tracker.discard(context.id());
+                        self.control.retry_mailbox(id);
                     }
                     Err(reason) => {
                         tracker.discard(context.id());
@@ -767,10 +879,12 @@ fn host_ready(gs: &GameState, host: &Host, col_loaded: bool, tick_age: u64, link
         && tick_age < 500
         && link_age < 15000
         && !dropped
-        && gs.player_dead_since.is_none()
         // Range checks measure from the last published position, so none can run before one.
         && host.published_position.is_some()
-        && !(gs.max_hp > 0 && gs.cur_hp <= 0)
+}
+
+fn player_dead(gs: &GameState) -> bool {
+    gs.player_dead_since.is_some() || gs.is_player_dead()
 }
 /// The received roster within 500 units of the published position, nearest first, ties by spawn
 /// ID, capped at 256 (central-6ly1.8). Empty while there is no body to measure from.
@@ -987,10 +1101,13 @@ impl Host {
             self.control.close_admission();
         }
         self.settle_attack_offs(gs);
+        self.control.poll_claims(now);
         if gs.zone_epoch != self.epoch {
             self.drain_completions();
-            self.halt("zone_entry", None);
+            self.command.actions().fence_loot("zone_epoch_changed");
+            self.control.fence_zone(gs.zone_epoch)?;
             self.control.set_ready(false);
+            self.halt("zone_entry", None);
             self.body = None;
             self.epoch = gs.zone_epoch;
             self.published_position = None;
@@ -1007,6 +1124,10 @@ impl Host {
             // Publish this tick: the publication fences the departed zone's commands with their
             // own reason, before anything later in the frame can end them otherwise.
             *publish_at = now;
+        }
+        if shutdown && terminal.is_none() {
+            self.abandon_attack_offs();
+            self.control.begin_shutdown();
         }
         // Native sends the destination's self spawn before OP_NewZone, so the position can be
         // known while `zone_name` still names the zone being left. Wait for the new zone itself.
@@ -1050,7 +1171,10 @@ impl Host {
         let ready = terminal.is_none()
             && !shutdown
             && host_ready(gs, self, col.is_some(), tick_age, link_age, dropped);
-        self.step(&gs, col.as_deref(), ready, now, dt);
+        let dead = player_dead(gs);
+        self.control.set_dead(dead);
+        if !ready { self.control.set_ready(false); }
+        self.step(&gs, col.as_deref(), ready && !dead, now, dt);
         self.update_knowledge(&gs);
         // A completion that arrived during this tick is applied before the publish, after the fences.
         if self.drain_completions() {
@@ -1161,6 +1285,9 @@ async fn run_bound(
         motion: None,
         ending_motion: None,
         attack_until: None,
+        attack_start: None,
+        attack_off_claim: None,
+        halt_on_claim: None,
         action_ids: HashMap::new(),
         transaction_uncertain: Arc::new(AtomicBool::new(false)),
         inventory_revision: 0,
@@ -1284,27 +1411,33 @@ async fn run_host(
             }
         };
         let in_shutdown = || exit.is_some() || lifecycle.logout().is_some();
-        let frame_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            if let Some(reason) = &terminal {
-                control.close_admission();
-                control.publish_event(json!({"kind":"session_ended","reason":reason}));
-                frame.publish_at = now;
-            }
-            // Apply completed outcomes before the frame can fence their receipts.
-            if host.drain_completions() {
-                frame.publish_at = now;
-            }
-            if terminal.is_some() {
-                host.halt("network_ended", None);
-                control.set_ready(false);
-            } else if api_ended() {
-                host.halt("http_server_ended", None);
-            }
-            host.frame(
-                &gs, &mut frame, &terminal, &in_shutdown, &link, now, dt, started,
-                collision, &mut load,
-            )
-        }));
+        let frame_result = if terminal.is_none() && exit.is_some() {
+            // This iteration exits. Leave outstanding claims for finish_session to settle
+            // against the latest snapshot, without a shutdown fence using the captured one.
+            control.close_admission();
+            Ok(Ok(false))
+        } else {
+            std::panic::catch_unwind(AssertUnwindSafe(|| {
+                if let Some(reason) = &terminal {
+                    control.close_admission();
+                    control.publish_event(json!({"kind":"session_ended","reason":reason}));
+                    frame.publish_at = now;
+                }
+                // Apply completed outcomes before the frame can fence their receipts.
+                host.control.poll_claims(now);
+                if host.drain_completions() {
+                    frame.publish_at = now;
+                }
+                if terminal.is_some() {
+                    host.halt("network_ended", None);
+                    control.set_ready(false);
+                }
+                host.frame(
+                    &gs, &mut frame, &terminal, &in_shutdown, &link, now, dt, started,
+                    collision, &mut load,
+                )
+            }))
+        };
         let ready = match frame_result {
             Ok(Ok(ready)) => ready,
             Ok(Err(error)) => {
@@ -1386,6 +1519,116 @@ mod tests {
         ).await;
 
         assert_eq!(exit.status, ExitStatus::NetworkPanic);
+        assert!(host.control.is_closed());
+    }
+
+    async fn queued_off(wiring: &Wiring, epoch: u64) -> Host {
+        let mut host = host_with_wiring(wiring);
+        host.epoch = epoch;
+        host.control.publish_state(epoch, json!({})).unwrap();
+        host.control.set_ready(true);
+        super::execution_claim_tests::put(&host.control, "off", json!({"kind":"attack_off"})).await;
+        let command = host.control.drain_actions().pop().unwrap();
+        let gs = GameState::new();
+        host.dispatch(command, &gs, true, Instant::now()).await;
+        assert_eq!(host.control.command("off").unwrap().status, Status::Accepted);
+        host
+    }
+
+    #[tokio::test]
+    async fn a_terminal_outcome_during_a_frame_uses_its_new_epoch() {
+        let wiring = Wiring::new("/unused".into());
+        let mut host = queued_off(&wiring, 1).await;
+        let mut gs = GameState::new();
+        gs.zone_epoch = 1;
+        gs.player_id = 1;
+        gs.player_pos_known = true;
+        gs.world.new_zone_applied = true;
+        gs.world.zone_name = "fixture".into();
+        wiring.snapshot.store(Arc::new(gs));
+
+        let process = Process::default();
+        let (events, failures) = tokio::sync::mpsc::unbounded_channel();
+        let lifecycle = HeadlessLifecycle::new(events);
+        run_host(
+            &mut host, &wiring.snapshot, &wiring.health, &wiring.collision, &lifecycle,
+            failures, &process, "fixture", || false, |_| {
+                let mut final_state = GameState::new();
+                final_state.zone_epoch = 2;
+                wiring.snapshot.store(Arc::new(final_state));
+                process.network_ended(Ok(LoginEnd::Gameplay(GameplayEnd::Panicked { logout_sent: true })));
+                Err("fixture geometry load".into())
+            },
+        ).await;
+        assert!(host.control.is_closed());
+        let receipt = host.control.command("off").unwrap();
+        assert_eq!((receipt.status, receipt.reason.as_deref()), (Status::Refused, Some("stale_zone_epoch_before_dispatch")));
+    }
+
+    #[tokio::test]
+    async fn http_exit_reloads_epoch_before_settling_a_pending_off() {
+        let wiring = Wiring::new("/unused".into());
+        let mut host = queued_off(&wiring, 1).await;
+        let mut old = GameState::new();
+        old.zone_epoch = 1;
+        wiring.snapshot.store(Arc::new(old));
+        let (events, failures) = tokio::sync::mpsc::unbounded_channel();
+        let exit = run_host(
+            &mut host, &wiring.snapshot, &wiring.health, &wiring.collision,
+            &HeadlessLifecycle::new(events), failures, &Process::default(), "fixture",
+            || {
+                let mut new = GameState::new();
+                new.zone_epoch = 2;
+                wiring.snapshot.store(Arc::new(new));
+                true
+            },
+            |_| unreachable!("HTTP exit before loading geometry"),
+        ).await;
+        assert_eq!(exit.status, ExitStatus::InternalError);
+        let receipt = host.control.command("off").unwrap();
+        assert_eq!((receipt.status, receipt.reason.as_deref()), (Status::Refused, Some("stale_zone_epoch_before_dispatch")));
+    }
+
+    #[tokio::test]
+    async fn a_publication_error_still_finishes_the_session() {
+        let wiring = Wiring::new("/unused".into());
+        let mut host = queued_off(&wiring, 2).await;
+        host.epoch = 1;
+        let mut gs = GameState::new();
+        gs.zone_epoch = 1;
+        wiring.snapshot.store(Arc::new(gs));
+        let (events, failures) = tokio::sync::mpsc::unbounded_channel();
+        let exit = run_host(
+            &mut host, &wiring.snapshot, &wiring.health, &wiring.collision,
+            &HeadlessLifecycle::new(events), failures, &Process::default(), "fixture",
+            || false, |_| unreachable!("no geometry load"),
+        ).await;
+        assert_eq!(exit.status, ExitStatus::InternalError);
+        assert!(host.control.is_closed());
+        assert_eq!(host.control.command("off").unwrap().status, Status::Refused);
+    }
+
+    #[tokio::test]
+    async fn logout_deadline_finishes_the_session_with_a_claimed_off() {
+        let wiring = Wiring::new("/unused".into());
+        let mut host = queued_off(&wiring, 1).await;
+        let mut gs = GameState::new();
+        gs.zone_epoch = 1;
+        wiring.snapshot.store(Arc::new(gs));
+        assert_eq!(host.command.take_attack_request(Some(1)).unwrap().explicit.len(), 1);
+        let process = Process::default();
+        let (events, failures) = tokio::sync::mpsc::unbounded_channel();
+        let lifecycle = Arc::new(HeadlessLifecycle::new(events));
+        let now = Instant::now();
+        process.bound(now, Duration::from_secs(60), 1, lifecycle.clone());
+        lifecycle.signal_logout(now - LOGOUT_DEADLINE);
+        let exit = run_host(
+            &mut host, &wiring.snapshot, &wiring.health, &wiring.collision,
+            &lifecycle, failures, &process, "fixture", || false, |_| unreachable!("logout deadline"),
+        ).await;
+        assert_eq!(exit.status, ExitStatus::LogoutIncomplete);
+        let receipt = host.control.command("off").unwrap();
+        assert_eq!((receipt.status, receipt.reason.as_deref()), (Status::Unknown, Some("not_ready")));
         assert!(host.control.is_closed());
     }
 
@@ -1493,6 +1736,9 @@ mod tests {
             motion: None,
             ending_motion: None,
             attack_until: None,
+            attack_start: None,
+            attack_off_claim: None,
+            halt_on_claim: None,
             action_ids: HashMap::new(),
             transaction_uncertain: Arc::new(AtomicBool::new(false)),
             inventory_revision: 0,
@@ -1853,6 +2099,9 @@ mod transaction_admission_tests {
             motion: None,
             ending_motion: None,
             attack_until: None,
+            attack_start: None,
+            attack_off_claim: None,
+            halt_on_claim: None,
             action_ids: HashMap::new(),
             transaction_uncertain: Arc::new(AtomicBool::new(false)),
             inventory_revision: 0,
@@ -1940,7 +2189,7 @@ mod transaction_admission_tests {
 mod execution_claim_tests {
     use super::*;
     use tower::ServiceExt;
-    async fn put(control: &Control, id: &str, operation: Value) {
+    pub(super) async fn put(control: &Control, id: &str, operation: Value) {
         control
             .router()
             .oneshot(
@@ -1951,7 +2200,7 @@ mod execution_claim_tests {
                     .header("content-type", "application/json")
                     .body(axum::body::Body::from(
                         json!({
-                "session":"test-session","zone_epoch":1,"operation":operation})
+                "session":"test-session","zone_epoch":control.state()["zone_epoch"],"operation":operation})
                         .to_string(),
                     ))
                     .unwrap(),

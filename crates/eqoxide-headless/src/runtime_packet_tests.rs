@@ -71,6 +71,17 @@ impl Session {
         }
     }
 
+    async fn retry_at(&mut self, now: Instant) {
+        for command in self.host.control.drain_actions() {
+            self.host.dispatch(command, &self.gs, true, now).await;
+        }
+    }
+
+    fn assert_accepted(&self, id: &str) {
+        let receipt = self.host.control.command(id).unwrap();
+        assert_eq!((receipt.status, receipt.reason, receipt.evidence), (Status::Accepted, None, None));
+    }
+
     /// Admit without dispatching, as when the command waits for the next host tick.
     async fn admit(&mut self, id: &str, operation: Value) {
         assert_eq!(self.put(id, operation).await, StatusCode::ACCEPTED);
@@ -255,7 +266,12 @@ async fn dispatch_receipts_report_missing_protocol_receipt() {
     session.assert_outcome("target", Status::Unknown, "no_server_receipt_in_protocol");
 
     session.dispatch("camp", json!({"kind":"camp"})).await;
-    session.assert_outcome("camp", Status::Unknown, "no_server_receipt_in_protocol");
+    session.assert_accepted("camp");
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    let camp = session.host.control.command("camp").unwrap();
+    assert_eq!(camp.status, Status::Sent, "{camp:?}");
+    assert_eq!(camp.evidence.unwrap()["packets"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -407,6 +423,8 @@ async fn refused_sit_owns_no_packets() {
     // Occupy the slot independently of the journal's one-command admission rule.
     assert!(session.host.command.request_sit(false));
     session.dispatch("sit", json!({"kind":"sit"})).await;
+    session.assert_accepted("sit");
+    session.retry_at(Instant::now() + Duration::from_secs(2)).await;
     session.assert_outcome("sit", Status::Refused, "network_mailbox_busy");
     session.drain();
     session.assert_packets("sit", &[]).await;
@@ -548,15 +566,16 @@ async fn explicit_loot_owns_open_take_and_close() {
 
     let mut open = vec![0; 20];
     open[0] = 1;
-    loot.receive(&mut session.gs, OP_MONEY_ON_CORPSE, open.clone());
+    loot.receive_traced(&mut session.stream, &mut session.gs, OP_MONEY_ON_CORPSE, &open);
     session.drain();
     session.host.update_knowledge(&session.gs);
     let receipt = session.host.control.command("loot-1").unwrap();
     assert_eq!((receipt.status, receipt.reason), (Status::Confirmed, None));
     assert_eq!(receipt.evidence, Some(json!({
         "kind": "server_action_receipt",
-        "action": "headless_command",
+        "action": "loot",
         "detail": "corpse_opened",
+        "packets": [1, 2],
     })));
 
     loot.receive_catalog_item(&mut session.gs);
@@ -570,8 +589,11 @@ async fn explicit_loot_owns_open_take_and_close() {
     session.gs.loot_last_activity = Some(Instant::now() - Duration::from_secs(3));
     loot.tick(&mut session.stream, &mut session.gs);
     assert!(session.gs.loot_end_requested_at.is_some());
-    let expected = [OP_LOOT_REQUEST, OP_LOOT_ITEM, OP_END_LOOT_REQUEST];
-    session.assert_packets("loot-1", &expected).await;
+    let trace = session.packets("command=loot-1").await;
+    let rows = trace["packets"].as_array().unwrap();
+    let opcodes: Vec<_> = rows.iter().map(|row| row["opcode"].as_u64().unwrap() as u16).collect();
+    assert_eq!(opcodes, [OP_LOOT_REQUEST, OP_MONEY_ON_CORPSE, OP_LOOT_ITEM, OP_END_LOOT_REQUEST]);
+    assert_eq!(session.host.control.command("loot-1").unwrap().evidence.unwrap()["packets"], json!([1, 2]));
 
     // Exercise the genuine close path. The next queue entry opens the same corpse automatically.
     loot.receive(&mut session.gs, OP_LOOT_COMPLETE, vec![]);
@@ -583,7 +605,7 @@ async fn explicit_loot_owns_open_take_and_close() {
     loot.receive(&mut session.gs, OP_MONEY_ON_CORPSE, open);
     loot.receive_catalog_item(&mut session.gs);
     loot.tick(&mut session.stream, &mut session.gs);
-    session.assert_packets("loot-1", &expected).await;
+    assert_eq!(session.packets("command=loot-1").await["packets"], trace["packets"]);
     let trace = session.packets("opcode=OP_LOOT_REQUEST").await;
     let rows = trace["packets"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
@@ -912,7 +934,11 @@ async fn an_explicit_off_is_applied_once_sent() {
     session.host.settle_attack_offs(&session.gs);
     let receipt = session.host.control.command("off").unwrap();
     assert_eq!(receipt.status, Status::AppliedLocal);
-    assert_eq!(receipt.evidence, Some(json!({"kind":"attack_off_sent","server_confirmed":false})));
+    assert_eq!(receipt.evidence, Some(json!({"kind":"attack_off_sent","server_confirmed":false,"packets":[1]})));
+    let statuses: Vec<_> = session.host.control.events_after_for_test(0).into_iter()
+        .filter(|event| event["command"]["id"] == "off")
+        .map(|event| event["command"]["status"].clone()).collect();
+    assert_eq!(statuses, vec![json!("accepted"), json!("applied_local")]);
     session.assert_packets("off", &[OP_AUTO_ATTACK]).await;
 }
 
@@ -1265,12 +1291,28 @@ async fn a_renewed_lease_still_expires_with_attack_off() {
 /// so it does not report a lease on an attack that is being stopped.
 #[tokio::test]
 async fn an_attack_with_an_off_queued_is_not_a_renewal() {
-    let mut session = Session::new().await;
-    session.dispatch("attack", json!({"kind":"attack","lease_ms":1000})).await;
-    session.drain();
-    session.host.halt("not_ready", None);
-    session.dispatch("again", json!({"kind":"attack","lease_ms":1000})).await;
-    session.assert_outcome("again", Status::Refused, "network_mailbox_busy");
+    for target in [Some(7), None] {
+        let mut session = Session::new().await;
+        session.dispatch("attack", json!({"kind":"attack","lease_ms":1000})).await;
+        session.drain();
+        session.host.halt("not_ready", None);
+        session.dispatch("again", json!({"kind":"attack","lease_ms":1000})).await;
+        session.assert_accepted("again");
+
+        session.drain();
+        session.gs.target_id = target;
+        session.retry_at(Instant::now()).await;
+        if target.is_some() {
+            session.assert_accepted("again");
+            session.drain();
+            session.host.update_knowledge(&session.gs);
+            session.assert_outcome("again", Status::Unknown, "no_server_receipt_in_protocol");
+            session.assert_packets("again", &[OP_AUTO_ATTACK]).await;
+        } else {
+            session.assert_outcome("again", Status::Refused, "no_live_npc_target_in_range");
+            session.assert_packets("again", &[]).await;
+        }
+    }
 }
 
 /// Round-1 review of PR #9: once attack is off at the network owner, a new `attack` starts it
@@ -1321,7 +1363,20 @@ async fn an_attack_behind_a_queued_on_is_not_a_renewal() {
     let mut session = Session::new().await;
     session.dispatch("attack", json!({"kind":"attack","lease_ms":1000})).await;
     session.dispatch("second", json!({"kind":"attack","lease_ms":1000})).await;
-    session.assert_outcome("second", Status::Refused, "network_mailbox_busy");
+    session.assert_accepted("second");
+
+    session.drain();
+    session.retry_at(Instant::now()).await;
+    let receipt = session.host.control.command("second").unwrap();
+    assert_eq!(receipt.status, Status::AppliedLocal);
+    assert_eq!(receipt.evidence, Some(json!({
+        "kind":"lease_extended","extends":"attack","lease_ms":1000
+    })));
+    session.drain();
+    let rows = attack_rows(&session.packets("raw=1").await);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["payload_hex"], "01000000");
+    session.assert_packets("second", &[]).await;
 }
 
 /// Attack turned on by a v1 or UI toggle has no v2 command: a renewal names `extends: null`, and
@@ -1335,6 +1390,13 @@ async fn a_renewal_of_a_v1_attack_names_no_origin() {
     session.dispatch("renew", json!({"kind":"attack","lease_ms":1000})).await;
     let receipt = session.host.control.command("renew").unwrap();
     assert_eq!(receipt.evidence, Some(json!({"kind":"lease_extended","extends":null,"lease_ms":1000})));
+    let end = session.host.attack_until.unwrap();
+    let floor = floor();
+    session.host.step(&session.gs, Some(&floor), true, end, 0.02);
+    session.drain();
+    let rows = attack_rows(&session.packets("raw=1").await);
+    assert_eq!(rows.last().unwrap()["payload_hex"], "00000000");
+    assert_eq!(rows.len(), 2);
 }
 
 /// The new zone's server starts with attack off, so the first `attack` there starts attack and
@@ -1352,4 +1414,488 @@ async fn the_first_attack_in_a_new_zone_starts_attack() {
     session.dispatch("again", json!({"kind":"attack","lease_ms":1000})).await;
     session.drain();
     session.assert_packets("again", &[OP_AUTO_ATTACK]).await;
+}
+
+#[tokio::test]
+async fn attack_mailbox_busy_is_refused_only_at_deadline() {
+    let mut session = Session::new().await;
+    assert!(session.host.command.request_attack(true));
+    session.dispatch("busy", json!({"kind":"attack","lease_ms":1000})).await;
+    session.assert_accepted("busy");
+    session.retry_at(Instant::now() + Duration::from_millis(500)).await;
+    session.assert_accepted("busy");
+    session.retry_at(Instant::now() + Duration::from_secs(2)).await;
+    session.assert_outcome("busy", Status::Refused, "network_mailbox_busy");
+    session.drain();
+    session.assert_packets("busy", &[]).await;
+}
+
+#[tokio::test]
+async fn dispatch_deadline_cancels_an_undrained_target() {
+    let mut session = Session::new().await;
+    session.dispatch("late", json!({"kind":"target","entity_id":7})).await;
+    session.assert_accepted("late");
+    session.host.control.poll_claims(Instant::now() + Duration::from_secs(2));
+    session.assert_outcome("late", Status::Refused, "dispatch_timeout");
+    session.drain();
+    session.assert_packets("late", &[]).await;
+}
+
+#[tokio::test]
+async fn target_sent_event_and_terminal_receipt_include_owned_packet_rows() {
+    let mut session = Session::new().await;
+    session.dispatch("target", json!({"kind":"target","entity_id":7})).await;
+    session.assert_accepted("target");
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("target", Status::Unknown, "no_server_receipt_in_protocol");
+
+    let trace = session.packets("command=target").await;
+    let rows: Vec<_> = trace["packets"].as_array().unwrap().iter().map(|row| row["n"].clone()).collect();
+    assert_eq!(rows.len(), 2);
+    let receipt = session.host.control.command("target").unwrap();
+    assert_eq!(receipt.evidence.unwrap()["packets"], json!(rows));
+    let events = session.host.control.events_after_for_test(0);
+    let sent = events.iter().find(|event| event["command"]["id"] == "target" && event["command"]["status"] == "sent").unwrap();
+    assert_eq!(sent["command"]["evidence"]["packets"], json!([rows[0]]));
+}
+
+#[tokio::test]
+async fn camp_toggle_settles_both_receipts_and_records_the_standing_packet() {
+    let mut session = Session::new().await;
+    session.dispatch("camp", json!({"kind":"camp"})).await;
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    assert_eq!(session.host.control.command("camp").unwrap().status, Status::Sent);
+
+    session.dispatch("toggle", json!({"kind":"say","text":"/camp"})).await;
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("camp", Status::Unknown, "cancelled");
+    let original = session.host.control.command("camp").unwrap();
+    assert_eq!(original.evidence.unwrap()["packets"], json!([1, 2]));
+    let toggle = session.host.control.command("toggle").unwrap();
+    assert_eq!(toggle.status, Status::AppliedLocal);
+    assert_eq!(toggle.evidence, Some(json!({"kind":"camp_cancelled","cancels":"camp","packets":[3]})));
+    session.assert_packets("toggle", &[OP_SPAWN_APPEARANCE]).await;
+    assert!(session.lifecycle.camp_until.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_claimed_off_is_unknown_when_finish_session_wins_before_send() {
+    let mut session = Session::new().await;
+    session.dispatch("off", json!({"kind":"attack_off"})).await;
+    let drain = session.host.command.take_attack_request(Some(session.gs.zone_epoch)).unwrap();
+    assert_eq!(drain.explicit.len(), 1);
+    session.host.finish_session(&session.gs);
+    session.assert_outcome("off", Status::Unknown, "not_ready");
+    assert_eq!(session.host.control.command("off").unwrap().evidence, None);
+    session.assert_packets("off", &[]).await;
+}
+
+#[tokio::test]
+async fn priority_stop_and_off_cancel_every_unclaimed_command_of_their_kind() {
+    let mut session = Session::new().await;
+    session.dispatch("on", json!({"kind":"attack","lease_ms":1000})).await;
+    session.dispatch("on-retry", json!({"kind":"attack","lease_ms":1000})).await;
+    session.admit("off", json!({"kind":"attack_off"})).await;
+    for id in ["on", "on-retry"] {
+        session.assert_outcome(id, Status::Refused, "superseded_by_safety_command");
+    }
+    session.retry_at(Instant::now()).await;
+    session.drain();
+    session.assert_packets("on", &[]).await;
+    session.assert_packets("on-retry", &[]).await;
+    session.assert_packets("off", &[OP_AUTO_ATTACK]).await;
+
+    session.admit("move", json!({"kind":"move_for","east":1.0,"north":0.0,"duration_ms":100})).await;
+    session.admit("stop", json!({"kind":"stop"})).await;
+    session.retry_at(Instant::now()).await;
+    session.assert_outcome("move", Status::Refused, "superseded_by_safety_command");
+    assert!(session.host.motion.is_none());
+}
+
+#[tokio::test]
+async fn explicit_off_drains_before_an_ordinary_target() {
+    let mut session = Session::new().await;
+    session.dispatch("target", json!({"kind":"target","entity_id":7})).await;
+    session.dispatch("off", json!({"kind":"attack_off"})).await;
+    session.drain();
+    let target = session.packets("command=target").await;
+    let off = session.packets("command=off").await;
+    assert!(off["packets"][0]["n"].as_u64().unwrap() < target["packets"][0]["n"].as_u64().unwrap());
+}
+
+#[tokio::test]
+async fn death_fences_an_unclaimed_target_and_leaves_off_and_stop_available() {
+    let mut session = Session::new().await;
+    session.dispatch("target", json!({"kind":"target","entity_id":7})).await;
+    session.gs.cur_hp = -100;
+    session.gs.max_hp = 100;
+    session.host.control.set_dead(true);
+    session.assert_outcome("target", Status::Refused, "dead");
+    assert_eq!(session.put("say", json!({"kind":"say","text":"here"})).await, StatusCode::CONFLICT);
+    session.assert_outcome("say", Status::Refused, "dead");
+    session.dispatch("off", json!({"kind":"attack_off"})).await;
+    session.dispatch("stop", json!({"kind":"stop"})).await;
+    session.drain();
+    session.assert_packets("target", &[]).await;
+    session.assert_packets("off", &[OP_AUTO_ATTACK]).await;
+    assert_eq!(session.host.control.command("stop").unwrap().status, Status::AppliedLocal);
+}
+
+#[tokio::test]
+async fn a_v1_off_reports_in_its_own_batch_with_later_offs_still_queued() {
+    let mut session = Session::new().await;
+    let tracker = session.host.command.actions();
+    let first = tracker.begin("v1_attack_off");
+    first.scope(async { assert!(session.host.command.request_attack(false)); }).await;
+    for _ in 1..eqoxide_command::EXPLICIT_OFFS_PER_DRAIN {
+        assert!(session.host.command.request_attack(false));
+    }
+    let last = tracker.begin("v1_attack_off");
+    last.scope(async { assert!(session.host.command.request_attack(false)); }).await;
+
+    session.drain();
+    let events = tracker.take_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id, first.id());
+    session.drain();
+    let events = tracker.take_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id, last.id());
+}
+
+#[tokio::test]
+async fn superseded_attack_never_emits_a_lease_expiration() {
+    let mut session = Session::new().await;
+    session.dispatch("attack", json!({"kind":"attack","lease_ms":1000})).await;
+    let deadline = session.host.attack_until.unwrap();
+    assert!(session.host.command.request_attack(false));
+    session.host.step(&session.gs, Some(&floor()), true, deadline, 0.02);
+    assert!(session.host.attack_until.is_none());
+    assert!(!session.host.control.events_after_for_test(0).iter()
+        .any(|event| event["kind"] == "attack_lease_expired"));
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("attack", Status::Refused, "superseded_by_safety_command");
+    session.assert_packets("attack", &[]).await;
+}
+
+#[tokio::test]
+async fn redundant_v1_on_preserves_the_v2_attack_origin() {
+    let mut session = Session::new().await;
+    session.dispatch("attack", json!({"kind":"attack","lease_ms":1000})).await;
+    session.drain();
+    assert!(session.host.command.request_attack(true));
+    session.drain();
+    session.dispatch("renew", json!({"kind":"attack","lease_ms":1000})).await;
+    let receipt = session.host.control.command("renew").unwrap();
+    assert_eq!(receipt.status, Status::AppliedLocal);
+    assert_eq!(receipt.evidence.unwrap()["extends"], "attack");
+    session.assert_packets("renew", &[]).await;
+}
+
+#[tokio::test]
+async fn failed_world_reconnect_leaves_a_zone_end_reason_for_queued_offs() {
+    let mut session = Session::new().await;
+    session.dispatch("queued", json!({"kind":"attack_off"})).await;
+
+    // The old stream retires and the reconnect fails before there is a new snapshot/epoch.
+    session.action_loop.command_state().depart_attack_zone(session.gs.zone_epoch);
+    session.dispatch("after-handoff", json!({"kind":"attack_off"})).await;
+    session.host.finish_session(&session.gs);
+    for id in ["queued", "after-handoff"] {
+        session.assert_outcome(id, Status::Refused, "stale_zone_epoch_before_dispatch");
+        session.assert_packets(id, &[]).await;
+    }
+}
+
+#[tokio::test]
+async fn an_unclassified_local_target_refusal_is_not_a_server_refusal() {
+    let mut session = Session::new().await;
+    session.dispatch("target", json!({"kind":"target","entity_id":7})).await;
+    session.host.command.actions().set_zone_epoch(session.gs.zone_epoch);
+    assert_eq!(session.host.command.take_target(), Some(7));
+    session.host.command.refuse_drained(eqoxide_command::Action::CombatTarget, "local_target_check");
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("target", Status::Unknown, "tracking_lost");
+    assert_eq!(session.host.control.command("target").unwrap().detail.as_deref(), Some("local_target_check"));
+    session.assert_packets("target", &[]).await;
+}
+
+#[tokio::test]
+async fn a_sit_cancelled_before_claim_cannot_send_its_attack_off() {
+    let mut session = Session::new().await;
+    session.engage();
+    session.dispatch("sit", json!({"kind":"sit"})).await;
+    session.host.control.poll_claims(Instant::now() + Duration::from_secs(2));
+    session.drain();
+    session.assert_outcome("sit", Status::Refused, "dispatch_timeout");
+    session.assert_packets("sit", &[]).await;
+    assert!(session.gs.auto_attack);
+    assert!(!session.gs.sitting);
+}
+
+#[tokio::test]
+async fn a_mailbox_that_frees_leaves_the_claim_deadline_in_force() {
+    let mut session = Session::new().await;
+    assert!(session.host.command.request_sit(false));
+    session.dispatch("sit", json!({"kind":"sit"})).await;
+    session.assert_accepted("sit");
+    session.drain();
+    session.retry_at(Instant::now()).await;
+    session.host.control.poll_claims(Instant::now() + Duration::from_secs(2));
+    session.assert_outcome("sit", Status::Refused, "dispatch_timeout");
+    session.drain();
+    session.assert_packets("sit", &[]).await;
+}
+
+#[tokio::test]
+async fn a_fenced_loot_execution_closes_without_taking_more_items() {
+    let mut session = Session::new().await;
+    let mut corpse = make_entity(9, "a corpse", 0.0, 0.0, 0.0, true);
+    corpse.dead = true;
+    session.gs.upsert_entity(corpse);
+    session.gs.automatic_loot = false;
+    session.dispatch("loot", json!({"kind":"loot","entity_id":9})).await;
+    session.drain();
+    session.gs.loot_queued_at = Some(Instant::now() - Duration::from_secs(1));
+    let mut loot = LootFixture::default();
+    loot.tick(&mut session.stream, &mut session.gs);
+    let mut open = vec![0; 20];
+    open[0] = 1;
+    loot.receive_traced(&mut session.stream, &mut session.gs, OP_MONEY_ON_CORPSE, &open);
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    let receipt = session.host.control.command("loot").unwrap();
+    assert_eq!(receipt.status, Status::Confirmed);
+
+    session.host.step(&session.gs, None, false, Instant::now(), 0.02);
+    loot.receive_catalog_item(&mut session.gs);
+    loot.tick(&mut session.stream, &mut session.gs);
+    loot.tick(&mut session.stream, &mut session.gs);
+    let rows = session.packets("command=loot").await;
+    let opcodes: Vec<_> = rows["packets"].as_array().unwrap().iter()
+        .map(|row| row["opcode"].as_u64().unwrap() as u16).collect();
+    assert_eq!(opcodes, [OP_LOOT_REQUEST, OP_MONEY_ON_CORPSE, OP_END_LOOT_REQUEST]);
+    assert_eq!(session.host.control.command("loot").unwrap().evidence, receipt.evidence);
+}
+
+#[tokio::test]
+async fn review_timed_out_off_leaves_attack_on_without_a_lease() {
+    let mut session = Session::new().await;
+    session.dispatch("attack", json!({"kind":"attack","lease_ms":5000})).await;
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    let deadline = session.host.attack_until.unwrap();
+
+    session.dispatch("off", json!({"kind":"attack_off"})).await;
+    session.host.control.poll_claims(Instant::now() + Duration::from_secs(2));
+    session.host.step(&session.gs, Some(&floor()), true, deadline - Duration::from_secs(1), 0.02);
+    session.assert_outcome("off", Status::Refused, "dispatch_timeout");
+    assert!(session.gs.auto_attack);
+    assert_eq!(session.host.attack_until, Some(deadline));
+}
+
+#[tokio::test]
+async fn review_timed_out_off_swallows_a_halt_off() {
+    let mut session = Session::new().await;
+    session.engage();
+    session.dispatch("off", json!({"kind":"attack_off"})).await;
+    session.host.control.poll_claims(Instant::now() + Duration::from_secs(2));
+    session.host.halt("not_ready", None);
+    session.drain();
+    assert!(!session.gs.auto_attack);
+    session.assert_outcome("off", Status::Refused, "dispatch_timeout");
+    session.assert_packets("off", &[]).await;
+    let packets = session.packets("raw=1").await;
+    let rows = attack_rows(&packets);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["payload_hex"], "00000000");
+    assert!(rows[1]["command_id"].is_null());
+}
+
+#[tokio::test]
+async fn priority_off_claims_before_camp() {
+    let mut session = Session::new().await;
+    session.dispatch("camp", json!({"kind":"camp"})).await;
+    session.dispatch("off", json!({"kind":"attack_off"})).await;
+    session.drain();
+    let off = session.packets("command=off").await;
+    let camp = session.packets("command=camp").await;
+    assert!(off["packets"][0]["n"].as_u64().unwrap() < camp["packets"][0]["n"].as_u64().unwrap());
+    assert_eq!(camp["packets"][0]["opcode"], OP_CAMP);
+}
+
+#[tokio::test]
+async fn camp_behind_a_running_legacy_camp_settles_without_sending() {
+    let mut session = Session::new().await;
+    session.host.command.request_camp(eqoxide_ipc::CampCmd::Start);
+    session.drain();
+    let initial = *session.lifecycle.camp_until.lock().unwrap();
+    session.dispatch("camp", json!({"kind":"camp"})).await;
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("camp", Status::Unknown, "tracking_lost");
+    let receipt = session.host.control.command("camp").unwrap();
+    assert_eq!(receipt.detail.as_deref(), Some("A camp was already running."));
+    assert_eq!(*session.lifecycle.camp_until.lock().unwrap(), initial);
+    session.assert_packets("camp", &[]).await;
+}
+
+#[tokio::test]
+async fn network_owner_refuses_unclaimed_target_when_death_snapshot_has_not_reached_host() {
+    let mut session = Session::new().await;
+    session.dispatch("target", json!({"kind":"target","entity_id":7})).await;
+    session.gs.player_dead = true;
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("target", Status::Refused, "dead");
+    session.assert_packets("target", &[]).await;
+}
+
+async fn loot_session() -> Session {
+    let mut session = Session::new().await;
+    let mut corpse = make_entity(9, "a corpse", 0.0, 0.0, 0.0, true);
+    corpse.dead = true;
+    session.gs.upsert_entity(corpse);
+    session.gs.automatic_loot = false;
+    session
+}
+
+#[tokio::test]
+async fn loot_reply_only_settles_the_execution_that_sent_the_open() {
+    for legacy in [false, true] {
+        let mut session = loot_session().await;
+        let mut loot = LootFixture::default();
+        if legacy {
+            assert!(session.host.command.request_loot(9));
+        } else {
+            session.dispatch("first", json!({"kind":"loot","entity_id":9})).await;
+        }
+        session.drain();
+        session.gs.loot_queued_at = Some(Instant::now() - Duration::from_secs(1));
+        loot.tick(&mut session.stream, &mut session.gs);
+        let mut reply = vec![0; 20];
+        reply[0] = 1;
+        loot.receive_traced(&mut session.stream, &mut session.gs, OP_MONEY_ON_CORPSE, &reply);
+        session.drain();
+        session.host.update_knowledge(&session.gs);
+
+        session.dispatch("next", json!({"kind":"loot","entity_id":9})).await;
+        session.drain();
+        reply[0] = 6;
+        loot.receive_traced(&mut session.stream, &mut session.gs, OP_MONEY_ON_CORPSE, &reply);
+        session.drain();
+        session.host.update_knowledge(&session.gs);
+        session.assert_accepted("next");
+        session.assert_packets("next", &[]).await;
+
+        // Close the first execution, then verify the queued request still gets its own verdict.
+        session.gs.loot_last_activity = Some(Instant::now() - Duration::from_secs(3));
+        loot.tick(&mut session.stream, &mut session.gs);
+        loot.receive(&mut session.gs, OP_LOOT_COMPLETE, vec![]);
+        session.gs.loot_queued_at = Some(Instant::now() - Duration::from_secs(1));
+        loot.tick(&mut session.stream, &mut session.gs);
+        loot.receive_traced(&mut session.stream, &mut session.gs, OP_MONEY_ON_CORPSE, &reply);
+        session.drain();
+        session.host.update_knowledge(&session.gs);
+        assert_eq!(session.host.control.command("next").unwrap().status, Status::Sent);
+        reply[0] = 1;
+        loot.receive_traced(&mut session.stream, &mut session.gs, OP_MONEY_ON_CORPSE, &reply);
+        session.drain();
+        session.host.update_knowledge(&session.gs);
+        assert_eq!(session.host.control.command("next").unwrap().status, Status::Confirmed);
+    }
+}
+
+#[tokio::test]
+async fn network_death_stops_loot_takes_but_sends_the_cleanup_close() {
+    let mut session = loot_session().await;
+    let mut loot = LootFixture::default();
+    session.dispatch("loot", json!({"kind":"loot","entity_id":9})).await;
+    session.drain();
+    session.gs.loot_queued_at = Some(Instant::now() - Duration::from_secs(1));
+    loot.tick(&mut session.stream, &mut session.gs);
+    let mut reply = vec![0; 20];
+    reply[0] = 1;
+    loot.receive_traced(&mut session.stream, &mut session.gs, OP_MONEY_ON_CORPSE, &reply);
+    loot.receive_catalog_item(&mut session.gs);
+    session.gs.player_dead = true;
+    loot.tick(&mut session.stream, &mut session.gs);
+    let trace = session.packets("command=loot").await;
+    let rows: Vec<_> = trace["packets"].as_array().unwrap().iter()
+        .map(|row| row["opcode"].as_u64().unwrap() as u16).collect();
+    assert_eq!(rows, [OP_LOOT_REQUEST, OP_MONEY_ON_CORPSE, OP_END_LOOT_REQUEST]);
+}
+
+#[tokio::test]
+async fn review2_timed_out_off_does_not_send_until_lease_expiry() {
+    let mut session = Session::new().await;
+    session.dispatch("attack", json!({"kind":"attack","lease_ms":5000})).await;
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    let deadline = session.host.attack_until.unwrap();
+
+    session.dispatch("off", json!({"kind":"attack_off"})).await;
+    session.host.control.poll_claims(Instant::now() + Duration::from_secs(2));
+    session.drain();
+    session.assert_outcome("off", Status::Refused, "dispatch_timeout");
+    assert!(session.gs.auto_attack);
+    assert_eq!(
+        session.host.command.start_or_renew_attack(false),
+        eqoxide_command::AttackStart::Renewed(Some("attack".into())),
+    );
+    session.assert_packets("off", &[]).await;
+    assert_eq!(attack_rows(&session.packets("raw=1").await).len(), 1);
+
+    session.host.step(&session.gs, Some(&floor()), true, deadline, 0.02);
+    session.drain();
+    session.drain();
+    assert!(!session.gs.auto_attack);
+    let packets = session.packets("raw=1").await;
+    let rows = attack_rows(&packets);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["payload_hex"], "00000000");
+    assert!(rows[1]["command_id"].is_null());
+}
+
+#[tokio::test]
+async fn network_death_cancels_claimed_loot_before_its_open() {
+    let mut session = loot_session().await;
+    let mut loot = LootFixture::default();
+    session.dispatch("loot", json!({"kind":"loot","entity_id":9})).await;
+    session.drain();
+    assert_eq!(session.gs.pending_loot.len(), 1);
+    session.gs.loot_queued_at = Some(Instant::now() - Duration::from_secs(1));
+
+    session.gs.player_dead = true;
+    loot.tick(&mut session.stream, &mut session.gs);
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("loot", Status::Unknown, "dead");
+    assert!(session.gs.pending_loot.is_empty());
+    session.assert_packets("loot", &[]).await;
+
+    session.gs.player_dead = false;
+    loot.tick(&mut session.stream, &mut session.gs);
+    session.assert_packets("loot", &[]).await;
+}
+
+#[tokio::test]
+async fn camp_toggle_cancels_a_queued_start_without_sending() {
+    let mut session = Session::new().await;
+    session.dispatch("camp", json!({"kind":"camp"})).await;
+    session.assert_accepted("camp");
+
+    session.dispatch("toggle", json!({"kind":"say","text":"/camp"})).await;
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("camp", Status::Refused, "cancelled");
+    let toggle = session.host.control.command("toggle").unwrap();
+    assert_eq!(toggle.status, Status::AppliedLocal);
+    assert_eq!(toggle.evidence, Some(json!({"kind":"camp_cancelled","cancels":"camp","packets":[]})));
+    assert!(session.lifecycle.camp_until.lock().unwrap().is_none());
+    session.assert_packets("camp", &[]).await;
+    session.assert_packets("toggle", &[]).await;
 }

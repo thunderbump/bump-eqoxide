@@ -3331,6 +3331,11 @@ fn apply_money_on_corpse(gs: &mut GameState, payload: &[u8]) {
         return;
     }
     let response = payload[0];
+    let command_id = gs.loot_command_id.clone();
+    if response == 6 && command_id.is_some() && !gs.loot_confirmed {
+        // LootAll trails an earlier open. A tagged request waits for its own opening reply.
+        return;
+    }
     if let Some(reason) = loot_refusal_reason(response) {
         // The corpse never opened — say so honestly (distinct from "Looting complete") instead of
         // letting the auto-loot timer silently declare the session done with zero items (#346).
@@ -3341,7 +3346,7 @@ fn apply_money_on_corpse(gs: &mut GameState, payload: &[u8]) {
         gs.loot_last_activity = None;
         gs.loot_end_requested_at = None;
         if let Some(corpse_id) = corpse_id {
-            gs.push_ack(ServerAck::LootRefused { corpse_id, reason });
+            gs.push_ack(ServerAck::LootRefused { corpse_id, command_id, reason });
         }
         let msg = format!("Loot refused: {reason}");
         gs.log_msg("loot", &msg);
@@ -3355,7 +3360,9 @@ fn apply_money_on_corpse(gs: &mut GameState, payload: &[u8]) {
     }
     // Normal(1) / Normal2(3) / LootAll(6) — the server accepted the request.
     if let Some(corpse_id) = gs.loot_current_corpse {
-        gs.push_ack(ServerAck::LootOpened { corpse_id });
+        if command_id.is_none() || !gs.loot_confirmed {
+            gs.push_ack(ServerAck::LootOpened { corpse_id, command_id });
+        }
     }
     gs.loot_confirmed = true;
     gs.loot_last_activity = Some(std::time::Instant::now());
@@ -5240,7 +5247,7 @@ mod tests {
         gs.loot_confirmed = true;
         gs.loot_current_corpse = Some(7);
         gs.loot_end_requested_at = Some(std::time::Instant::now());
-        super::apply_packet(&mut gs, &AppPacket {
+        super::apply_packet(&mut gs, &AppPacket { trace_n: None,
             opcode: crate::protocol::OP_LOOT_COMPLETE,
             payload: Vec::new(), // OP_LootComplete is a 0-byte packet (corpse.cpp EndLoot)
         });
@@ -5266,7 +5273,7 @@ mod tests {
         assert_eq!(gs.target_id, Some(10));
 
         // Server force-targets spawn 42 (e.g. Sense Undead points us at the nearest undead).
-        super::apply_packet(&mut gs, &AppPacket {
+        super::apply_packet(&mut gs, &AppPacket { trace_n: None,
             opcode: crate::protocol::OP_TARGET_COMMAND,
             payload: 42u32.to_le_bytes().to_vec(), // ClientTarget_Struct = single u32 new_target
         });
@@ -5275,7 +5282,7 @@ mod tests {
             "target_name must reflect the NEW server-chosen target, not the stale one");
 
         // new_target == 0 is EQEmu's clear-target sentinel (merc-hire clear).
-        super::apply_packet(&mut gs, &AppPacket {
+        super::apply_packet(&mut gs, &AppPacket { trace_n: None,
             opcode: crate::protocol::OP_TARGET_COMMAND,
             payload: 0u32.to_le_bytes().to_vec(),
         });
@@ -7186,14 +7193,14 @@ mod tests {
             ServerAck::DoorMoved { door_id: 7 },
             ServerAck::SpellMemorized { slot: 2 },
             ServerAck::SpellUnmemorized { slot: 3 },
-            ServerAck::LootOpened { corpse_id: 42 },
+            ServerAck::LootOpened { corpse_id: 42, command_id: None },
         ]);
 
         let mut gs = GameState::new();
         gs.loot_session_active = true;
         gs.loot_current_corpse = Some(42);
         apply_money_on_corpse(&mut gs, &money_on_corpse_payload(5, 0, 0, 0, 0));
-        assert_eq!(gs.server_acks, vec![ServerAck::LootRefused { corpse_id: 42, reason: "too far away" }]);
+        assert_eq!(gs.server_acks, vec![ServerAck::LootRefused { corpse_id: 42, command_id: None, reason: "too far away" }]);
 
         let mut gs = GameState::new();
         apply_money_on_corpse(&mut gs, &money_on_corpse_payload(1, 0, 0, 0, 0)); // no session: stale
@@ -9387,7 +9394,7 @@ mod tests {
             gs.player_id = sid as u32;
             gs.cur_hp = 441; gs.max_hp = 441; gs.hp_pct = 100.0;
 
-            super::apply_packet(&mut gs, &crate::transport::AppPacket {
+            super::apply_packet(&mut gs, &crate::transport::AppPacket { trace_n: None,
                 opcode: crate::protocol::OP_HP_UPDATE, payload: hp_update_wire(sid, 214, 441),
             });
 
@@ -9410,7 +9417,7 @@ mod tests {
             gs.player_id = player as u32;
             gs.cur_hp = 441; gs.max_hp = 441; gs.hp_pct = 100.0;
 
-            super::apply_packet(&mut gs, &crate::transport::AppPacket {
+            super::apply_packet(&mut gs, &crate::transport::AppPacket { trace_n: None,
                 opcode: crate::protocol::OP_HP_UPDATE, payload: hp_update_wire(other, 1, 441),
             });
 
@@ -9438,7 +9445,7 @@ mod tests {
             let mut payload = Vec::with_capacity(3);
             payload.extend_from_slice(&(sid as u16).to_le_bytes());
             payload.push(37u8);
-            super::apply_packet(&mut gs, &crate::transport::AppPacket {
+            super::apply_packet(&mut gs, &crate::transport::AppPacket { trace_n: None,
                 opcode: crate::protocol::OP_MOB_HEALTH, payload,
             });
 
@@ -9488,7 +9495,7 @@ mod corpse_catalog_inventory_tests {
         let mut gs = GameState::new();
         let mut catalog = 0x66u32.to_le_bytes().to_vec();
         catalog.extend(crate::item::tests::fixture());
-        let packet = crate::transport::AppPacket {
+        let packet = crate::transport::AppPacket { trace_n: None,
             opcode: OP_ITEM_PACKET,
             payload: catalog,
         };
@@ -9502,7 +9509,7 @@ mod corpse_catalog_inventory_tests {
         acquired.extend(crate::item::tests::fixture());
         apply_packet(
             &mut gs,
-            &crate::transport::AppPacket {
+            &crate::transport::AppPacket { trace_n: None,
                 opcode: OP_ITEM_PACKET,
                 payload: acquired,
             },
@@ -9524,7 +9531,7 @@ mod received_bag_item_tests {
         payload.extend(blob);
         apply_packet(
             gs,
-            &crate::transport::AppPacket {
+            &crate::transport::AppPacket { trace_n: None,
                 opcode: OP_ITEM_PACKET,
                 payload,
             },

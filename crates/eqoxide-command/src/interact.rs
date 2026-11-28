@@ -81,13 +81,6 @@ impl CommandState {
         self.enqueue(&self.interact.sit, sit, false, Action::InteractSit)
     }
 
-    /// Publish attack-off before the sit request can drain, once the sit slot is reserved.
-    pub fn request_sit_with_attack_off(&self, command: &str) -> bool {
-        self.enqueue_after(&self.interact.sit, true, false, Action::InteractSit, || {
-            self.overwrite_attack_off(Some(command));
-        })
-    }
-
     /// Run/walk toggle (#625): `Some(true)` = run, `Some(false)` = walk (POST /v1/interact/{run,walk},
     /// the Actions window's Run/Walk button). The drain sends `OP_SetRunMode` (0x009f) and switches
     /// the local movement speed to match.
@@ -158,6 +151,17 @@ impl CommandState {
 
     pub fn take_sit_with_command(&self) -> Option<TracedRequest<bool>> {
         self.dequeue_with_command(&self.interact.sit)
+    }
+
+    /// Claim a tagged sit before the combat drain so its safety off can go first.
+    pub fn take_headless_sit(&self) -> Option<TracedRequest<bool>> {
+        let mut slot = self.interact.sit.lock().unwrap();
+        let key = std::sync::Arc::as_ptr(&self.interact.sit) as usize;
+        if *slot != Some(true) || !self.actions.has_claim(key) {
+            return None;
+        }
+        let sit = slot.take()?;
+        self.actions.drain(key).ok().map(|command| (sit, command))
     }
 
     /// Drain a pending run/walk toggle request (#625).

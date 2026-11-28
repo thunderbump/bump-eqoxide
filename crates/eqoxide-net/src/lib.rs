@@ -82,8 +82,10 @@ pub mod testkit {
         gs: &mut GameState,
         lifecycle: &gameplay::GameplayLifecycle,
     ) {
-        gameplay::drain_camp(action_loop, stream, gs, &lifecycle.camp, &lifecycle.camp_until);
-        action_loop.tick(stream, gs);
+        let (priority_attack, _) = gameplay::drain_priority_and_camp(
+            action_loop, stream, gs, &lifecycle.camp, &lifecycle.camp_until,
+        );
+        action_loop.tick_after_priority(stream, gs, priority_attack);
     }
 
     #[derive(Default)]
@@ -95,8 +97,14 @@ pub mod testkit {
         }
 
         pub fn receive(&mut self, gs: &mut GameState, opcode: u16, payload: Vec<u8>) {
-            let packet = crate::AppPacket { opcode, payload };
+            let packet = crate::AppPacket { trace_n: None, opcode, payload };
             crate::packet_handler::apply_packet(gs, &packet);
+            self.0.observe(gs, &packet, std::time::Instant::now());
+        }
+
+        pub fn receive_traced(&mut self, stream: &mut EqStream, gs: &mut GameState, opcode: u16, payload: &[u8]) {
+            let packet = stream.capture_fixture_packet(opcode, payload);
+            gameplay::apply_gameplay_packet(stream, gs, &packet);
             self.0.observe(gs, &packet, std::time::Instant::now());
         }
 
