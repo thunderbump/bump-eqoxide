@@ -271,6 +271,37 @@ async fn awaited_buy_times_out_without_server_evidence() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn unanswered_merchant_open_and_buy_report_elapsed_network_deadline() {
+    let mut open = Session::new().await;
+    let mut buy = Session::new().await;
+    open.dispatch("open", json!({"kind":"merchant_open","entity_id":8})).await;
+    buy.dispatch("buy", json!({"kind":"buy","slot":2,"quantity":1})).await;
+    open.drain();
+    buy.drain();
+    open.assert_packets("open", &[OP_SHOP_REQUEST]).await;
+    buy.assert_packets("buy", &[OP_SHOP_REQUEST, OP_SHOP_PLAYER_BUY]).await;
+
+    // The network reaper uses wall time. Keep the host clock paused so its eight-second timeout
+    // cannot satisfy these assertions when the network fails to report its six-second reap.
+    let started = tokio::time::Instant::now();
+    std::thread::sleep(Duration::from_millis(6200));
+    open.drain();
+    buy.drain();
+    let mut outcomes = Vec::new();
+    for (session, id) in [(&mut open, "open"), (&mut buy, "buy")] {
+        let completion = session.host.completions.1.recv().await.unwrap();
+        session.host.apply_completion(completion);
+        let receipt = session.host.control.command(id).unwrap();
+        outcomes.push((receipt.status, receipt.reason));
+    }
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(outcomes, vec![
+        (Status::Unknown, Some("no_server_evidence_within_window".into())),
+        (Status::Unknown, Some("no_server_evidence_within_window".into())),
+    ]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn reaped_merchant_open_reports_tracking_lost() {
     let mut session = Session::new().await;
     let started = tokio::time::Instant::now();
@@ -305,6 +336,17 @@ async fn target_despawned_before_drain_reports_entity_not_received() {
     session.drain();
     session.host.update_knowledge(&session.gs);
     session.assert_outcome("target", Status::Refused, "entity_not_received");
+    session.assert_packets("target", &[]).await;
+}
+
+#[tokio::test]
+async fn stale_network_epoch_refuses_target_without_sending_packets() {
+    let mut session = Session::new().await;
+    session.dispatch("target", json!({"kind":"target","entity_id":7})).await;
+    session.gs.zone_epoch += 1;
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("target", Status::Refused, "stale_zone_epoch_before_dispatch");
     session.assert_packets("target", &[]).await;
 }
 
@@ -507,6 +549,16 @@ async fn explicit_loot_owns_open_take_and_close() {
     let mut open = vec![0; 20];
     open[0] = 1;
     loot.receive(&mut session.gs, OP_MONEY_ON_CORPSE, open.clone());
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    let receipt = session.host.control.command("loot-1").unwrap();
+    assert_eq!((receipt.status, receipt.reason), (Status::Confirmed, None));
+    assert_eq!(receipt.evidence, Some(json!({
+        "kind": "server_action_receipt",
+        "action": "headless_command",
+        "detail": "corpse_opened",
+    })));
+
     loot.receive_catalog_item(&mut session.gs);
     loot.tick(&mut session.stream, &mut session.gs);
     let mut item_ack = vec![0; 20];

@@ -16,7 +16,7 @@ use crate::protocol::*;
 use crate::transport::EqStream;
 use eqoxide_command::Action;
 use eqoxide_core::game_state::{GameState, ServerAck, ZonePoint};
-use eqoxide_ipc::{TradeCmd, CampCmd};
+use eqoxide_ipc::{TradeCmd, CampCmd, CommandResult};
 
 /// Min interval (ms) between OP_ClientUpdate sends while moving (native `0x118` = 280 ms).
 const POS_SEND_MOVING_MS: u128 = 280;
@@ -1060,9 +1060,8 @@ impl ActionLoop {
     /// Here we drop any slot whose `sent_at` has exceeded its per-command reap deadline
     /// (`SHOP_PENDING_REAP` for buy/open, `CAST_PENDING_REAP` for cast — each `>=` the HTTP timeout the
     /// caller already gave up on, so a genuine late echo would have fulfilled the slot BEFORE we reap
-    /// it). HONESTY: the parked receiver has already timed out and returned 202, so we simply DROP the
-    /// `Sender` (dropping closes the channel; no late `Resolved`/`Unconfirmed` is fabricated) — the
-    /// only effect is unblocking the next same-type command. Swept at the TOP of `tick`, before
+    /// it). A merchant reap signals `EvidenceTimedOut` to any still-waiting headless receiver.
+    /// The cast reap closes its channel. Swept at the TOP of `tick`, before
     /// `drain_merchant`/`drain_cast`, so the same tick that reaps also admits the waiting command.
     ///
     /// The awaited GIVE is NOT swept here: it lives in `give_state` (not a `pending_*` slot) and its
@@ -1077,13 +1076,15 @@ impl ActionLoop {
     fn reap_expired_pending(&mut self) {
         let now = Instant::now();
         if self.pending_buy.as_ref().is_some_and(|p| p.sent_at.elapsed() >= SHOP_PENDING_REAP) {
-            let p = self.pending_buy.take().unwrap(); // drop the Sender — caller already got its 202
+            let p = self.pending_buy.take().unwrap();
             self.reaped_buy_keys.push(((p.merchant_id, p.slot), now + ECHO_QUARANTINE));
+            let _ = p.tx.send(CommandResult::EvidenceTimedOut);
             tracing::warn!("EQ: #492 reaped a stranded awaited BUY (merchant={} slot={}, no resolving packet within {SHOP_PENDING_REAP:?}) — later buys unblocked; key quarantined against a stale echo for {ECHO_QUARANTINE:?}", p.merchant_id, p.slot);
         }
         if self.pending_open.as_ref().is_some_and(|p| p.sent_at.elapsed() >= SHOP_PENDING_REAP) {
             let p = self.pending_open.take().unwrap();
             self.reaped_open_keys.push((p.merchant_id, now + ECHO_QUARANTINE));
+            let _ = p.tx.send(CommandResult::EvidenceTimedOut);
             tracing::warn!("EQ: #492 reaped a stranded awaited OPEN (merchant={}, no resolving packet within {SHOP_PENDING_REAP:?}) — later opens unblocked; key quarantined for {ECHO_QUARANTINE:?}", p.merchant_id);
         }
         if self.pending_cast.as_ref().is_some_and(|p| p.sent_at.elapsed() >= CAST_PENDING_REAP) {
@@ -6342,8 +6343,7 @@ mod tests {
         nav.pending_buy.as_mut().unwrap().sent_at = Instant::now() - (SHOP_PENDING_REAP + Duration::from_secs(1));
         nav.reap_expired_pending();
         assert!(nav.pending_buy.is_none(), "A must be reaped");
-        assert!(matches!(resp_a.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed)),
-            "A's Sender is dropped on reap (its caller already got a 202)");
+        assert_eq!(resp_a.try_recv(), Ok(CommandResult::EvidenceTimedOut));
 
         // Buy B — SAME merchant+slot — is admitted (liveness fix) and parks.
         let (tx_b, mut resp_b) = tokio::sync::oneshot::channel();
@@ -6359,13 +6359,11 @@ mod tests {
             "B must NOT be credited with A's stale echo — that would be a silent wrong Resolved");
         assert!(nav.pending_buy.is_some(), "the stale echo is dropped, leaving B still parked");
 
-        // B (ambiguous same key during the window) can only reap to an honest Unconfirmed — never a
-        // fabricated success from a stale echo.
+        // B's evidence window elapses because the stale echo could belong to A.
         nav.pending_buy.as_mut().unwrap().sent_at = Instant::now() - (SHOP_PENDING_REAP + Duration::from_secs(1));
         nav.reap_expired_pending();
         assert!(nav.pending_buy.is_none(), "B reaps rather than resolving on an ambiguous echo");
-        assert!(matches!(resp_b.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed)),
-            "B ends Unconfirmed/202 (Sender dropped), never a wrong 200");
+        assert_eq!(resp_b.try_recv(), Ok(CommandResult::EvidenceTimedOut));
     }
 
     #[tokio::test]

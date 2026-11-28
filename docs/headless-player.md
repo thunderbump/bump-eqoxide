@@ -171,7 +171,8 @@ after dispatch, or `inventory_move` with `item_not_in_slot` if the source slot b
 This host leaves queued network work accepted until an actual drain outcome or correlated reply;
 it does not manufacture a send receipt. Buy and merchant-open confirmation comes from the real
 server echo. A command without a correlated protocol receipt can report `unknown` with
-`no_server_receipt_in_protocol`. An elapsed receipt deadline, including a loot open timeout, reports
+`no_server_receipt_in_protocol`. An elapsed receipt deadline, including a loot open timeout or the
+network's six-second merchant evidence window, reports
 `unknown` with `no_server_evidence_within_window`. A live merchant wait abandoned before its deadline
 reports `unknown` with `tracking_lost`. Local attack toggles do not prove landed melee; local chat echoes
 do not prove delivery. Sell/inventory writes block further transactions until a fresh process;
@@ -360,7 +361,8 @@ appear. Contiguous future packets and later fills of an existing hole keep the s
 Automatic corpse looting and automatic zone-line requests are disabled for CPU sessions.
 Only explicit `loot` requests begin looting, including for the character's own kills. The ordinary
 flow requests each received corpse catalog slot once, one item at a time. An unacknowledged take
-is never retried automatically. `confirmed` with `corpse_opened` proves the open handshake only.
+is never retried automatically. A `confirmed` receipt carries `corpse_opened` in `evidence.detail`
+and proves the open handshake only. The receipt omits `reason`.
 Corpse catalog packets and take acknowledgements never credit player inventory; acquisition needs
 a separate server inventory packet, and persistence still needs normal save/relog evidence.
 

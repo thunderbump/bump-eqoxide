@@ -398,19 +398,20 @@ impl Host {
                 let evidence = (status==Status::Confirmed).then(||json!({"kind":"server_action_receipt","action":event.kind,"detail":event.reason}));
                 // Translate at the v2 boundary so the network drain and v1 feed keep their codes.
                 let (reason, detail) = match (status, event.reason.as_str()) {
-                    (Status::Refused, "target_missing") => ("entity_not_received".into(), None),
-                    (Status::Refused, "item_missing") => ("item_not_in_slot".into(), None),
-                    (Status::Unknown, "loot_open_timeout") => ("no_server_evidence_within_window".into(), None),
+                    (Status::Confirmed, _) => (None, None),
+                    (Status::Refused, "target_missing") => (Some("entity_not_received".into()), None),
+                    (Status::Refused, "item_missing") => (Some("item_not_in_slot".into()), None),
+                    (Status::Unknown, "loot_open_timeout") => (Some("no_server_evidence_within_window".into()), None),
                     (Status::Refused, "stale_zone_epoch_before_dispatch" | "superseded_by_safety_command") => {
-                        (event.reason, None)
+                        (Some(event.reason), None)
                     }
                     // The remaining refusal is the loot server's reply. Even its one-word
                     // fallback ("refused") is detail.
-                    (Status::Refused, _) => ("server_refused".into(), Some(event.reason)),
-                    _ => (event.reason, None),
+                    (Status::Refused, _) => (Some("server_refused".into()), Some(event.reason)),
+                    _ => (Some(event.reason), None),
                 };
                 let _ = self.control.publish_outcome_with_detail(
-                    &id, status, Some(reason), detail, evidence,
+                    &id, status, reason, detail, evidence,
                 );
                 if transaction {
                     // The receipt as it stands, not this report: a fenced `unknown` stays unknown,
@@ -883,7 +884,7 @@ async fn await_outcome<T: serde::Serialize>(
             Some("tracking_lost".into()),
             None,
         ),
-        Err(_) => (
+        Ok(Ok(ipc::CommandResult::EvidenceTimedOut)) | Err(_) => (
             Status::Unknown,
             Some("no_server_evidence_within_window".into()),
             None,
