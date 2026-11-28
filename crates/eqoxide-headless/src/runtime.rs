@@ -396,7 +396,22 @@ impl Host {
                     _ => Status::Unknown,
                 };
                 let evidence = (status==Status::Confirmed).then(||json!({"kind":"server_action_receipt","action":event.kind,"detail":event.reason}));
-                let _ = self.control.publish_outcome(&id, status, Some(event.reason.clone()), evidence);
+                // Translate at the v2 boundary so the network drain and v1 feed keep their codes.
+                let (reason, detail) = match (status, event.reason.as_str()) {
+                    (Status::Refused, "target_missing") => ("entity_not_received".into(), None),
+                    (Status::Refused, "item_missing") => ("item_not_in_slot".into(), None),
+                    (Status::Unknown, "loot_open_timeout") => ("no_server_evidence_within_window".into(), None),
+                    (Status::Refused, "stale_zone_epoch_before_dispatch" | "superseded_by_safety_command") => {
+                        (event.reason, None)
+                    }
+                    // The remaining refusal is the loot server's reply. Even its one-word
+                    // fallback ("refused") is detail.
+                    (Status::Refused, _) => ("server_refused".into(), Some(event.reason)),
+                    _ => (event.reason, None),
+                };
+                let _ = self.control.publish_outcome_with_detail(
+                    &id, status, Some(reason), detail, evidence,
+                );
                 if transaction {
                     // The receipt as it stands, not this report: a fenced `unknown` stays unknown,
                     // and so does the latch, whatever arrives later.
@@ -863,7 +878,12 @@ async fn await_outcome<T: serde::Serialize>(
             let (reason, detail) = if is_code { (text, None) } else { ("server_refused".to_owned(), Some(text)) };
             return Completion { id, status: Status::Refused, reason: Some(reason), detail, evidence: None, transaction };
         }
-        _ => (
+        Ok(Ok(ipc::CommandResult::Unconfirmed) | Err(_)) => (
+            Status::Unknown,
+            Some("tracking_lost".into()),
+            None,
+        ),
+        Err(_) => (
             Status::Unknown,
             Some("no_server_evidence_within_window".into()),
             None,

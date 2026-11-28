@@ -80,7 +80,7 @@ A command ID is never reusable in a session, including an ID refused at admissio
 - A 503 consumes no identity, so the same ID can be retried.
 - A refusal at admission returns 409 with the receipt and `"admitted": false`.
 - A body sent without `Content-Type: application/json` is 415 and consumes nothing.
-- A server's refusal of an awaited command (merchant open, buy) has reason `server_refused`, with
+- A server's refusal of merchant open, buy, or loot has reason `server_refused`, with
   the server's text in `detail`.
 - An awaited command's receipt can be visible shortly before state shows the inventory or merchant
   revision it changed: the network owner resolves the request before it publishes the new state.
@@ -165,11 +165,15 @@ A rejected mailbox request is `network_mailbox_busy`. Other dispatch refusals id
 | `sell`, `inventory_move`: item missing from the requested slot | `item_not_in_slot` |
 | `sell`: requested quantity exceeds the stack | `quantity_exceeds_stack` |
 
+The network drain can also refuse `target` with `entity_not_received` if the target despawns
+after dispatch, or `inventory_move` with `item_not_in_slot` if the source slot becomes empty.
+
 This host leaves queued network work accepted until an actual drain outcome or correlated reply;
 it does not manufacture a send receipt. Buy and merchant-open confirmation comes from the real
 server echo. A command without a correlated protocol receipt can report `unknown` with
-`no_server_receipt_in_protocol`. A receipt wait that expires reports `unknown` with
-`no_server_evidence_within_window`. Local attack toggles do not prove landed melee; local chat echoes
+`no_server_receipt_in_protocol`. An elapsed receipt deadline, including a loot open timeout, reports
+`unknown` with `no_server_evidence_within_window`. A live merchant wait abandoned before its deadline
+reports `unknown` with `tracking_lost`. Local attack toggles do not prove landed melee; local chat echoes
 do not prove delivery. Sell/inventory writes block further transactions until a fresh process;
 an ambiguous buy does too. A buy that exceeds the eight-second receipt wait stays blocked
 until a fresh process, even if a later zone fence proves that no packet was sent. Late in-process

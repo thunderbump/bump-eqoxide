@@ -179,6 +179,20 @@ async fn dispatch_refuses_non_lootable_entities_and_attack_without_a_live_npc() 
 }
 
 #[tokio::test]
+async fn loot_dispatch_distinguishes_missing_and_distant_corpses() {
+    let mut session = Session::new().await;
+    let [x, y, z] = session.host.published_position.unwrap();
+    let mut corpse = make_entity(9, "NPC corpse", x + 21.0, y, z, true);
+    corpse.dead = true;
+    session.gs.upsert_entity(corpse);
+
+    session.dispatch("loot-missing", json!({"kind":"loot","entity_id":99})).await;
+    session.assert_outcome("loot-missing", Status::Refused, "entity_not_received");
+    session.dispatch("loot-distant", json!({"kind":"loot","entity_id":9})).await;
+    session.assert_outcome("loot-distant", Status::Refused, "entity_out_of_range");
+}
+
+#[tokio::test]
 async fn dispatch_distinguishes_transaction_preconditions() {
     let mut session = Session::new().await;
     for (id, operation, reason) in [
@@ -232,8 +246,8 @@ async fn dispatch_fences_stale_epoch_before_readiness() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn dispatch_receipts_report_missing_protocol_receipt_or_timed_out_evidence() {
+#[tokio::test]
+async fn dispatch_receipts_report_missing_protocol_receipt() {
     let mut session = Session::new().await;
     session.dispatch("target", json!({"kind":"target","entity_id":7})).await;
     session.drain();
@@ -242,22 +256,67 @@ async fn dispatch_receipts_report_missing_protocol_receipt_or_timed_out_evidence
 
     session.dispatch("camp", json!({"kind":"camp"})).await;
     session.assert_outcome("camp", Status::Unknown, "no_server_receipt_in_protocol");
-
-    session.dispatch("target-timeout", json!({"kind":"target","entity_id":7})).await;
-    tokio::time::advance(Duration::from_secs(31)).await;
-    session.host.command.actions().expire();
-    session.host.update_knowledge(&session.gs);
-    session.assert_outcome("target-timeout", Status::Unknown, "no_server_evidence_within_window");
 }
 
 #[tokio::test(start_paused = true)]
 async fn awaited_buy_times_out_without_server_evidence() {
     let mut session = Session::new().await;
+    let started = tokio::time::Instant::now();
     session.dispatch("buy-timeout", json!({"kind":"buy","slot":2,"quantity":1})).await;
     session.drain();
     let completion = session.host.completions.1.recv().await.unwrap();
     session.host.apply_completion(completion);
+    assert!(started.elapsed() >= Duration::from_secs(8));
     session.assert_outcome("buy-timeout", Status::Unknown, "no_server_evidence_within_window");
+}
+
+#[tokio::test(start_paused = true)]
+async fn reaped_merchant_open_reports_tracking_lost() {
+    let mut session = Session::new().await;
+    let started = tokio::time::Instant::now();
+    session.dispatch("open", json!({"kind":"merchant_open","entity_id":8})).await;
+    session.drain();
+    session.assert_packets("open", &[OP_SHOP_REQUEST]).await;
+    session.action_loop.reap_pending_open();
+    let completion = session.host.completions.1.recv().await.unwrap();
+    session.host.apply_completion(completion);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    session.assert_outcome("open", Status::Unknown, "tracking_lost");
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_merchant_open_sender_reports_tracking_lost() {
+    let mut session = Session::new().await;
+    session.dispatch("open", json!({"kind":"merchant_open","entity_id":8})).await;
+    session.drain();
+    session.assert_packets("open", &[OP_SHOP_REQUEST]).await;
+    drop(session.action_loop);
+    let completion = session.host.completions.1.recv().await.unwrap();
+    session.host.apply_completion(completion);
+    let receipt = session.host.control.command("open").unwrap();
+    assert_eq!((receipt.status, receipt.reason.as_deref()), (Status::Unknown, Some("tracking_lost")));
+}
+
+#[tokio::test]
+async fn target_despawned_before_drain_reports_entity_not_received() {
+    let mut session = Session::new().await;
+    session.dispatch("target", json!({"kind":"target","entity_id":7})).await;
+    session.gs.remove_entity(7);
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("target", Status::Refused, "entity_not_received");
+    session.assert_packets("target", &[]).await;
+}
+
+#[tokio::test]
+async fn inventory_item_removed_before_drain_reports_item_not_in_slot() {
+    let mut session = Session::new().await;
+    session.dispatch("move", json!({"kind":"inventory_move","from_slot":23,"to_slot":24,"quantity":1})).await;
+    session.gs.inventory.clear();
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("move", Status::Refused, "item_not_in_slot");
+    session.assert_packets("move", &[]).await;
 }
 
 /// Removing the generic dispatch tag or either target-drain tag loses a row for this command.
@@ -499,7 +558,35 @@ async fn explicit_loot_owns_defensive_close_after_open_timeout() {
     session.gs.loot_last_activity = Some(Instant::now() - Duration::from_secs(6));
     loot.tick(&mut session.stream, &mut session.gs);
     assert!(session.gs.loot_defensive_close_at.is_some());
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("loot-timeout", Status::Unknown, "no_server_evidence_within_window");
     session.assert_packets("loot-timeout", &[OP_LOOT_REQUEST, OP_END_LOOT_REQUEST]).await;
+}
+
+#[tokio::test]
+async fn loot_server_refusal_preserves_reply_as_detail() {
+    for (response, detail) in [(5, "too far away"), (255, "refused")] {
+        let mut session = Session::new().await;
+        let mut corpse = make_entity(9, "NPC corpse", 0.0, 0.0, 0.0, true);
+        corpse.dead = true;
+        session.gs.upsert_entity(corpse);
+        session.dispatch("loot", json!({"kind":"loot","entity_id":9})).await;
+        session.drain();
+        session.gs.loot_queued_at = Some(Instant::now() - Duration::from_secs(1));
+        let mut loot = LootFixture::default();
+        loot.tick(&mut session.stream, &mut session.gs);
+        session.assert_packets("loot", &[OP_LOOT_REQUEST]).await;
+
+        let mut payload = vec![0; 20];
+        payload[0] = response;
+        loot.receive(&mut session.gs, OP_MONEY_ON_CORPSE, payload);
+        session.drain();
+        session.host.update_knowledge(&session.gs);
+        session.assert_outcome("loot", Status::Refused, "server_refused");
+        let receipt = session.host.control.command("loot").unwrap();
+        assert_eq!(receipt.detail.as_deref(), Some(detail));
+    }
 }
 
 /// The physics publication, moving sender, and expiry/rest path all carry the move ID.
