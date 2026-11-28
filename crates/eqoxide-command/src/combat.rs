@@ -115,9 +115,20 @@ impl CommandState {
         });
     }
 
-    /// Whether an off is waiting in the attack slot for the network owner.
-    pub fn attack_off_queued(&self) -> bool {
-        *self.combat.attack.lock().unwrap() == Some(false)
+    /// A new `attack` is a lease renewal when the network owner's last attack request left attack
+    /// on and nothing is queued behind it (design A2.4). Returns the command that turned attack
+    /// on (`None` for a v1 or UI toggle), or `None` when this would not be a renewal: attack off,
+    /// an off queued to stop it, or an on queued but not yet taken.
+    pub fn attack_renewal(&self) -> Option<Option<std::sync::Arc<str>>> {
+        let slot = self.combat.attack.lock().unwrap();
+        let wire = self.combat.attack_wire.lock().unwrap();
+        (slot.is_none() && wire.on).then(|| wire.origin.clone())
+    }
+
+    /// The network owner's zone change: the new zone's server starts with attack off.
+    pub fn attack_wire_reset(&self) {
+        let _slot = self.combat.attack.lock().unwrap();
+        *self.combat.attack_wire.lock().unwrap() = Default::default();
     }
 
     /// Consider a spawn (POST /v1/combat/consider, the Consider button) — con color/faction reply.
@@ -202,6 +213,12 @@ impl CommandState {
             Ok(command) => command,
             Err(()) if !explicit.is_empty() => None,
             Err(()) => return None,
+        };
+        // Whatever the network owner then sends, this request decides the state: an on turns
+        // attack on, owned by its command; any off leaves it off.
+        *self.combat.attack_wire.lock().unwrap() = eqoxide_ipc::AttackWire {
+            on,
+            origin: if on { command.clone() } else { None },
         };
         Some(AttackDrain { on, command, explicit })
     }

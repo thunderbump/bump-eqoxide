@@ -257,6 +257,7 @@ fn main() {
         attack:     Arc::new(Mutex::new(None)),
         attack_off_explicit: Default::default(),
         attack_off_settled: Default::default(),
+        attack_wire: Default::default(),
         cast:       Arc::new(Mutex::new(None)),
         cast_await: Arc::new(Mutex::new(None)),
         mem_spell: Arc::new(Mutex::new(None)),

@@ -1930,6 +1930,7 @@ impl ActionLoop {
             self.auto_attack_epoch = gs.zone_epoch;
             self.auto_attack = false;
             gs.auto_attack = false;
+            self.command.attack_wire_reset();
         }
         let Some(drain) = self.command.take_attack_request(Some(gs.zone_epoch)) else { return; };
         if drain.on {
