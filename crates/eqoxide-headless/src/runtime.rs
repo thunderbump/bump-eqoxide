@@ -126,6 +126,8 @@ struct Host {
     ending_motion: Option<Arc<str>>,
     attack_until: Option<Instant>,
     attack_start: Option<Arc<ClaimSlot>>,
+    /// The last `target` command queued, and the entity it targets.
+    last_target: Option<(u32, String)>,
     /// An explicit off replaces the lease only after the network owner claims it.
     attack_off_claim: Option<Arc<ClaimSlot>>,
     halt_on_claim: Option<(Arc<ClaimSlot>, &'static str)>,
@@ -445,6 +447,17 @@ impl Host {
                     _ => Status::Unknown,
                 };
                 let evidence = match status {
+                    Status::Confirmed if event.reason == "attributed_swing" => {
+                        let swing = self.command.attack_confirmation(&id);
+                        let target = swing.as_ref().map(|swing| swing.target);
+                        Some(json!({
+                            "kind": "attributed_swing",
+                            "target_entity": target,
+                            "target_command": self.last_target.as_ref()
+                                .filter(|(entity, _)| Some(*entity) == target).map(|(_, command)| command),
+                            "combat_id": swing.map(|swing| swing.combat_id),
+                        }))
+                    }
                     Status::Confirmed => Some(json!({"kind":"server_action_receipt","action":event.kind,"detail":event.reason})),
                     Status::AppliedLocal => Some(json!({"kind":event.reason,"cancels":event.related_command.as_deref()})),
                     _ => None,
@@ -688,6 +701,8 @@ impl Host {
                 let camp = explicit_camp || operation.is_camp_toggle();
                 let kind = if camp { "camp" } else if matches!(operation, Operation::Loot { .. }) {
                     "loot"
+                } else if matches!(operation, Operation::Attack { .. }) {
+                    "attack"
                 } else {
                     "headless_command"
                 };
@@ -710,7 +725,13 @@ impl Host {
                             }
                             Operation::Target { entity_id } => {
                                 require_live_entity(gs, me, entity_id as u32, 500.0)?;
-                                self.command.request_target(entity_id as u32)
+                                let queued = self.command.request_target(entity_id as u32);
+                                if queued {
+                                    // An attack's confirming swing names the target command that
+                                    // set its target (design A2.4: target is proven by the swing).
+                                    self.last_target = Some((entity_id as u32, id.clone()));
+                                }
+                                queued
                             }
                             // Design A2.4 and coordination's lease rule (2026-11-27): a new
                             // `attack` while attack is on is a renewal. It extends the lease and
@@ -1011,6 +1032,11 @@ async fn await_outcome<T: serde::Serialize>(
             Some("no_server_evidence_within_window".into()),
             None,
         ),
+        Ok(Ok(ipc::CommandResult::Ambiguous)) => (
+            Status::Unknown,
+            Some("attribution_ambiguous".into()),
+            None,
+        ),
     };
     Completion { id, status, reason, detail: None, evidence, transaction }
 }
@@ -1286,6 +1312,7 @@ async fn run_bound(
         ending_motion: None,
         attack_until: None,
         attack_start: None,
+        last_target: None,
         attack_off_claim: None,
         halt_on_claim: None,
         action_ids: HashMap::new(),
@@ -1737,6 +1764,7 @@ mod tests {
             ending_motion: None,
             attack_until: None,
             attack_start: None,
+        last_target: None,
             attack_off_claim: None,
             halt_on_claim: None,
             action_ids: HashMap::new(),
@@ -2004,7 +2032,7 @@ mod tests {
         gs.world.entities.insert(7, rat(7, 5.0));
         let swing = |id| CombatRecord { id, source_id: 1, target_id: 7, amount: 3, spell_id: (id == 2).then_some(13),
             damage_type: 1, result: CombatResult::Hit, source_name: Some("Me".into()),
-            target_name: Some("a_rat".into()), zone_epoch: 1, at: Instant::now() };
+            target_name: Some("a_rat".into()), trace_n: None, zone_epoch: 1, at: Instant::now() };
         gs.combat_records.push_back(swing(1));
         gs.combat_records.push_back(swing(2));
         host.update_knowledge(&gs);
@@ -2100,6 +2128,7 @@ mod transaction_admission_tests {
             ending_motion: None,
             attack_until: None,
             attack_start: None,
+        last_target: None,
             attack_off_claim: None,
             halt_on_claim: None,
             action_ids: HashMap::new(),

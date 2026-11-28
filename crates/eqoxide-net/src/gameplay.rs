@@ -314,6 +314,14 @@ fn drain_camp(
     change
 }
 
+/// What the action loop learns from a packet once it is applied: an `OP_Damage` may confirm the
+/// originating attack (design A2.4).
+pub(crate) fn observe_gameplay_packet(action_loop: &ActionLoop, s: &EqStream, gs: &GameState, packet: &AppPacket) {
+    if packet.opcode == OP_DAMAGE {
+        action_loop.observe_damage(s, gs, packet.trace_n);
+    }
+}
+
 pub(crate) fn apply_gameplay_packet(s: &EqStream, gs: &mut GameState, packet: &AppPacket) {
     let loot_response = (packet.opcode == OP_MONEY_ON_CORPSE && !gs.loot_confirmed)
         .then(|| gs.loot_command_id.clone()).flatten();
@@ -590,6 +598,7 @@ async fn gameplay_loop(
                 }
             }
             apply_gameplay_packet(s, &mut gs, &packet);
+            observe_gameplay_packet(&action_loop, s, &gs, &packet);
             corpse_loot.observe(&mut gs, &packet, std::time::Instant::now());
             record_app_packet(&mut net_health.lock().unwrap(), std::time::Instant::now());
             action_loop.sync_entities(&gs);

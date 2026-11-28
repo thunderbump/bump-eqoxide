@@ -935,7 +935,11 @@ impl Control {
                     // renewal, admitted while the attack that turned attack on is still live.
                     let renewal = matches!(request.operation, Operation::Attack { .. })
                         && e.request.as_ref().is_some_and(|r| matches!(r.operation, Operation::Attack { .. }));
-                    !e.is_priority() && e.receipt.status.busy() && !renewal
+                    // A2.4 puts `attack` in its own class: an originating attack stays `sent`
+                    // until its first attributed swing, and must not block other work meanwhile.
+                    let live_attack = e.receipt.status == CommandStatus::Sent
+                        && e.request.as_ref().is_some_and(|r| matches!(r.operation, Operation::Attack { .. }));
+                    !e.is_priority() && e.receipt.status.busy() && !renewal && !live_attack
                         && !(request.operation.is_camp_toggle()
                             && e.request.as_ref().is_some_and(|r| r.operation.spans_fences()))
                 })

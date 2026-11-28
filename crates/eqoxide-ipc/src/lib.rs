@@ -2063,6 +2063,20 @@ pub struct ExplicitAttackOff {
 pub struct AttackWire {
     pub on: bool,
     pub origin: Option<Arc<str>>,
+    /// Bound by the network owner when it sends the on (design A2.4): the target and zone the
+    /// originating attack swings at. Only a swing at this target in this zone can confirm it.
+    pub target: Option<u32>,
+    pub zone_epoch: u64,
+    /// Set once, by the first attributed swing.
+    pub confirmation: Option<AttackConfirmation>,
+}
+
+/// The swing that confirmed the originating attack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttackConfirmation {
+    pub command: Arc<str>,
+    pub target: u32,
+    pub combat_id: u64,
 }
 
 /// The end of one attributed explicit attack-off.

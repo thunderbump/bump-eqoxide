@@ -516,6 +516,12 @@ pub struct ActionLoop {
     /// wrong `Resolved`. Zone-change reaps are NOT quarantined (the crossing ends the session, so no
     /// stale echo can follow). Pruned lazily each `reap_expired_pending`.
     reaped_buy_keys:  Vec<((u32, u32), Instant)>,
+    /// Fire-and-forget (UI) buys sent recently, by (merchant, slot). Their echo carries no
+    /// request token, so within `ECHO_QUARANTINE` an echo of the same key could be theirs.
+    untagged_buys:    Vec<((u32, u32), Instant)>,
+    /// Until when an untagged loot open that timed out could still have its reply arrive. A
+    /// tagged loot opened in that window cannot tell its reply from the stale one.
+    untagged_loot_ambiguous_until: Option<Instant>,
     /// #492/#475 — same, for reaped opens (key = `merchant_id`; `fulfill_open` correlates on npc_id).
     reaped_open_keys: Vec<(u32, Instant)>,
     /// #492/#475 — cast has NO content correlation key (`fulfill_cast` keys only on `outcome.at`), so
@@ -696,6 +702,8 @@ impl ActionLoop {
             pending_open: None,
             pending_cast: None,
             reaped_buy_keys: Vec::new(),
+            untagged_buys: Vec::new(),
+            untagged_loot_ambiguous_until: None,
             reaped_open_keys: Vec::new(),
             cast_quarantine_until: None,
             inventory_slots,
@@ -906,6 +914,18 @@ impl ActionLoop {
             .is_some_and(|pb| pb.merchant_id == echo_merchant && pb.slot == echo_slot);
         if !correlates { return; }
         let pb = self.pending_buy.take().unwrap();
+        // A tagged buy shares its echo key with any recent UI buy of the same merchant and slot,
+        // and the echo has no token: it is the UI buy's as plausibly as this one's. Design A2.1
+        // (and coordination, P3): neither is attributable, so the tagged buy is `unknown`.
+        self.untagged_buys.retain(|(_, sent)| sent.elapsed() < ECHO_QUARANTINE);
+        if pb.command.is_some() {
+            if let Some(i) = self.untagged_buys.iter().position(|(key, _)| *key == (echo_merchant, echo_slot)) {
+                self.untagged_buys.remove(i);
+                tracing::warn!("EQ: shop-buy echo (merchant={echo_merchant} slot={echo_slot}) could be a UI buy's — tagged buy left unattributed");
+                let _ = pb.tx.send(eqoxide_command::CommandResult::Ambiguous);
+                return;
+            }
+        }
         if let Some((stream, n)) = trace { stream.own_inbound(pb.command.as_ref(), Some(n)); }
         let item_name = gs.merchant_items.iter()
             .find(|m| m.merchant_slot == echo_slot)
@@ -1544,12 +1564,22 @@ impl ActionLoop {
                     tracker.settle_held(Action::GroupAccept, 0, "confirmed", "group_joined"),
                 ServerAck::DoorMoved { door_id } =>
                     tracker.settle_held(Action::InteractDoorClick, door_id as u64, "confirmed", "door_moved"),
+                // Coordination, P1: an untagged open that timed out may still have its reply in
+                // flight, and a reply carries no corpse ID, so a tagged open inside that window
+                // cannot be attributed (design A2.1).
+                ServerAck::LootOpened { corpse_id, command_id: Some(command) }
+                    if self.untagged_loot_ambiguous_until.is_some_and(|until| Instant::now() < until) =>
+                    settle_loot(corpse_id, Some(command), "unconfirmed", "attribution_ambiguous"),
                 ServerAck::LootOpened { corpse_id, command_id } =>
                     settle_loot(corpse_id, command_id, "confirmed", "corpse_opened"),
                 ServerAck::LootRefused { corpse_id, command_id, reason } =>
                     settle_loot(corpse_id, command_id, "refused", reason),
-                ServerAck::LootOpenTimedOut { corpse_id, command_id } =>
-                    settle_loot(corpse_id, command_id, "unconfirmed", "loot_open_timeout"),
+                ServerAck::LootOpenTimedOut { corpse_id, command_id } => {
+                    if command_id.is_none() {
+                        self.untagged_loot_ambiguous_until = Some(Instant::now() + ECHO_QUARANTINE);
+                    }
+                    settle_loot(corpse_id, command_id, "unconfirmed", "loot_open_timeout")
+                }
                 ServerAck::SpellMemorized { slot } =>
                     tracker.settle_held(Action::CombatMemSpell, mem_key(slot, MemorizeAction::Memorize), "confirmed", "spell_memorized"),
                 ServerAck::SpellUnmemorized { slot } =>
@@ -2016,6 +2046,7 @@ impl ActionLoop {
     fn apply_attack_request(&mut self, stream: &mut EqStream, gs: &mut GameState, drain: eqoxide_command::AttackDrain) {
         if drain.on {
             self.send_auto_attack(stream, gs, true, drain.command.as_ref());
+            self.command.bind_attack_target(gs.target_id, gs.zone_epoch);
             return;
         }
         // An explicit off is always sent, one packet per request and attributed to it, unless the
@@ -2029,6 +2060,51 @@ impl ActionLoop {
         } else if drain.implicit_off && self.auto_attack {
             self.send_auto_attack(stream, gs, false, drain.command.as_ref());
         }
+    }
+
+    /// Design A2.4 / B2 `attack`: the first `OP_Damage` that only the originating attack can have
+    /// caused confirms it. Called right after the packet is applied, so the newest combat record
+    /// is this packet's. The swing must:
+    /// - come from self and land on the target bound when the on was sent, in the same zone;
+    /// - be melee (a spell landing is not an auto-attack swing); any melee outcome counts,
+    ///   a miss included, since the server only rolls a swing while attack is on;
+    /// - arrive after the on was acknowledged, so it cannot be an earlier swing still in flight;
+    /// - not be a riposte counter-hit, which native sends right after the target's riposte of
+    ///   the target's own attack (`DMG_RIPOSTED` from the target at self), attack on or not.
+    pub fn observe_damage(&self, stream: &EqStream, gs: &GameState, trace_n: Option<u64>) {
+        use eqoxide_core::game_state::CombatResult;
+        let Some(record) = gs.combat_records.back().filter(|record| record.trace_n == trace_n) else {
+            return;
+        };
+        let wire = self.command.attack_wire();
+        let (true, Some(origin), Some(target), None) = (wire.on, wire.origin.as_ref(), wire.target, wire.confirmation.as_ref()) else {
+            return;
+        };
+        if record.source_id != gs.player_id || record.target_id != target || record.spell_id.is_some()
+            || record.result == CombatResult::Landed || record.zone_epoch != wire.zone_epoch
+            || gs.zone_epoch != wire.zone_epoch
+        {
+            return;
+        }
+        let counter_hit = gs.combat_records.iter().rev().nth(1).is_some_and(|previous| {
+            previous.source_id == target && previous.target_id == gs.player_id
+                && previous.result == CombatResult::Riposte
+                && record.at.saturating_duration_since(previous.at) < Duration::from_secs(1)
+        });
+        if counter_hit {
+            return;
+        }
+        let Some(on_row) = self.command.actions().claim_slot(origin)
+            .and_then(|claim| claim.progress().1.first().copied())
+        else {
+            return;
+        };
+        if !stream.acked_before(on_row, trace_n) {
+            return;
+        }
+        // Attach the swing before the verdict, so the confirmed receipt lists it.
+        stream.own_inbound(Some(origin), trace_n);
+        self.command.confirm_attack(origin, target, record.id);
     }
 
     fn send_auto_attack(&mut self, stream: &mut EqStream, gs: &mut GameState, on: bool, command: Option<&std::sync::Arc<str>>) {
@@ -2305,6 +2381,7 @@ impl ActionLoop {
         let buy_req = self.command.take_merchant_buy();
         if let Some((merchant_id, slot)) = buy_req {
             send_shop_buy(stream, gs, merchant_id, slot, None);
+            self.untagged_buys.push(((merchant_id, slot), Instant::now()));
         }
 
         // Merchant buy (AWAITED, honest Command-with-result path — POST /v1/merchant/buy, #448):

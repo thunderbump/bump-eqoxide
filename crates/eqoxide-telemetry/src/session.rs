@@ -72,6 +72,11 @@ pub struct SessionPacket {
 }
 
 impl SessionPacket {
+    /// When this row was captured, on the session clock: an inbound row's arrival.
+    pub fn at_ms(&self) -> u64 {
+        self.at_ms
+    }
+
     pub fn include_raw_payload(&mut self) {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut hex = String::with_capacity(self.payload.len() * 2);

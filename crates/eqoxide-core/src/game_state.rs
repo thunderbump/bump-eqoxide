@@ -1141,6 +1141,8 @@ pub struct CombatRecord {
     /// `None` when the spawn was not known then.
     pub source_name: Option<String>,
     pub target_name: Option<String>,
+    /// The session trace row of the `OP_Damage` it came from, when the packet was traced.
+    pub trace_n: Option<u64>,
     /// `GameState::zone_epoch` when the packet arrived.
     pub zone_epoch: u64,
     pub at: std::time::Instant,

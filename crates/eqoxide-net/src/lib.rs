@@ -88,6 +88,36 @@ pub mod testkit {
         action_loop.tick_after_priority(stream, gs, priority_attack);
     }
 
+    /// Deliver a traced inbound packet through the gameplay receive path: apply it, then let the
+    /// action loop observe it, exactly as `run_gameplay_phase` does.
+    pub fn receive_gameplay_packet(
+        action_loop: &ActionLoop,
+        stream: &mut EqStream,
+        gs: &mut GameState,
+        opcode: u16,
+        payload: &[u8],
+    ) -> Option<u64> {
+        let packet = stream.capture_fixture_packet(opcode, payload);
+        gameplay::apply_gameplay_packet(stream, gs, &packet);
+        gameplay::observe_gameplay_packet(action_loop, stream, gs, &packet);
+        packet.trace_n
+    }
+
+    /// Deliver a traced shop reply the way `run_gameplay_phase` does: apply it, then let the
+    /// action loop settle any awaited merchant open or buy.
+    pub fn receive_shop_packet(
+        action_loop: &mut ActionLoop,
+        stream: &mut EqStream,
+        gs: &mut GameState,
+        opcode: u16,
+        payload: &[u8],
+    ) -> Option<u64> {
+        let packet = stream.capture_fixture_packet(opcode, payload);
+        gameplay::apply_gameplay_packet(stream, gs, &packet);
+        action_loop.observe_shop_packet(stream, gs, &packet);
+        packet.trace_n
+    }
+
     #[derive(Default)]
     pub struct LootFixture(crate::corpse_loot::CorpseLoot);
 

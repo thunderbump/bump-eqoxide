@@ -131,7 +131,18 @@ A command ID is never reusable in a session, including an ID refused at admissio
 Do not retry an uncertain transaction under a new ID.
 
 The CPU owner expires movement after 1–2000ms and attack after a 1–5000ms lease independently of
-caller silence. A new `attack` while attack is on renews the lease: it sends nothing (`OP_AutoAttack 1` goes out only when attack turns on), needs no target, and its receipt is `applied_local` with evidence `{"kind":"lease_extended","extends":<the attack that turned it on>,"lease_ms":N}`. "On" is the network owner's record of its last attack request: an `attack` behind an off or an on still queued is not a renewal. A renewal sets the lease to end `lease_ms` from now, so it can also shorten it. `extends` is null when attack was turned on by a v1 or UI toggle; from then on the lease owns that attack. The lease stays the safety stop: when it ends, `OP_AutoAttack 0` is sent. Movement uses the shared 35 units/sec
+caller silence. A new `attack` while attack is on renews the lease: it sends nothing (`OP_AutoAttack 1` goes out only when attack turns on), needs no target, and its receipt is `applied_local` with evidence `{"kind":"lease_extended","extends":<the attack that turned it on>,"lease_ms":N}`. "On" is the network owner's record of its last attack request: an `attack` behind an off or an on still queued is not a renewal. A renewal sets the lease to end `lease_ms` from now, so it can also shorten it. `extends` is null when attack was turned on by a v1 or UI toggle; from then on the lease owns that attack. The lease stays the safety stop: when it ends, `OP_AutoAttack 0` is sent.
+
+**Attack receipts.** The `attack` that turns attack on stays `sent` until its first attributed swing. It then becomes `confirmed`, with evidence `{"kind":"attributed_swing","target_entity":N,"target_command":<the target command that set it, or null>,"combat_id":N,"packets":[<the on>,<the swing>]}`. Only one swing counts. It is the first inbound `OP_Damage` that:
+- comes from self;
+- lands on the target the network owner bound when it sent the on, in the same zone;
+- is melee (a miss counts; a spell landing does not);
+- arrived after the on was acknowledged, so it cannot be an older swing still in flight;
+- is not the counter-hit that follows the target's riposte of the target's own attack, which native sends whether or not attack is on.
+
+If attack ends first (lease expiry, sit, a halt, zone change), the attack ends `unknown` with `no_server_evidence_within_window`. An explicit `attack_off` before any swing ends it `unknown` / `superseded_by_safety_command`. A renewal is never confirmed, and `target` stays `sent` → `unknown` (`OP_TargetMouse` gets no reply): the confirming swing is the evidence that the target took.
+
+**Camp with attack on** sends `OP_Camp`, the sitting `OP_SpawnAppearance`, then one `OP_AutoAttack 0`. Native's camp handler only starts the 29 s camp timer (eqemu:zone/client_packet.cpp@9a0579f37:4294), and nothing on the sit path clears `auto_attack`; only `OP_AutoAttack` and a new `Client` do. So the order changes nothing on the server: attack stops a few milliseconds after the camp starts instead of before. There is no capture of the stock client's order for comparison. Movement uses the shared 35 units/sec
 intent and real collision; a local result does not prove the server accepted the resulting position.
 Stop, attack-off, death, connection loss, shutdown and a new zone entry stop applicable control.
 `stop` stops movement; use `attack_off` separately to stop attacking.
@@ -230,6 +241,9 @@ process provides no exactly-once guarantee across a crash.
 
 - A merchant receipt and the snapshot with its inventory or merchant change travel on separate
   channels. A confirmed receipt can precede publication of the new revision.
+- **Unattributable loot and buy replies** (central-6ly1.7 P1 and P3). Their replies carry no request token, so these end `unknown` / `attribution_ambiguous` and never `confirmed`:
+  - a v2 `loot` whose open is answered within 30 s of a legacy (v1 or UI) loot open timing out, whose late reply would look the same;
+  - a v2 `buy` whose echo matches a UI buy of the same merchant and slot sent in the last 30 s.
 - The explicit v2 `respawn`, `cross_zone`, `face` and `goto` operations arrive with their
   own operation work. The existing automatic crossing and v1 respawn retain their behavior.
 - The transport currently always retains a reliable app packet in its retransmit window.

@@ -737,6 +737,15 @@ impl EqStream {
         }
     }
 
+    /// Whether the outbound trace row `sent` was acknowledged no later than the inbound row
+    /// `received` arrived. Untraced, nothing can be shown, so it is false.
+    pub(crate) fn acked_before(&self, sent: u64, received: Option<u64>) -> bool {
+        let (Some(trace), Some(received)) = (&self.packet_trace, received) else { return false };
+        let row = |n: u64| trace.page(n.saturating_sub(1), 1, None, None).packets.into_iter().next();
+        let (Some(sent), Some(received)) = (row(sent), row(received)) else { return false };
+        sent.acked_at_ms.is_some_and(|acked| acked <= received.at_ms())
+    }
+
     pub(crate) fn loot_fenced(&self, command: Option<&Arc<str>>) -> bool {
         self.command_actions.as_ref().zip(command)
             .and_then(|(actions, command)| actions.claim_slot(command))
