@@ -129,6 +129,13 @@ impl Operation {
             Self::InventoryMove {
                 from_slot, to_slot, ..
             } if from_slot == to_slot => return Err("inventory slots must differ"),
+            Self::InventoryMove {
+                from_slot,
+                to_slot,
+                quantity,
+            } if *quantity != 1 || *from_slot > 32 || *to_slot > 32 => {
+                return Err("inventory_move requires quantity 1 and slots in [0,32]");
+            }
             _ => {}
         }
         Ok(())

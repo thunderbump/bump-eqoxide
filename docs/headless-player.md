@@ -80,7 +80,7 @@ A command ID is never reusable in a session, including an ID refused at admissio
 - A 503 consumes no identity, so the same ID can be retried.
 - A refusal at admission returns 409 with the receipt and `"admitted": false`.
 - A body sent without `Content-Type: application/json` is 415 and consumes nothing.
-- A server's refusal of an awaited command (merchant open, buy) has reason `server_refused`, with
+- A server's refusal of merchant open, buy, or loot has reason `server_refused`, with
   the server's text in `detail`.
 - An awaited command's receipt can be visible shortly before state shows the inventory or merchant
   revision it changed: the network owner resolves the request before it publishes the new state.
@@ -144,14 +144,37 @@ Attack-off on the wire.
 
 Receipts distinguish `accepted`, `sent`, `applied_local`, `confirmed`, `refused`, `unknown`.
 Each receipt carries `terminal`, `accepted_at_ms` and `updated_at_ms` on the host clock. `reason` is
-always a snake_case code; a validation failure is `invalid_operation`, with prose in `detail`. Only
-`accepted` and `sent` are non-terminal, and a terminal receipt never changes. A readiness drop or
+always a snake_case code. A validation failure is `invalid_operation`, with prose in `detail`.
+Inventory moves with a quantity other than one or a slot outside 0–32 fail validation at admission.
+Only `accepted` and `sent` are non-terminal, and a terminal receipt never changes. A readiness drop or
 zone change fences only non-terminal receipts: never-dispatched work becomes `refused`, and
 dispatched work becomes `unknown`. Late server evidence for a fenced receipt is not applied.
+
+At dispatch, a mismatched zone epoch takes precedence (`stale_zone_epoch_before_dispatch`).
+An ordinary command that reaches dispatch while the host is unready is refused with `not_ready`.
+A rejected mailbox request is `network_mailbox_busy`. Other dispatch refusals identify the failed check.
+
+| Check | Reason |
+| --- | --- |
+| `target`, `merchant_open`, `loot`: entity missing or too far away | `entity_not_received`, `entity_out_of_range` |
+| `target`, `merchant_open`: received entity is dead | `entity_dead` |
+| `loot`: received entity is alive or is a player corpse | `entity_not_lootable` |
+| Starting `attack` with no live NPC target in range | `no_live_npc_target_in_range` |
+| `buy`, `sell`: no open merchant | `merchant_closed` |
+| `buy`: requested merchant slot was never received | `catalog_slot_not_received` |
+| `sell`, `inventory_move`: item missing from the requested slot | `item_not_in_slot` |
+| `sell`: requested quantity exceeds the stack | `quantity_exceeds_stack` |
+
+The network drain can also refuse `target` with `entity_not_received` if the target despawns
+after dispatch, or `inventory_move` with `item_not_in_slot` if the source slot becomes empty.
+
 This host leaves queued network work accepted until an actual drain outcome or correlated reply;
 it does not manufacture a send receipt. Buy and merchant-open confirmation comes from the real
-server echo. Most other network commands can report `unknown` after dispatch because the protocol
-provides no correlated receipt. Local attack toggles do not prove landed melee; local chat echoes
+server echo. A command without a correlated protocol receipt can report `unknown` with
+`no_server_receipt_in_protocol`. An elapsed receipt deadline, including a loot open timeout or the
+network's six-second merchant evidence window, reports
+`unknown` with `no_server_evidence_within_window`. A live merchant wait abandoned before its deadline
+reports `unknown` with `tracking_lost`. Local attack toggles do not prove landed melee; local chat echoes
 do not prove delivery. Sell/inventory writes block further transactions until a fresh process;
 an ambiguous buy does too. A buy that exceeds the eight-second receipt wait stays blocked
 until a fresh process, even if a later zone fence proves that no packet was sent. Late in-process
@@ -338,7 +361,8 @@ appear. Contiguous future packets and later fills of an existing hole keep the s
 Automatic corpse looting and automatic zone-line requests are disabled for CPU sessions.
 Only explicit `loot` requests begin looting, including for the character's own kills. The ordinary
 flow requests each received corpse catalog slot once, one item at a time. An unacknowledged take
-is never retried automatically. `confirmed` with `corpse_opened` proves the open handshake only.
+is never retried automatically. A `confirmed` receipt carries `corpse_opened` in `evidence.detail`
+and proves the open handshake only. The receipt omits `reason`.
 Corpse catalog packets and take acknowledgements never credit player inventory; acquisition needs
 a separate server inventory packet, and persistence still needs normal save/relog evidence.
 

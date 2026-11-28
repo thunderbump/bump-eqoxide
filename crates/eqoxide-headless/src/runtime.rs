@@ -396,7 +396,23 @@ impl Host {
                     _ => Status::Unknown,
                 };
                 let evidence = (status==Status::Confirmed).then(||json!({"kind":"server_action_receipt","action":event.kind,"detail":event.reason}));
-                let _ = self.control.publish_outcome(&id, status, Some(event.reason.clone()), evidence);
+                // Translate at the v2 boundary so the network drain and v1 feed keep their codes.
+                let (reason, detail) = match (status, event.reason.as_str()) {
+                    (Status::Confirmed, _) => (None, None),
+                    (Status::Refused, "target_missing") => (Some("entity_not_received".into()), None),
+                    (Status::Refused, "item_missing") => (Some("item_not_in_slot".into()), None),
+                    (Status::Unknown, "loot_open_timeout") => (Some("no_server_evidence_within_window".into()), None),
+                    (Status::Refused, "stale_zone_epoch_before_dispatch" | "superseded_by_safety_command") => {
+                        (Some(event.reason), None)
+                    }
+                    // The remaining refusal is the loot server's reply. Even its one-word
+                    // fallback ("refused") is detail.
+                    (Status::Refused, _) => (Some("server_refused".into()), Some(event.reason)),
+                    _ => (Some(event.reason), None),
+                };
+                let _ = self.control.publish_outcome_with_detail(
+                    &id, status, reason, detail, evidence,
+                );
                 if transaction {
                     // The receipt as it stands, not this report: a fenced `unknown` stays unknown,
                     // and so does the latch, whatever arrives later.
@@ -417,14 +433,14 @@ impl Host {
         let id = command.id;
         let req = command.request;
         let me = self.published_position;
-        if req.zone_epoch != self.epoch || (!ready && !req.operation.is_priority()) {
-            if matches!(req.operation, Operation::AttackOff) {
-                // Only a zone change can stop a safety off here; nothing was sent for it.
-                self.outcome(&id, Status::Refused, Some("stale_zone_epoch_before_dispatch"),
-                    Some(crate::control::attack_off_not_sent()));
-            } else {
-                self.outcome(&id, Status::Refused, Some("session_or_zone_not_ready"), None);
-            }
+        if req.zone_epoch != self.epoch {
+            let evidence = matches!(req.operation, Operation::AttackOff)
+                .then(crate::control::attack_off_not_sent);
+            self.outcome(&id, Status::Refused, Some("stale_zone_epoch_before_dispatch"), evidence);
+            return;
+        }
+        if !ready && !req.operation.is_priority() {
+            self.outcome(&id, Status::Refused, Some("not_ready"), None);
             return;
         }
         // Claim under the journal lock before any side effect. A priority command may have
@@ -506,13 +522,8 @@ impl Host {
                 self.command.force_attack_off(Some(&id), Some(self.epoch));
             }
             Operation::MerchantOpen { entity_id } => {
-                if !observed_entity(gs, me, entity_id as u32, 30.0) {
-                    self.outcome(
-                        &id,
-                        Status::Refused,
-                        Some("merchant_not_received_or_out_of_range"),
-                        None,
-                    );
+                if let Err(reason) = require_live_entity(gs, me, entity_id as u32, 30.0) {
+                    self.outcome(&id, Status::Refused, Some(reason), None);
                     return;
                 }
                 let (tx, rx) = tokio::sync::oneshot::channel();
@@ -580,17 +591,24 @@ impl Host {
                     .begin_for_zone("headless_command", self.epoch)
                     .with_packet_command(&id);
                 let mut renewed: Option<(Option<Arc<str>>, u64)> = None;
-                let accepted = context
+                let dispatch = context
                     .scope(async {
-                        match operation {
+                        let queued = match operation {
                             Operation::Loot { entity_id } => {
-                                gs.world.entities.get(&(entity_id as u32)).is_some_and(|e| {
-                                    e.dead && e.is_npc && within(me, e, 20.0)
-                                }) && self.command.request_loot(entity_id as u32)
+                                let corpse = gs.world.entities
+                                    .get(&(entity_id as u32))
+                                    .ok_or("entity_not_received")?;
+                                if !corpse.dead || !corpse.is_npc {
+                                    return Err("entity_not_lootable");
+                                }
+                                if !within(me, corpse, 20.0) {
+                                    return Err("entity_out_of_range");
+                                }
+                                self.command.request_loot(entity_id as u32)
                             }
                             Operation::Target { entity_id } => {
-                                observed_entity(gs, me, entity_id as u32, 500.0)
-                                    && self.command.request_target(entity_id as u32)
+                                require_live_entity(gs, me, entity_id as u32, 500.0)?;
+                                self.command.request_target(entity_id as u32)
                             }
                             // Design A2.4 and coordination's lease rule (2026-11-27): a new
                             // `attack` while attack is on is a renewal. It extends the lease and
@@ -611,9 +629,14 @@ impl Host {
                                     }
                                     eqoxide_command::AttackStart::Renewed(origin) => {
                                         renewed = Some((origin, lease_ms));
-                                        false
+                                        return Ok(());
                                     }
-                                    _ => false,
+                                    eqoxide_command::AttackStart::MailboxBusy => {
+                                        return Err("network_mailbox_busy");
+                                    }
+                                    eqoxide_command::AttackStart::NoTarget => {
+                                        return Err("no_live_npc_target_in_range");
+                                    }
                                 }
                             }
                             Operation::Sit => {
@@ -640,30 +663,27 @@ impl Host {
                                 self.command.request_merchant_trade(ipc::TradeCmd::Close)
                             }
                             Operation::Sell { slot, quantity } => {
-                                if let Some(merchant) = gs.merchant_open {
-                                    gs.inventory.iter().any(|item| {
-                                        item.slot == slot as i32
-                                            && quantity <= item.charges.max(1) as u32
-                                    }) && self
-                                        .command
-                                        .request_merchant_sell(merchant, slot, quantity)
-                                } else {
-                                    false
+                                let merchant = gs.merchant_open.ok_or("merchant_closed")?;
+                                let mut items = gs.inventory.iter()
+                                    .filter(|item| item.slot == slot as i32)
+                                    .peekable();
+                                if items.peek().is_none() {
+                                    return Err("item_not_in_slot");
                                 }
+                                if !items.any(|item| quantity <= item.charges.max(1) as u32) {
+                                    return Err("quantity_exceeds_stack");
+                                }
+                                self.command.request_merchant_sell(merchant, slot, quantity)
                             }
                             Operation::InventoryMove {
                                 from_slot,
                                 to_slot,
-                                quantity,
+                                ..
                             } => {
-                                quantity == 1
-                                    && from_slot <= 32
-                                    && to_slot <= 32
-                                    && gs
-                                        .inventory
-                                        .iter()
-                                        .any(|item| item.slot == from_slot as i32)
-                                    && self.command.request_inventory_move(from_slot, to_slot)
+                                if !gs.inventory.iter().any(|item| item.slot == from_slot as i32) {
+                                    return Err("item_not_in_slot");
+                                }
+                                self.command.request_inventory_move(from_slot, to_slot)
                             }
                             Operation::Camp => {
                                 self.halt("camp", Some(&id));
@@ -672,8 +692,12 @@ impl Host {
                                 );
                                 true
                             }
-                            _ => false,
-                        }
+                            Operation::MoveFor { .. } | Operation::Stop | Operation::AttackOff
+                            | Operation::MerchantOpen { .. } | Operation::Buy { .. } => {
+                                unreachable!("handled before generic dispatch")
+                            }
+                        };
+                        queued.then_some(()).ok_or("network_mailbox_busy")
                     })
                     .await;
                 if let Some((origin, lease_ms)) = renewed {
@@ -686,27 +710,21 @@ impl Host {
                     })));
                     return;
                 }
-                if accepted && context.accepted() {
-                    if transaction {
-                        self.transaction_uncertain.store(true, Ordering::Release);
+                match dispatch {
+                    Ok(()) if context.accepted() => {
+                        if transaction {
+                            self.transaction_uncertain.store(true, Ordering::Release);
+                        }
+                        self.action_ids.insert(context.id(), (id, transaction));
                     }
-                    self.action_ids.insert(context.id(), (id, transaction));
-                } else {
-                    tracker.discard(context.id());
-                    self.outcome(
-                        &id,
-                        if accepted {
-                            Status::Unknown
-                        } else {
-                            Status::Refused
-                        },
-                        Some(if accepted {
-                            "queued_without_server_receipt"
-                        } else {
-                            "precondition_failed_or_network_mailbox_busy"
-                        }),
-                        None,
-                    );
+                    Ok(()) => {
+                        tracker.discard(context.id());
+                        self.outcome(&id, Status::Unknown, Some("no_server_receipt_in_protocol"), None);
+                    }
+                    Err(reason) => {
+                        tracker.discard(context.id());
+                        self.outcome(&id, Status::Refused, Some(reason), None);
+                    }
                 }
             }
         }
@@ -810,8 +828,20 @@ fn distance_from(me: Option<[f32; 3]>, entity: &eqoxide_core::game_state::Entity
 fn within(me: Option<[f32; 3]>, entity: &eqoxide_core::game_state::Entity, radius: f32) -> bool {
     distance_from(me, entity).is_some_and(|d| d <= radius)
 }
-fn observed_entity(gs: &GameState, me: Option<[f32; 3]>, id: u32, radius: f32) -> bool {
-    gs.world.entities.get(&id).is_some_and(|entity| !entity.dead && within(me, entity, radius))
+fn require_live_entity(
+    gs: &GameState,
+    me: Option<[f32; 3]>,
+    id: u32,
+    radius: f32,
+) -> Result<(), &'static str> {
+    let entity = gs.world.entities.get(&id).ok_or("entity_not_received")?;
+    if entity.dead {
+        return Err("entity_dead");
+    }
+    if !within(me, entity, radius) {
+        return Err("entity_out_of_range");
+    }
+    Ok(())
 }
 /// An awaited command's outcome, handed back to the host loop. The host publishes it and settles
 /// the transaction latch in one step before it dispatches anything else, so a script that sees the
@@ -849,7 +879,12 @@ async fn await_outcome<T: serde::Serialize>(
             let (reason, detail) = if is_code { (text, None) } else { ("server_refused".to_owned(), Some(text)) };
             return Completion { id, status: Status::Refused, reason: Some(reason), detail, evidence: None, transaction };
         }
-        _ => (
+        Ok(Ok(ipc::CommandResult::Unconfirmed) | Err(_)) => (
+            Status::Unknown,
+            Some("tracking_lost".into()),
+            None,
+        ),
+        Ok(Ok(ipc::CommandResult::EvidenceTimedOut)) | Err(_) => (
             Status::Unknown,
             Some("no_server_evidence_within_window".into()),
             None,
@@ -1410,8 +1445,8 @@ mod tests {
             gs.world.entities.insert(id, rat(id, 10.0));
         }
         let me = Some([0.0, 0.0, 0.0]);
-        assert!(observed_entity(&gs, me, 7, 30.0), "25 units from the body is in range");
-        assert!(!observed_entity(&gs, None, 7, 30.0), "no body, no range");
+        assert_eq!(require_live_entity(&gs, me, 7, 30.0), Ok(()), "25 units from the body is in range");
+        assert_eq!(require_live_entity(&gs, None, 7, 30.0), Err("entity_out_of_range"));
         let (nearby, truncated) = roster(&gs, me);
         let order: Vec<_> = nearby.iter().map(|(_, e)| e.spawn_id).collect();
         let mut expected: Vec<u32> = (8..40).collect();

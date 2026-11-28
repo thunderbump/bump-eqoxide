@@ -16,7 +16,7 @@
 //! timeout) so it can report the TRUE outcome instead of a queued-action `200`. It mirrors the
 //! existing `WhoReq`/`FrameReq` request-reply pattern (HTTP builds a `oneshot`, hands the `Sender`
 //! into a `request_*_await` verb, and the net thread fulfils it after the resolving packet is
-//! applied) — generalised into a three-way honest outcome.
+//! applied) — generalised into three outcome categories.
 //!
 //! ────────────────────────────────────────────────────────────────────────────────────────────
 //! THE THREE OUTCOMES  (this is the reference for A3.2 / A3.3 — copy this mapping exactly)
@@ -29,8 +29,8 @@
 //!                       PRE-SEND rejection (e.g. a conflicting awaited command already in flight;
 //!                       see the singleton-in-flight discipline below). The `String` is a human
 //!                       reason. Distinct from `Unconfirmed`: here we KNOW it is not a success.
-//!   • `Unconfirmed`   → HTTP **202**. NO resolving packet arrived within the timeout. The outcome
-//!                       is genuinely UNKNOWN — the action may have succeeded, may have been
+//!   • `Unconfirmed` or `EvidenceTimedOut` → HTTP **202**. The outcome is genuinely UNKNOWN.
+//!                       The action may have succeeded, may have been
 //!                       silently refused (insufficient funds sends nothing), or the reply may have
 //!                       been lost. The body MUST say so and direct the caller to re-check state.
 //!
@@ -39,8 +39,8 @@
 //! ────────────────────────────────────────────────────────────────────────────────────────────
 //! **`Unconfirmed` MUST NEVER render as success.** It is not `200`, it is not an empty-but-OK
 //! body — it is a distinct `202` whose payload explicitly states the outcome is unknown. The HTTP
-//! timeout branch (elapsed, channel-closed on a dropped `Sender`, or an explicit `Unconfirmed`
-//! from a reaper) all collapse to this same not-success answer. A version of the handler that
+//! timeout branch (elapsed, channel-closed on a dropped `Sender`, or an explicit unknown outcome
+//! from a reaper) collapses to this same answer. A version of the handler that
 //! returned `Resolved`/`200` on timeout is a regression that the honesty tests (silence →
 //! `Unconfirmed`) exist to catch.
 //!
@@ -114,7 +114,7 @@
 //! existing `crate::command_state::CommandResult`/`BuyOk`/`OpenOk`/`GiveOk`/`CastEnd` call site is
 //! unaffected — this was a pure code-motion, not a rename.
 
-/// The honest three-way outcome of a command whose success is only knowable from a later server
+/// The outcome of a command whose success is only knowable from a later server
 /// packet. See the module doc for the HTTP status mapping and the never-render-`Unconfirmed`-as-
 /// success invariant.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,9 +123,10 @@ pub enum CommandResult<T> {
     Resolved(T),
     /// A real negative server ack landed; the `String` is a human-readable reason. → HTTP 409.
     Refused(String),
-    /// No resolving packet arrived in time — the outcome is genuinely UNKNOWN. → HTTP 202, with a
-    /// body that says so. MUST NOT ever be presented as success.
+    /// Tracking ended without a definitive server outcome. → HTTP 202.
     Unconfirmed,
+    /// The network owner's evidence window elapsed without a resolving packet. → HTTP 202.
+    EvidenceTimedOut,
 }
 
 /// The honest receipt of a confirmed merchant buy (A3 Migration 1, #448) — the `T` in
