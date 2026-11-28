@@ -34,7 +34,7 @@ Keep the real account password and control token outside this repository. The re
     }
   },
   "expected_world": { "name": "Bump Staging", "host": "192.168.1.220" },
-  "api_port": 18765,
+  "api_port": 0,
   "control_token": "PRIVATE-GENERATED-TOKEN-AT-LEAST-32-CHARACTERS",
   "maps_dir": "/private/native-maps"
 }
@@ -45,12 +45,43 @@ when present, ordinary server name/combination/stat validation still applies. Co
 `hairstyle`, `haircolor`, `beard`, `beardcolor`, `eyecolor1`, `eyecolor2` default to zero.
 The example is the selected ordinary human monk combination on staging, not a general creation preset.
 
-The listener binds exactly the specified loopback port before login. Port conflicts abort before
-connecting. World selection requires exactly one advertised entry matching **both** name and host.
-Login is attempted once; a failure remains readable through the API. No first-world fallback runs.
-SIGINT/SIGTERM request normal logout. `camp` starts the ordinary approximately 30-second camp,
-then normal logout and process exit; neither operation force-saves or edits the account externally.
-A failed session remains observable until the process is signalled.
+The listener binds to loopback before login. Set `api_port` to 0 to let the OS choose the port.
+World selection requires exactly one advertised entry matching both name and host. Login is
+attempted once. The optional `ready_timeout_ms` must be positive. It starts at bind and defaults to 120000.
+
+Read the process's stdout for the launcher protocol. Each record is one line. Logs go to stderr,
+with filtering controlled by `RUST_LOG`.
+
+- `API_PORT=18765` reports the bound port as soon as it is available.
+- `EQOXIDE_READY {"api_port":18765,"session":"123-456","zone_epoch":1}` appears once, when the
+  host first becomes Ready and opens admission. Use the reported session and epoch for commands.
+- `EQOXIDE_EXIT {"status":"camped","reason":null,"command_id":"camp-1","observed":"camp_timer_completed_logout_sent","clock_ms":31432}`
+  is the last line. It records the outcome even when there is no HTTP session left to query.
+
+SIGINT, SIGTERM and SIGHUP request normal logout. SIGTERM is the fast logout for disposable
+fixtures. Before the first Ready, a signal ends startup with `signal_logout` and
+`observed: "before_ready"`. A second signal during logout forces exit. The logout deadline is
+8 seconds. If it expires, `logout_incomplete` carries `reason: "camp"` or `reason: "signal"`.
+The watchdog can report the exit and stop the process while the host is blocked in map I/O.
+
+`camp` starts the ordinary approximately 30-second camp before logout. Its command ID appears
+in the `camped` exit record. `camp_timer_completed_logout_sent` means the client handed the logout
+packet to the transport. RoF2 provides no logout acknowledgement.
+
+A zone-entry failure before Ready is `login_failed` with `reason: "zone_entry"`. After Ready,
+a failed zone change publishes `zone_failed`. If it loses the session, the client exits.
+A server disconnect, GM kick or 15 seconds of link silence can also end the session.
+
+| Exit code | Status |
+| --- | --- |
+| 0 | `camped`, `signal_logout` |
+| 1 | `internal_error`, `network_panic` |
+| 2 | `usage_error`, `profile_error` |
+| 3 | `bind_failed` |
+| 4 | `login_failed` |
+| 5 | `session_lost` |
+| 6 | `logout_incomplete`, `signal_forced` |
+| 7 | `never_ready` |
 
 ## HTTP control
 

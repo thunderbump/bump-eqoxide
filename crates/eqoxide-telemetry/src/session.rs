@@ -184,7 +184,7 @@ impl SessionTrace {
             *reason = send_reason;
         }
         let prefix = Arc::from(&payload[..payload.len().min(PAYLOAD_CAPACITY)]);
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_for_recording();
         if state.packets.len() == SESSION_PACKET_CAPACITY {
             state.packets.pop_front();
         }
@@ -222,7 +222,7 @@ impl SessionTrace {
     /// shared rows preserves the snapshot an HTTP reader may already be serializing.
     pub fn mark_acked(&self, rows: impl Iterator<Item = u64>, sequence: u16, at: Instant) {
         let at_ms = self.clock_ms(at);
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_for_recording();
         let first = state.last_n - state.packets.len() as u64 + 1;
         for n in rows {
             if let Some(index) = n.checked_sub(first) {
@@ -233,8 +233,13 @@ impl SessionTrace {
         }
     }
 
+    // Emergency logout still records transport activity when gameplay has poisoned the trace.
+    fn lock_for_recording(&self) -> std::sync::MutexGuard<'_, TraceState> {
+        self.state.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
     pub fn record_send(&self, retry: bool) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_for_recording();
         state.counts.sent += 1;
         state.counts.resent += u64::from(retry);
     }
@@ -247,13 +252,13 @@ impl SessionTrace {
     }
 
     pub fn record_receive(&self, at: Instant) -> PacketArrival {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_for_recording();
         state.counts.received += 1;
         PacketArrival { n: state.counts.received, at_ms: self.clock_ms(at) }
     }
 
     pub fn record_sequence_gap(&self) {
-        self.state.lock().unwrap().counts.sequence_gaps += 1;
+        self.lock_for_recording().counts.sequence_gaps += 1;
     }
 
     pub fn page(

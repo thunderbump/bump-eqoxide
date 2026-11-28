@@ -13,9 +13,15 @@ pub struct Profile {
     pub login: Login,
     pub expected_world: World,
     pub api_port: u16,
+    #[serde(default = "default_ready_timeout_ms")]
+    pub ready_timeout_ms: u64,
     pub control_token: String,
     pub maps_dir: PathBuf,
 }
+fn default_ready_timeout_ms() -> u64 {
+    120_000
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct World {
@@ -76,7 +82,7 @@ impl Profile {
         Ok(profile)
     }
     fn validate(&self) -> Result<(), String> {
-        if self.api_port == 0
+        if self.ready_timeout_ms == 0
             || self.control_token.len() < 32
             || self.control_token.len() > 256
             || !self.control_token.bytes().all(|c| c.is_ascii_graphic())

@@ -3,7 +3,13 @@
 //! Handles zone transitions inline: when OP_ZONE_SERVER_INFO arrives the current
 //! zone stream is replaced with a new connection and the zone-entry handshake runs.
 
-use std::sync::Arc;
+use std::{
+    future::Future,
+    panic::AssertUnwindSafe,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+use futures_util::FutureExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Duration, sleep};
@@ -154,13 +160,97 @@ pub struct GameplayLifecycle {
     pub net_health:          eqoxide_ipc::NetHealthShared,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogoutInitiator {
+    Camp,
+    Signal,
+}
+
+#[derive(Clone, Debug)]
+pub struct LogoutStart {
+    pub initiator: LogoutInitiator,
+    pub at: Instant,
+    pub command_id: Option<Arc<str>>,
+}
+
+/// Shutdown shared by the headless host and the owner of the zone stream.
+pub struct HeadlessLifecycle {
+    pub ready_once: AtomicBool,
+    logout: Mutex<Option<LogoutStart>>,
+    panic_started: Mutex<Option<Instant>>,
+    pub zone_failures: tokio::sync::mpsc::UnboundedSender<u64>,
+}
+
+impl HeadlessLifecycle {
+    pub fn new(zone_failures: tokio::sync::mpsc::UnboundedSender<u64>) -> Self {
+        Self {
+            ready_once: AtomicBool::new(false),
+            logout: Mutex::new(None),
+            panic_started: Mutex::new(None),
+            zone_failures,
+        }
+    }
+
+    pub fn logout(&self) -> Option<LogoutStart> {
+        self.logout.lock().unwrap().clone()
+    }
+
+    /// Publish the start of emergency logout before attempting any transport work.
+    pub fn begin_panic_cleanup(&self, at: Instant) {
+        *self.panic_started.lock().unwrap() = Some(at);
+    }
+
+    pub fn panic_started(&self) -> Option<Instant> {
+        *self.panic_started.lock().unwrap()
+    }
+
+    pub fn signal_logout(&self, at: Instant) {
+        self.begin_logout(LogoutStart {
+            initiator: LogoutInitiator::Signal, at, command_id: None,
+        });
+    }
+
+    fn begin_logout(&self, start: LogoutStart) {
+        self.logout.lock().unwrap().get_or_insert(start);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionLoss {
+    GmKick,
+    Transport(eqoxide_ipc::SessionDropCause),
+    LinkSilence,
+    ZoneEntry,
+}
+
+impl SessionLoss {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::GmKick => "gm_kick",
+            Self::Transport(cause) => cause.as_str(),
+            Self::LinkSilence => "link_silence",
+            Self::ZoneEntry => "zone_entry",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum GameplayEnd {
+    Logout { loss: Option<SessionLoss> },
+    SessionLost(SessionLoss),
+    Panicked { logout_sent: bool },
+}
+
+// Returns a new camp owner when the request starts or cancels a camp. An unchanged timer
+// retains its owner, while a cancelled or unattributed camp has no command ID.
 pub(crate) fn drain_camp(
     action_loop: &ActionLoop,
     s: &mut EqStream,
     gs: &mut GameState,
     camp: &eqoxide_ipc::CampReq,
     camp_until: &eqoxide_ipc::CampUntil,
-) {
+) -> Option<Option<Arc<str>>> {
+    let mut change = None;
     action_loop.drain_camp_request(camp, |cmd, command_id| {
         let Some(cmd) = cmd.for_epoch(gs.zone_epoch) else { return; };
         let now = std::time::Instant::now();
@@ -178,6 +268,7 @@ pub(crate) fn drain_camp(
                 gs.sitting = true;
                 gs.log_msg("system", "Camping to desktop...");
                 tracing::info!("EQ: camp started — clean shutdown in {}s", CAMP_DURATION.as_secs());
+                change = Some(command_id);
             }
             CampAction::Cancelled => {
                 // Standing both cancels the server camp timer and stands the character back up.
@@ -187,10 +278,12 @@ pub(crate) fn drain_camp(
                 gs.sitting = false;
                 gs.log_msg("system", "Camp cancelled.");
                 tracing::info!("EQ: camp cancelled");
+                change = Some(None);
             }
             CampAction::NoOp => {}
         }
     });
+    change
 }
 
 pub(crate) fn drain_loot_packets(
@@ -301,20 +394,64 @@ pub(crate) fn drain_loot_packets(
     }
 }
 
-/// Consume the zone stream and run the gameplay loop indefinitely.
+/// Run the graphical client's gameplay phase.
 pub async fn run_gameplay_phase(
-    stream_init:   EqStream,
-    net_rx_init:   UnboundedReceiver<AppPacket>,
-    mut gs:        GameState,
-    char_name:     String,
-    mut action_loop: ActionLoop,
-    world_creds:   WorldCredentials,
-    lifecycle:     GameplayLifecycle,
+    stream: EqStream,
+    net_rx: UnboundedReceiver<AppPacket>,
+    gs: GameState,
+    char_name: String,
+    action_loop: ActionLoop,
+    world_creds: WorldCredentials,
+    lifecycle: GameplayLifecycle,
 ) {
+    run_gameplay(stream, net_rx, gs, char_name, action_loop, world_creds, lifecycle, None).await;
+}
+
+/// Keep ownership of the stream across a headless gameplay panic so logout can still run.
+pub(crate) async fn run_gameplay(
+    stream: EqStream,
+    net_rx: UnboundedReceiver<AppPacket>,
+    gs: GameState,
+    char_name: String,
+    action_loop: ActionLoop,
+    world_creds: WorldCredentials,
+    lifecycle: GameplayLifecycle,
+    headless: Option<&HeadlessLifecycle>,
+) -> GameplayEnd {
+    let mut stream = Some(stream);
+    let mut net_rx = Some(net_rx);
+    let gameplay = gameplay_loop(&mut stream, &mut net_rx, gs, char_name, action_loop,
+        world_creds, lifecycle, headless);
+    let Some(headless) = headless else {
+        return gameplay.await;
+    };
+    match AssertUnwindSafe(gameplay).catch_unwind().await {
+        Ok(end) => end,
+        Err(_) => {
+            headless.begin_panic_cleanup(Instant::now());
+            let mut logout_sent = false;
+            if let (Some(stream), Some(rx)) = (stream.as_mut(), net_rx.as_mut()) {
+                let _ = AssertUnwindSafe(perform_clean_shutdown(stream, rx, &mut logout_sent))
+                    .catch_unwind().await;
+            }
+            GameplayEnd::Panicked { logout_sent }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn gameplay_loop(
+    stream: &mut Option<EqStream>,
+    net_rx: &mut Option<UnboundedReceiver<AppPacket>>,
+    mut gs: GameState,
+    char_name: String,
+    mut action_loop: ActionLoop,
+    world_creds: WorldCredentials,
+    lifecycle: GameplayLifecycle,
+    headless: Option<&HeadlessLifecycle>,
+) -> GameplayEnd {
     let GameplayLifecycle { shutdown, camp, camp_until, respawn, game_state_snapshot, net_health } = lifecycle;
-    // Wrap in Option so Rust allows reassignment after zone transitions.
-    let mut stream: Option<EqStream>                      = Some(stream_init);
-    let mut net_rx: Option<UnboundedReceiver<AppPacket>>  = Some(net_rx_init);
+    let mut camp_command_id = None;
     let mut last_keepalive = std::time::Instant::now();
     // Last time we (re)sent a bind-respawn request while an explicit respawn is pending (#284/#50).
     let mut last_respawn_retry: Option<std::time::Instant> = None;
@@ -329,37 +466,39 @@ pub async fn run_gameplay_phase(
         s.poll_recv();
         s.poll_resend(); // retransmit un-ACKed reliables so a lost packet doesn't linkdead us (#254)
 
-        // Relaxed: the flag is a self-contained shutdown signal with no happens-before
-        // dependency on other data published by the setter (/exit or window-close).
-        if shutdown.load(Ordering::Relaxed) {
-            perform_clean_shutdown(s, rx).await;
-            // run_login_flow returns after gameplay; it never retries a completed session.
-            // Returning lets CPU hosts finish shutdown while graphical owners tear down their UI.
-            return;
+        let logout = headless.is_some_and(|host| host.logout().is_some());
+        let loss = session_loss(&net_health, headless.is_some());
+        if logout || shutdown.load(Ordering::Relaxed) {
+            if headless.is_some() && loss.is_some() {
+                return GameplayEnd::Logout { loss };
+            }
+            let mut logout_sent = false;
+            perform_clean_shutdown(s, rx, &mut logout_sent).await;
+            let loss = session_loss(&net_health, headless.is_some());
+            return GameplayEnd::Logout { loss };
         }
-
-        // ── Server-side session drop (#642) ──────────────────────────────────
-        // The server ended this session out from under us — inbound OP_SessionDisconnect/
-        // OP_OutOfSession, or the socket returned closed (ICMP port-unreachable). `poll_recv` above
-        // stamped `net_health.session_drop`, which has ALREADY forced `connected` false at the HTTP
-        // layer. Do NOT keep looping on a dead stream retransmitting into a session that no longer
-        // exists (the permanent wedge #642 is about). Tear it down honestly and END the phase:
-        // returning drops the `stream` Option → EqStream::Drop → `abandon_outstanding`, so
-        // `reliable_abandoned` finally COVERS a server-side drop (the one hole #636 documented). The
-        // net thread's own #634 machinery then publishes `net_thread_dead`, and `session_drop` keeps
-        // reporting the cause. We do NOT auto-reconnect — that is an owner design question (#642).
-        // Checked AFTER the shutdown branch so a clean /exit (which sends OUR own disconnect) is never
-        // mistaken for a server drop.
-        // NB: copy the cause out and RELEASE the lock before the body — `net_health` is a std Mutex
-        // (not reentrant) and `publish_snapshot` below re-locks it; holding an `if let` guard across
-        // that call self-deadlocks the whole net thread (caught live during self-validation).
-        let session_drop = net_health.lock().unwrap().session_drop;
-        if let Some(cause) = session_drop {
-            tracing::warn!("EQ: server-side session drop ({}) — tearing down the gameplay phase; \
-                            no reconnect (#642)", cause.as_str());
+        if let Some(loss) = loss {
+            tracing::warn!("EQ: session lost ({})", loss.reason());
             gs.log_msg("system", "Disconnected: the server ended this session.");
             publish_snapshot(&gs, &game_state_snapshot, &net_health);
-            return;
+            return lost_session(headless, loss);
+        }
+        if headless.is_some() && gs.world.zone_in_failed {
+            // A failed application handshake can leave a live transport. Keep its existing
+            // keepalive cadence and service logout without sending gameplay commands to that zone.
+            if last_keepalive.elapsed() > KEEPALIVE_INTERVAL {
+                let _ = s.send_keepalive();
+                last_keepalive = Instant::now();
+            }
+            while let Ok(packet) = rx.try_recv() {
+                if packet.opcode == OP_GMKICK {
+                    let _ = s.send_session_disconnect();
+                    return lost_session(headless, SessionLoss::GmKick);
+                }
+            }
+            publish_snapshot(&gs, &game_state_snapshot, &net_health);
+            sleep(Duration::from_millis(10)).await;
+            continue;
         }
 
         // ── Camp ─────────────────────────────────────────────────────────────
@@ -368,11 +507,20 @@ pub async fn run_gameplay_phase(
         // alive (keepalives below still fire) until CAMP_DURATION elapses, then set `shutdown` so
         // the disconnect is clean (the server has set `instalog`, so no linkdead). Cancelling sends
         // a Standing `OP_SpawnAppearance`, which disables the server-side camp timer.
-        drain_camp(&action_loop, s, &mut gs, &camp, &camp_until);
+        if let Some(command_id) = drain_camp(&action_loop, s, &mut gs, &camp, &camp_until) {
+            camp_command_id = command_id;
+        }
         // Camp deadline reached → request a clean shutdown (handled at the top of the next loop).
-        if camp_expired(*camp_until.lock().unwrap(), std::time::Instant::now()) {
+        let now = Instant::now();
+        if camp_expired(*camp_until.lock().unwrap(), now) {
             tracing::info!("EQ: camp complete — disconnecting cleanly (no linkdead)");
-            shutdown.store(true, Ordering::Relaxed);
+            if let Some(host) = headless {
+                host.begin_logout(LogoutStart {
+                    initiator: LogoutInitiator::Camp, at: now, command_id: camp_command_id.take(),
+                });
+            } else {
+                shutdown.store(true, Ordering::Relaxed);
+            }
         }
 
         let mut zone_redirect: Option<(String, u16)> = None;
@@ -508,6 +656,9 @@ pub async fn run_gameplay_phase(
                     // We're already booted, so no OP_Logout. Request shutdown: the render loop's
                     // `about_to_wait` exits the winit event loop on the main thread, which tears
                     // down cleanly and exits the process. Idle here; do NOT return (avoids reconnect).
+                    if headless.is_some() {
+                        return lost_session(headless, SessionLoss::GmKick);
+                    }
                     shutdown.store(true, Ordering::Relaxed);
                     // #641 review R3/N1-b: accounts the outstanding windows, THEN parks, in one
                     // call that never returns. This task is never unwound, so `Drop` never runs
@@ -613,6 +764,7 @@ pub async fn run_gameplay_phase(
                             // cooldown bounds how often a standing character can re-trigger this.
                             gs.log_msg("zone", &format!(
                                 "Server did not approve the zone change (code {success})"));
+                            note_zone_failure(headless, gs.zone_epoch);
                         }
                         ZoneChangeEcho::SameZoneReposition => {
                             tracing::info!("EQ: same-zone in-zone reposition (zone_id={echo_zone_id}) — no world reconnect (#368)");
@@ -640,10 +792,14 @@ pub async fn run_gameplay_phase(
 
         if world_reconnect_needed {
             tracing::info!("EQ: zone change approved — reconnecting to world for zone handoff");
-            let ok = reconnect_via_world(
-                &mut stream, &mut net_rx, &mut gs, &char_name, &world_creds, &net_health,
+            let reconnect = reconnect_via_world(
+                stream, net_rx, &mut gs, &char_name, &world_creds, &net_health,
                 &game_state_snapshot,
-            ).await;
+            );
+            let ok = match watch_handoff(reconnect, &net_health, headless.is_some()).await {
+                Ok(ok) => ok,
+                Err(loss) => return failed_handoff(headless, gs.zone_epoch, loss),
+            };
             if ok {
                 let zoned_in = run_zone_entry_handshake(
                     stream.as_mut().unwrap(),
@@ -660,22 +816,27 @@ pub async fn run_gameplay_phase(
                         task_offers:         action_loop.task_offers_shared(),
                         world:               action_loop.world_slots(),
                         command:             Some(action_loop.command_state()),
+                        headless,
                     },
                     ZONE_ENTRY_HANDSHAKE_DEADLINE,
                 ).await;
-                if !zoned_in {
-                    // #335/agent-honesty: the zone never accepted us. run_zone_entry_handshake has
-                    // already flagged zone_in_failed + cleared the stale zone; end the phase (an honest
-                    // teardown) rather than looping on a wedged, mislabelled connection.
-                    tracing::warn!("EQ: zone-in never completed after world reconnect — exiting gameplay");
-                    return;
+                match zoned_in {
+                    ZoneEntryEnd::Ready => {
+                        action_loop.sync_zone_points_after_zone_in(&gs);
+                    }
+                    ZoneEntryEnd::Failed if !note_zone_failure(headless, gs.zone_epoch) => {
+                        return GameplayEnd::SessionLost(SessionLoss::ZoneEntry);
+                    }
+                    ZoneEntryEnd::Lost(loss) => {
+                        return failed_handoff(headless, gs.zone_epoch, loss);
+                    }
+                    ZoneEntryEnd::Failed | ZoneEntryEnd::LogoutRequested => {}
                 }
-                action_loop.sync_zone_points_after_zone_in(&gs);
                 last_keepalive = std::time::Instant::now();
                 reset_probe_clocks(&net_health);
             } else {
                 tracing::warn!("EQ: world reconnect failed — exiting gameplay");
-                return;
+                return failed_handoff(headless, gs.zone_epoch, SessionLoss::ZoneEntry);
             }
             continue;
         }
@@ -695,10 +856,11 @@ pub async fn run_gameplay_phase(
             // NOT papered over with a second OP_ZoneEntry (that would self-kick an admitted-but-slow
             // session). See ~/git/eq_kb/zone-entry-{handshake-race,
             // duplicate-on-admitted-client}.md.
-            match EqStream::connect_zone(&zone_ip, zone_port, new_tx, net_health.clone()).await {
-                Ok(new_stream) => {
-                    stream = Some(new_stream);
-                    net_rx = Some(new_rx);
+            let connect = EqStream::connect_zone(&zone_ip, zone_port, new_tx, net_health.clone());
+            match watch_handoff(connect, &net_health, headless.is_some()).await {
+                Ok(Ok(new_stream)) => {
+                    *stream = Some(new_stream);
+                    *net_rx = Some(new_rx);
                     // The single OP_ZoneEntry send is owned by run_zone_entry_handshake now.
                     let zoned_in = run_zone_entry_handshake(
                         stream.as_mut().unwrap(),
@@ -715,24 +877,30 @@ pub async fn run_gameplay_phase(
                             task_offers:         action_loop.task_offers_shared(),
                             world:               action_loop.world_slots(),
                             command:             Some(action_loop.command_state()),
+                            headless,
                         },
                         ZONE_ENTRY_HANDSHAKE_DEADLINE,
                     ).await;
-                    if !zoned_in {
-                        // #335/agent-honesty: zone never accepted us; handshake already flagged
-                        // zone_in_failed + cleared the stale zone. End the phase honestly.
-                        tracing::warn!("EQ: zone transition never completed — exiting gameplay");
-                        return;
+                    match zoned_in {
+                        ZoneEntryEnd::Ready => {
+                            action_loop.sync_zone_points_after_zone_in(&gs);
+                        }
+                        ZoneEntryEnd::Failed if !note_zone_failure(headless, gs.zone_epoch) => {
+                            return GameplayEnd::SessionLost(SessionLoss::ZoneEntry);
+                        }
+                        ZoneEntryEnd::Lost(loss) => {
+                            return failed_handoff(headless, gs.zone_epoch, loss);
+                        }
+                        ZoneEntryEnd::Failed | ZoneEntryEnd::LogoutRequested => {}
                     }
-                    action_loop.sync_zone_points_after_zone_in(&gs);
                     last_keepalive = std::time::Instant::now();
                     reset_probe_clocks(&net_health);
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     tracing::warn!("EQ: zone transition connect failed: {e}");
-                    // Can't recover without a stream; exit gameplay phase.
-                    return;
+                    return failed_handoff(headless, gs.zone_epoch, SessionLoss::ZoneEntry);
                 }
+                Err(loss) => return failed_handoff(headless, gs.zone_epoch, loss),
             }
             continue;
         }
@@ -814,18 +982,69 @@ pub async fn run_gameplay_phase(
     }
 }
 
-/// Clean logout: send OP_Logout, briefly wait for OP_LogoutReply, then send a session-layer
-/// disconnect. Returns when done — it does NOT exit the process. The actual process exit happens
-/// on the MAIN thread (the render loop's `about_to_wait` exits the winit event loop once the
-/// shutdown flag is set, then `main` exits), so the GPU/Wayland teardown is not raced by a
-/// background-thread `process::exit()`. EQEmu saves the character; the brief linkdead window is
-/// harmless because the next login DropClient-kicks the ghost.
+fn session_loss(health: &eqoxide_ipc::NetHealthShared, check_silence: bool) -> Option<SessionLoss> {
+    let health = health.lock().unwrap();
+    health.session_drop.map(SessionLoss::Transport).or_else(|| {
+        (check_silence && health.last_datagram.elapsed() >= Duration::from_secs(15))
+            .then_some(SessionLoss::LinkSilence)
+    })
+}
+
+/// A handoff can spend longer than the link deadline awaiting a world or zone response.
+async fn watch_handoff<T>(
+    handoff: impl Future<Output = T>,
+    health: &eqoxide_ipc::NetHealthShared,
+    headless: bool,
+) -> Result<T, SessionLoss> {
+    if !headless {
+        return Ok(handoff.await);
+    }
+    tokio::select! {
+        result = handoff => Ok(result),
+        loss = async {
+            loop {
+                if let Some(loss) = session_loss(health, true) {
+                    break loss;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        } => Err(loss),
+    }
+}
+
+fn failed_handoff(headless: Option<&HeadlessLifecycle>, epoch: u64, loss: SessionLoss) -> GameplayEnd {
+    let after_ready = note_zone_failure(headless, epoch);
+    lost_session(headless, if after_ready { loss } else { SessionLoss::ZoneEntry })
+}
+
+fn lost_session(headless: Option<&HeadlessLifecycle>, loss: SessionLoss) -> GameplayEnd {
+    if headless.is_some_and(|host| host.logout().is_some()) {
+        GameplayEnd::Logout { loss: Some(loss) }
+    } else {
+        GameplayEnd::SessionLost(loss)
+    }
+}
+
+// A failed handoff before the first Ready is part of login, not a zone-change event.
+fn note_zone_failure(headless: Option<&HeadlessLifecycle>, zone_epoch: u64) -> bool {
+    headless.is_some_and(|host| {
+        if !host.ready_once.load(Ordering::Acquire) {
+            return false;
+        }
+        let _ = host.zone_failures.send(zone_epoch);
+        true
+    })
+}
+
+/// Hand logout to the transport, briefly flush, and then disconnect the session.
 async fn perform_clean_shutdown(
-    s:  &mut EqStream,
+    s: &mut EqStream,
     rx: &mut UnboundedReceiver<AppPacket>,
+    logout_sent: &mut bool,
 ) {
     tracing::info!("EQ: clean shutdown requested — sending OP_Logout");
     s.send_app_packet(OP_LOGOUT, &[]);
+    *logout_sent = true;
     // RoF2 has no wire OP_LogoutReply (OP_LogoutReply=0x0000/unused in patch_RoF2.conf), so there is
     // nothing to wait for — the old code always timed out. Just give OP_Logout a brief window to
     // flush to the socket and be processed server-side (character save) before we disconnect.
@@ -1013,11 +1232,19 @@ struct ZoneEntryHandles<'a> {
     /// The attack slot's owner: zone entry resets its record of attack to off, as the new zone's
     /// server starts with attack off. `None` only in tests that have no command state.
     command:             Option<&'a eqoxide_command::CommandState>,
+    headless:            Option<&'a HeadlessLifecycle>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ZoneEntryEnd {
+    Ready,
+    Failed,
+    Lost(SessionLoss),
+    LogoutRequested,
 }
 
 /// Drives the OP_ZoneEntry → OP_NewZone → OP_Weather → OP_SendExpZonein handshake after connecting to
-/// a new zone server. Returns `true` once the zone accepts us (OP_SendExpZonein seen and OP_ClientReady
-/// sent); `false` if the deadline elapses first — an HONEST failure the caller must surface, not ignore.
+/// a new zone server. The zone accepts us when it sends OP_SendExpZonein and we send OP_ClientReady.
 ///
 /// This function OWNS the OP_ZoneEntry send (both call sites used to send it themselves) and sends it
 /// EXACTLY ONCE. It deliberately does NOT app-level re-send a fresh OP_ZoneEntry while waiting for
@@ -1059,10 +1286,11 @@ async fn run_zone_entry_handshake(
     char_name:    &str,
     handles:      ZoneEntryHandles<'_>,
     deadline_dur: Duration,
-) -> bool {
+) -> ZoneEntryEnd {
     let ZoneEntryHandles {
         net_health, game_state_snapshot, controller, doors, dialogue, merchant, task_offers, world,
         command,
+        headless,
     } = handles;
     // Purge the previous zone's spawns/doors now, before OP_ReqClientSpawn asks for the new zone's
     // stream, and re-arm the once-per-zone-in OP_NewZone apply so the repeat OP_NewZone this
@@ -1201,12 +1429,24 @@ async fn run_zone_entry_handshake(
     while std::time::Instant::now() < deadline && !done_client_ready {
         stream.poll_recv();
         stream.poll_resend(); // retransmit the unacked OP_ZoneEntry / ReqClientSpawn during zone-in (#254)
+        if let Some(host) = headless {
+            if host.logout().is_some() {
+                return ZoneEntryEnd::LogoutRequested;
+            }
+            if let Some(loss) = session_loss(net_health, true) {
+                return ZoneEntryEnd::Lost(loss);
+            }
+        }
         let mut drained_a_packet = false;
         while let Ok(packet) = net_rx.try_recv() {
             drained_a_packet = true;
             apply_packet(gs, &packet);
             record_app_packet(&mut net_health.lock().unwrap(), std::time::Instant::now());
             match packet.opcode {
+                OP_GMKICK if headless.is_some() => {
+                    let _ = stream.send_session_disconnect();
+                    return ZoneEntryEnd::Lost(SessionLoss::GmKick);
+                }
                 OP_NEW_ZONE if !done_new_zone => {
                     done_new_zone = true;
                     stream.send_app_packet(OP_REQ_CLIENT_SPAWN, &[]);
@@ -1265,9 +1505,9 @@ async fn run_zone_entry_handshake(
             "EQ: zone entry handshake TIMED OUT (new_zone={done_new_zone} weather={done_weather}) — \
              flagged zone_in_failed, cleared stale zone_name and published doors",
         );
-        return false;
+        return ZoneEntryEnd::Failed;
     }
-    true
+    ZoneEntryEnd::Ready
 }
 
 // ── Camp ────────────────────────────────────────────────────────────────────────
@@ -1977,6 +2217,7 @@ mod zone_entry_handshake_publish_tests {
                 task_offers: &self.task_offers,
                 world:       &self.world,
                 command:     Some(&self.command),
+                headless:    None,
             }
         }
     }
@@ -2035,7 +2276,7 @@ mod zone_entry_handshake_publish_tests {
             Duration::from_millis(3200), // > the 2.5s the KB warns a blind resend could fire at
         ).await;
 
-        assert!(!ok, "a zone-in that never gets OP_NewZone must report failure, not success");
+        assert_eq!(ok, ZoneEntryEnd::Failed);
         let zone_entries = stream
             .sent_app_packets()
             .into_iter()
@@ -2067,7 +2308,7 @@ mod zone_entry_handshake_publish_tests {
             Duration::from_millis(200),  // deadline — never completes
         ).await;
 
-        assert!(!ok, "a never-completed zone-in must report failure");
+        assert_eq!(ok, ZoneEntryEnd::Failed);
         assert!(gs.world.zone_in_failed, "timeout must raise the honest zone_in_failed flag");
         assert!(gs.world.zone_name.is_empty(),
             "timeout must CLEAR the stale OLD zone_name so no agent reads it as current (#343/#470)");
@@ -2566,7 +2807,7 @@ mod zone_entry_handshake_publish_tests {
 
         let (ok, zone_in_failed, zone_name) = handle.await.unwrap();
 
-        assert!(!ok, "handshake must report failure — WEATHER/EXP_ZONE_IN were never sent");
+        assert_eq!(ok, ZoneEntryEnd::Failed);
         assert!(zone_in_failed, "the existing #335 honest-failure flag must still fire");
         assert!(zone_name.is_empty(), "and the existing #335 stale-zone-name clear");
         assert!(doors.lock().unwrap().is_empty(),
@@ -3234,21 +3475,92 @@ mod wedge_timeline_tests {
 #[cfg(test)]
 mod shutdown_completion_tests {
     use super::*;
+
+    async fn gameplay_end(
+        net_health: eqoxide_ipc::NetHealthShared,
+        shutting_down: bool,
+        disconnect_during_flush: bool,
+    ) -> GameplayEnd {
+        let (stream, rx, peer, address) = crate::transport::test_stream_with_peer(net_health.clone()).await;
+        let slots = crate::action_loop::ActionLoopSlots {
+            world: Default::default(),
+            quest: Default::default(),
+            group_slots: Default::default(),
+            command: Default::default(),
+            social: Default::default(),
+            merchant_slots: Default::default(),
+            inventory_slots: Default::default(),
+            interact: Default::default(),
+            chat: Default::default(),
+            controller: Default::default(),
+            guild_slots: Default::default(),
+            collision: Arc::new(std::sync::RwLock::new(None)),
+            maps_dir: "/unused".into(),
+        };
+        let lifecycle = GameplayLifecycle {
+            shutdown: Arc::new(AtomicBool::new(shutting_down)),
+            camp: Default::default(),
+            camp_until: Default::default(),
+            respawn: Default::default(),
+            game_state_snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(GameState::new())),
+            net_health,
+        };
+        let credentials = WorldCredentials {
+            lsid: 0, ls_key: String::new(), world_host: "not-used".into(), world_port: 0,
+        };
+        let (zone_failures, _events) = tokio::sync::mpsc::unbounded_channel();
+        let headless = HeadlessLifecycle::new(zone_failures);
+        let gameplay = run_gameplay(
+            stream, rx, GameState::new(), "Synthetic".into(), ActionLoop::new(slots),
+            credentials, lifecycle, Some(&headless),
+        );
+        let reply = async {
+            if disconnect_during_flush {
+                let mut datagram = [0; 512];
+                // Wait for the client's logout before ending the session.
+                peer.recv_from(&mut datagram).await.unwrap();
+                peer.send_to(&[0, OP_SESSION_DISC], address).await.unwrap();
+            }
+        };
+        let (end, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(gameplay, reply)
+        }).await.expect("host must observe the network outcome");
+        end
+    }
+
     #[tokio::test]
     async fn clean_logout_returns_to_the_host_without_reconnecting() {
-        let(stream,rx)=crate::transport::test_stream(0,0).await;
-        let slots=crate::action_loop::ActionLoopSlots {
-            world:Default::default(),quest:Default::default(),group_slots:Default::default(),command:Default::default(),
-            social:Default::default(),merchant_slots:Default::default(),inventory_slots:Default::default(),
-            interact:Default::default(),chat:Default::default(),controller:Default::default(),guild_slots:Default::default(),
-            collision:Arc::new(std::sync::RwLock::new(None)),maps_dir:"/unused".into(),
-        };
-        let lifecycle=GameplayLifecycle {shutdown:Arc::new(AtomicBool::new(true)),camp:Default::default(),
-            camp_until:Default::default(),respawn:Default::default(),
-            game_state_snapshot:Arc::new(arc_swap::ArcSwap::from_pointee(GameState::new())),net_health:Default::default()};
-        let credentials=WorldCredentials{lsid:0,ls_key:String::new(),world_host:"not-used".into(),world_port:0};
-        tokio::time::timeout(Duration::from_secs(2),run_gameplay_phase(stream,rx,GameState::new(),"Synthetic".into(),
-            ActionLoop::new(slots),credentials,lifecycle)).await.expect("host must observe logout completion");
+        assert_eq!(gameplay_end(Default::default(), true, false).await, GameplayEnd::Logout { loss: None });
+    }
+
+    #[tokio::test]
+    async fn logout_reports_a_disconnect_seen_during_the_flush() {
+        let cause = eqoxide_ipc::SessionDropCause::ServerDisconnect;
+        assert_eq!(
+            gameplay_end(Default::default(), true, true).await,
+            GameplayEnd::Logout { loss: Some(SessionLoss::Transport(cause)) },
+        );
+    }
+
+    #[tokio::test]
+    async fn fifteen_seconds_of_silence_ends_a_running_session() {
+        let health: eqoxide_ipc::NetHealthShared = Default::default();
+        health.lock().unwrap().last_datagram = Instant::now() - Duration::from_secs(15);
+        assert_eq!(gameplay_end(health, false, false).await, GameplayEnd::SessionLost(SessionLoss::LinkSilence));
+    }
+
+    #[tokio::test]
+    async fn gameplay_panic_attempts_logout_on_the_owned_stream_despite_poisoned_health() {
+        let health: eqoxide_ipc::NetHealthShared = Default::default();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = health.lock().unwrap();
+            panic!("poison transport health");
+        });
+        let trace = crate::packet_telemetry::SessionTrace::new(Instant::now());
+        let end = crate::transport::with_packet_trace(trace.clone(), gameplay_end(health, false, false)).await;
+        assert_eq!(end, GameplayEnd::Panicked { logout_sent: true });
+        let packets = trace.page(0, 10, Some(crate::packet_telemetry::opcode_name(OP_LOGOUT)), None).packets;
+        assert_eq!(packets.len(), 1);
     }
 }
 

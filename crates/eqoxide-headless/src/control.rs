@@ -291,6 +291,16 @@ impl Control {
         journal_capacity: usize,
         event_capacity: usize,
     ) -> Result<Self, String> {
+        Self::new_at(session, credential, journal_capacity, event_capacity, Instant::now())
+    }
+
+    pub(crate) fn new_at(
+        session: String,
+        credential: String,
+        journal_capacity: usize,
+        event_capacity: usize,
+        started: Instant,
+    ) -> Result<Self, String> {
         if session.is_empty()
             || session.contains(':')
             || session.len() > 128
@@ -309,7 +319,7 @@ impl Control {
         }
         let (changed, _) = watch::channel(0);
         Ok(Self {
-            packet_trace: SessionTrace::new(Instant::now()),
+            packet_trace: SessionTrace::new(started),
             shared: Arc::new(Shared {
                 session,
                 authorization: format!("Bearer {credential}"),
@@ -317,7 +327,7 @@ impl Control {
                 identity_capacity: journal_capacity.saturating_mul(16),
                 safety_reserve: (journal_capacity / 64).max(1),
                 event_capacity,
-                started: Instant::now(),
+                started,
                 changed,
                 journal: Mutex::new(Journal {
                     zone_epoch: 0,
@@ -406,10 +416,24 @@ impl Control {
     /// The session is over: fence everything still live, `attack_off` included, since no network
     /// owner is left to settle it, and refuse every later command at admission.
     pub fn end_session(&self, reason: &str) {
-        let mut journal = self.shared.journal.lock().unwrap();
+        let mut journal = self.shared.journal.lock().unwrap_or_else(|poison| poison.into_inner());
         self.fence_locked(&mut journal, reason, false);
         journal.ready = false;
         journal.closed = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison_journal(&self) {
+        let journal = &self.shared.journal;
+        let _ = std::panic::catch_unwind(|| {
+            let _journal = journal.lock().unwrap();
+            panic!("test journal poison");
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.shared.journal.lock().unwrap_or_else(|poison| poison.into_inner()).closed
     }
 
     pub fn state(&self) -> Value {

@@ -13,7 +13,7 @@ use des::Des;
 
 use eqoxide_core::charname::{check_name, describe_violation, normalize_name};
 use eqoxide_core::config::{CharacterCreate, LoginConfig};
-use crate::gameplay::{record_app_packet, run_gameplay_phase, GameplayLifecycle};
+use crate::gameplay::{record_app_packet, run_gameplay, GameplayEnd, HeadlessLifecycle, GameplayLifecycle};
 use crate::action_loop::{ActionLoop, ActionLoopSlots, publish_doors};
 use crate::packet_handler::apply_packet;
 use crate::protocol::*;
@@ -78,7 +78,10 @@ pub async fn run_login_flow(
     slots:       ActionLoopSlots,
     lifecycle:   GameplayLifecycle,
 ) -> Result<(), String> {
-    run_login_flow_with_world(config, max_retries, slots, lifecycle, None).await
+    match run_login_flow_with_world(config, max_retries, slots, lifecycle, None, None).await {
+        LoginEnd::Failed { detail, .. } => Err(detail),
+        LoginEnd::Gameplay(_) => Ok(()),
+    }
 }
 
 /// Log in only when the complete server list contains exactly one expected world.
@@ -89,8 +92,25 @@ pub async fn run_login_flow_selected(
     slots: ActionLoopSlots,
     lifecycle: GameplayLifecycle,
     expected: ExpectedWorld,
-) -> Result<(), String> {
-    run_login_flow_with_world(config, max_retries, slots, lifecycle, Some(expected)).await
+    headless: &HeadlessLifecycle,
+) -> LoginEnd {
+    run_login_flow_with_world(config, max_retries, slots, lifecycle, Some(expected), Some(headless)).await
+}
+
+#[derive(Debug)]
+pub enum LoginEnd {
+    Failed { zone_entry: bool, detail: String },
+    Gameplay(GameplayEnd),
+}
+
+impl LoginEnd {
+    pub fn event_reason(&self) -> &str {
+        match self {
+            Self::Failed { detail, .. } => detail,
+            Self::Gameplay(GameplayEnd::Panicked { .. }) => "network task panicked",
+            Self::Gameplay(_) => "session_ended",
+        }
+    }
 }
 
 async fn run_login_flow_with_world(
@@ -99,7 +119,9 @@ async fn run_login_flow_with_world(
     slots: ActionLoopSlots,
     lifecycle: GameplayLifecycle,
     expected: Option<ExpectedWorld>,
-) -> Result<(), String> {
+    headless: Option<&HeadlessLifecycle>,
+) -> LoginEnd {
+    let mut zone_entry = false;
     for attempt in 1..=max_retries {
         if attempt > 1 {
             tracing::warn!("EQ: retry {}/{}", attempt, max_retries);
@@ -107,8 +129,11 @@ async fn run_login_flow_with_world(
         }
         match run_login_phase(&config, &lifecycle.net_health, &slots.controller, &slots.interact.doors_shared, expected.as_ref()).await {
             // Creation rejections and world selection failures must surface immediately.
-            Err(LoginError::Fatal(e)) => return Err(e),
-            Err(LoginError::Retryable(e)) => tracing::warn!("EQ: login failed (attempt {}): {}", attempt, e),
+            Err(LoginError::Fatal(detail)) => return LoginEnd::Failed { zone_entry: false, detail },
+            Err(error) => {
+                zone_entry = matches!(error, LoginError::ZoneEntry(_));
+                tracing::warn!("EQ: login failed (attempt {}): {}", attempt, error);
+            }
             Ok((stream, net_rx, mut gs, world_creds)) => {
                 if expected.is_some() {
                     // Selected-world CPU sessions are driven explicitly. A corpse received during
@@ -136,12 +161,13 @@ async fn run_login_flow_with_world(
                 }
                 let char_name = config.character_name.clone();
                 let action_loop = ActionLoop::new(slots);
-                run_gameplay_phase(stream, net_rx, gs, char_name, action_loop, world_creds, lifecycle).await;
-                return Ok(());
+                return LoginEnd::Gameplay(run_gameplay(
+                    stream, net_rx, gs, char_name, action_loop, world_creds, lifecycle, headless,
+                ).await);
             }
         }
     }
-    Err(format!("Login failed after {} attempts", max_retries))
+    LoginEnd::Failed { zone_entry, detail: format!("Login failed after {} attempts", max_retries) }
 }
 
 // ── Login phase ───────────────────────────────────────────────────────────────
@@ -231,13 +257,24 @@ async fn run_login_handshake(
     let mut gs    = GameState::new();
     gs.player_name = config.character_name.clone();
 
+    let mut entering_zone = false;
     'login: loop {
         stream.poll_recv();
         stream.poll_resend(); // retransmit un-ACKed login reliables (#254)
+        if expected.is_some() {
+            let dropped = net_health.lock().unwrap().session_drop;
+            if let Some(cause) = dropped {
+                let detail = format!("Connection ended during login: {}", cause.as_str());
+                return Err(if entering_zone { LoginError::ZoneEntry(detail) } else { LoginError::Retryable(detail) });
+            }
+        }
 
         let mut drained_a_packet = false;
         while let Ok(packet) = net_rx.try_recv() {
             drained_a_packet = true;
+            if expected.is_some() && entering_zone && packet.opcode == OP_GMKICK {
+                return Err(LoginError::ZoneEntry("Kicked during zone entry".into()));
+            }
             // Apply gameplay side effects.
             apply_packet(&mut gs, &packet);
             record_login_liveness(net_health, std::time::Instant::now());
@@ -258,12 +295,13 @@ async fn run_login_handshake(
                     proto.on_world_connected(&mut stream);
                 }
                 PhaseResult::ReconnectZone { host, port } => {
+                    entering_zone = true;
                     drop(stream);
                     sleep(Duration::from_millis(800)).await;
                     tracing::info!("EQ: connecting to zone {}:{}", host, port);
                     stream = EqStream::connect_zone(&host, port, net_tx.clone(), net_health.clone())
                         .await
-                        .map_err(|e| format!("Zone connection failed: {e}"))?;
+                        .map_err(|e| LoginError::ZoneEntry(format!("Zone connection failed: {e}")))?;
                     // Purge stale spawns/doors before zone entry so the OP_ZoneSpawns/OP_SpawnDoor
                     // stream repopulates fresh, and re-arm the once-per-zone-in OP_NewZone apply (#322).
                     //
@@ -307,7 +345,8 @@ async fn run_login_handshake(
         sleep(Duration::from_millis(10)).await;
 
         if proto.is_timed_out() {
-            return Err(LoginError::Retryable("Login timed out".to_string()));
+            let detail = "Login timed out".to_owned();
+            return Err(if entering_zone { LoginError::ZoneEntry(detail) } else { LoginError::Retryable(detail) });
         }
     }
 
@@ -350,6 +389,7 @@ enum PhaseResult {
 /// `Retryable` via the `From` impl, so existing connection error sites are unchanged.
 enum LoginError {
     Retryable(String),
+    ZoneEntry(String),
     Fatal(String),
 }
 
@@ -359,7 +399,7 @@ impl From<String> for LoginError {
 
 impl std::fmt::Display for LoginError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self { LoginError::Retryable(s) | LoginError::Fatal(s) => f.write_str(s) }
+        match self { LoginError::Retryable(s) | LoginError::ZoneEntry(s) | LoginError::Fatal(s) => f.write_str(s) }
     }
 }
 

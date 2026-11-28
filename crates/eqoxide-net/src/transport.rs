@@ -834,6 +834,11 @@ impl EqStream {
         }
     }
 
+    // Transport work can continue for emergency logout after gameplay has panicked.
+    fn transport_health(&self) -> std::sync::MutexGuard<'_, eqoxide_ipc::NetHealth> {
+        self.net_health.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
     /// Poll for incoming data. Non-blocking. Returns false if the socket is closed.
     /// Receive and dispatch every datagram currently queued on the socket — sending an ACK for
     /// each reliable packet as it's processed — not just one per call.
@@ -858,7 +863,7 @@ impl EqStream {
                     // Link liveness (#343): ANY datagram, stamped BEFORE decode so session-layer
                     // ACKs/keepalives — which never become application packets — still count.
                     let now = Instant::now();
-                    self.net_health.lock().unwrap().last_datagram = now;
+                    self.transport_health().last_datagram = now;
                     self.on_raw_recv_at(&buf[..n], now);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
@@ -888,7 +893,7 @@ impl EqStream {
     /// a genuinely new session is established.
     fn mark_session_drop(&mut self, cause: SessionDropCause) {
         self.session.connected = false;
-        let mut h = self.net_health.lock().unwrap();
+        let mut h = self.transport_health();
         if h.session_drop.is_none() {
             h.session_drop = Some(cause);
             tracing::warn!("NET: session drop observed ({}) — connection is dead (#642)", cause.as_str());
@@ -1054,7 +1059,7 @@ impl EqStream {
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 match raw_send_bypassing_readiness_cache(&self.socket, datagram) {
                     Ok(n) => {
-                        let mut h = self.net_health.lock().unwrap();
+                        let mut h = self.transport_health();
                         h.send_wouldblock_rescued = h.send_wouldblock_rescued.saturating_add(1);
                         // #656: feed the io-starvation alert's burst/streak tracker. Must be called
                         // from every increment site (this one and `defer_control`'s), or the alert
@@ -1099,7 +1104,7 @@ impl EqStream {
         // Rate-limit decision is made from the SAME locked snapshot that updates the
         // counters, so it costs no extra lock and cannot race itself (#612 review, F5).
         let (loud, total) = {
-            let mut h = self.net_health.lock().unwrap();
+            let mut h = self.transport_health();
             // First failure of a burst is always loud; after that, at most one WARN per
             // `SEND_FAIL_WARN_QUIET`. A sustained outage otherwise produces ~10^3 WARN lines
             // in 30s (the 20Hz position firehose plus go-back-N retransmits), which buries
@@ -1181,7 +1186,7 @@ impl EqStream {
         }
         {
             // ONE lock for both counters — taking the guard twice in one expression deadlocks.
-            let mut h = self.net_health.lock().unwrap();
+            let mut h = self.transport_health();
             h.send_deferred = h.send_deferred.saturating_add(1);
             if overflowed {
                 h.send_failures = h.send_failures.saturating_add(1);
@@ -1571,7 +1576,7 @@ impl EqStream {
         // signal. This is the ONLY clear path, so a zone-handoff reconnect (which drops the old
         // stream and connects a new one on the shared `net_health`) clears a stale drop, while a real
         // server-side drop with no reconnect stays reported until the process restarts.
-        self.net_health.lock().unwrap().session_drop = None;
+        self.transport_health().session_drop = None;
     }
 
     /// A standalone reliable datagram (OP_Packet / OP_Fragment) straight off the wire: its body is
