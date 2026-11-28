@@ -1,12 +1,17 @@
 //! CPU host for the normal login/world/zone session and the shared physical controller.
 use crate::{
     control::{AdmittedCommand, CommandStatus as Status, Control, Operation},
+    process::{stdout_line, Exit, Readiness, Status as ExitStatus},
     profile::Profile,
 };
 use eqoxide_command::CommandState;
 use eqoxide_core::{game_state::GameState, region_map::RegionMap};
 use eqoxide_ipc as ipc;
-use eqoxide_net::{action_loop::ActionLoopSlots, gameplay::GameplayLifecycle};
+use eqoxide_net::{
+    action_loop::ActionLoopSlots,
+    gameplay::{GameplayEnd, GameplayLifecycle, HeadlessLifecycle},
+    login::LoginEnd,
+};
 use eqoxide_physics::{
     movement::{manual_wish, CharacterController, MoveIntent},
     zone_in::ZoneIn,
@@ -15,11 +20,13 @@ use eqoxide_zone_geometry::{
     collision::{Collision, SharedCollision},
     native_map::{NativeMap, NativeMapLimits},
 };
+use futures_util::FutureExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     io::Read,
+    panic::AssertUnwindSafe,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -32,7 +39,6 @@ struct Wiring {
     controller: ipc::ControllerSlots,
     snapshot: ipc::GameStateSnapshot,
     health: ipc::NetHealthShared,
-    shutdown: Arc<AtomicBool>,
     slots: ActionLoopSlots,
     lifecycle: GameplayLifecycle,
     collision: SharedCollision,
@@ -95,7 +101,6 @@ impl Wiring {
             controller,
             snapshot,
             health,
-            shutdown,
             slots,
             lifecycle,
             collision,
@@ -177,11 +182,14 @@ impl Host {
         self.publish_attack_offs(abandon);
     }
     /// No network owner will drain again: publish what it already settled, end every explicit off
-    /// still queued as not sent, fence the rest, and close admission. Called on every exit path
-    /// and on every tick after a terminal network outcome.
+    /// still queued as not sent, fence the rest, and close admission. Repeated calls are harmless.
     fn finish_session(&self, gs: &GameState) {
-        self.settle_attack_offs(gs);
-        self.abandon_attack_offs();
+        if std::panic::catch_unwind(AssertUnwindSafe(|| {
+            self.settle_attack_offs(gs);
+            self.abandon_attack_offs();
+        })).is_err() {
+            tracing::error!("could not recover attack-off evidence during session teardown");
+        }
         self.control.end_session("not_ready");
     }
     /// The session has ended: every explicit off still queued will never be sent.
@@ -933,6 +941,7 @@ struct Frame {
     loaded_zone: String,
     geometry: Value,
     publish_at: Instant,
+    published_ready_once: bool,
 }
 impl Frame {
     fn new(now: Instant) -> Self {
@@ -941,6 +950,7 @@ impl Frame {
             loaded_zone: String::new(),
             geometry: json!({"status":"unavailable","reason":"waiting_for_real_zone_entry"}),
             publish_at: now,
+            published_ready_once: false,
         }
     }
 }
@@ -970,12 +980,10 @@ impl Host {
         shared_collision: &SharedCollision,
         load: &mut dyn FnMut(&str) -> Result<(Arc<Collision>, Value), String>,
     ) -> Result<bool, String> {
-        let Frame { col, loaded_zone, geometry, publish_at } = frame;
+        let Frame { col, loaded_zone, geometry, publish_at, published_ready_once } = frame;
         // Read once, so the admission decision and readiness agree within the frame.
         let shutdown = shutdown();
         if terminal.is_some() || shutdown {
-            // A kick parks the network owner with shutdown set and no terminal outcome: admit
-            // nothing that could wait for a send that may never come.
             self.control.close_admission();
         }
         self.settle_attack_offs(gs);
@@ -1002,7 +1010,9 @@ impl Host {
         }
         // Native sends the destination's self spawn before OP_NewZone, so the position can be
         // known while `zone_name` still names the zone being left. Wait for the new zone itself.
-        if gs.player_id != 0
+        if terminal.is_none()
+            && !shutdown
+            && gs.player_id != 0
             && gs.player_pos_known
             && gs.world.new_zone_applied
             && !gs.world.zone_name.is_empty()
@@ -1046,7 +1056,7 @@ impl Host {
         if self.drain_completions() {
             *publish_at = now;
         }
-        if now >= *publish_at {
+        if now >= *publish_at || (ready && !*published_ready_once) {
             let position = self.body.as_ref().map(|body| body.pos);
             self.published_position = position;
             let last_send = self.controller_slots.controller_view.lock().unwrap().last_position_send;
@@ -1077,39 +1087,97 @@ impl Host {
             *publish_at = now + Duration::from_millis(100);
         }
         self.control.set_ready(ready);
+        *published_ready_once |= ready;
         if terminal.is_some() {
-            // No network owner is left. After the publication, so a zone that ended first has
-            // already fenced its commands with its own reason, and on every tick after, since a
-            // command admitted before admission closed still needs an end.
+            // A zone that ended first has already fenced its commands with its own reason.
+            // Settle commands that were admitted before shutdown closed admission.
             self.finish_session(gs);
         }
         Ok(ready)
     }
 }
-pub async fn run(profile: Profile) -> Result<(), String> {
+const LOGOUT_DEADLINE: Duration = Duration::from_secs(8);
+
+struct Signals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+    hangup: tokio::signal::unix::Signal,
+}
+
+impl Signals {
+    fn new() -> std::io::Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
+        })
+    }
+
+    async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {}
+            _ = self.terminate.recv() => {}
+            _ = self.hangup.recv() => {}
+        }
+    }
+}
+
+fn internal_error(detail: impl std::fmt::Display) -> Exit {
+    tracing::error!("{detail}");
+    Exit::new(ExitStatus::InternalError, None)
+}
+
+pub async fn run(profile: Profile) -> Exit {
+    let signals = match Signals::new() {
+        Ok(signals) => signals,
+        Err(error) => return internal_error(error),
+    };
     // Bind before opening any gameplay connection: a busy control port fails without logging in.
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, profile.api_port))
-        .await
-        .map_err(|e| format!("control bind failed: {e}"))?;
+    let listener = match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, profile.api_port)).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::error!("control bind failed: {error}");
+            return Exit::new(ExitStatus::BindFailed, None);
+        }
+    };
+    let bound_at = Instant::now();
+    let api_port = match listener.local_addr() {
+        Ok(address) => address.port(),
+        Err(error) => return internal_error(error).at(bound_at),
+    };
+    stdout_line(format_args!("API_PORT={api_port}"));
+    run_bound(profile, listener, api_port, bound_at, signals).await
+}
+
+async fn run_bound(
+    profile: Profile,
+    listener: tokio::net::TcpListener,
+    api_port: u16,
+    bound_at: Instant,
+    mut signals: Signals,
+) -> Exit {
     let session = format!(
         "{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| "system clock before epoch")?
-            .as_nanos()
+        match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(elapsed) => elapsed.as_nanos(),
+            Err(error) => return internal_error(error).at(bound_at),
+        }
     );
     let wiring = Wiring::new(profile.maps_dir.clone());
     // 65 536 terminal receipts kept in full, 1 048 576 identities, a 32 768-event buffer (design
     // A3, A4). The control owns the host clock so every `at_ms`, `clock_ms` and packet `at_ms`
     // share one origin.
-    let control = Control::new(session, profile.control_token.clone(), 65_536, 32_768)?;
+    let control = match Control::new_at(session.clone(), profile.control_token.clone(), 65_536, 32_768, bound_at) {
+        Ok(control) => control,
+        Err(error) => return internal_error(error).at(bound_at),
+    };
     let started = control.started();
     let trace = eqoxide_net::packet_telemetry::SessionTrace::new(started);
     let control = control.with_packet_trace(trace.clone());
     let router = control.router();
     let api = tokio::spawn(async move { axum::serve(listener, router).await });
-    println!("API_PORT={}", profile.api_port);
     let mut host = Host {
         control: control.clone(),
         command: wiring.command,
@@ -1135,85 +1203,111 @@ pub async fn run(profile: Profile) -> Result<(), String> {
         published_position: None,
     };
     let (net_tx, mut net) = tokio::sync::oneshot::channel();
+    let (cancel_network, cancelled) = tokio::sync::oneshot::channel::<()>();
+    let (zone_failure, mut zone_failures) = tokio::sync::mpsc::unbounded_channel();
+    let lifecycle = Arc::new(HeadlessLifecycle::new(zone_failure));
+    let network_lifecycle = lifecycle.clone();
     let config = profile.login_config();
     let expected = profile.expected();
-    std::thread::Builder::new()
-        .name("headless-net".into())
-        .spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|_| "network runtime initialization failed".to_string())?
-                    .block_on(eqoxide_net::transport::with_packet_trace(
-                        trace,
-                        eqoxide_net::login::run_login_flow_selected(
-                            config,
-                            1,
-                            wiring.slots,
-                            wiring.lifecycle,
-                            expected,
-                        ),
-                    ))
-            }))
-            .unwrap_or_else(|_| Err("network task panicked".into()));
-            let _ = net_tx.send(result);
-        })
-        .map_err(|_| "cannot spawn network owner".to_string())?;
-    let shutdown = wiring.shutdown.clone();
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        shutdown.store(true, Ordering::Release);
+    let spawn = std::thread::Builder::new().name("headless-net".into()).spawn(move || {
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
+                .map_err(|error| internal_error(error))?;
+            runtime.block_on(async {
+                let session = eqoxide_net::transport::with_packet_trace(
+                    trace,
+                    eqoxide_net::login::run_login_flow_selected(
+                        config, 1, wiring.slots, wiring.lifecycle, expected, &network_lifecycle,
+                    ),
+                );
+                tokio::select! {
+                    result = session => Ok(Some(result)),
+                    _ = cancelled => Ok(None),
+                }
+            })
+        }))
+        .unwrap_or_else(|_| Ok(Some(LoginEnd::Gameplay(GameplayEnd::Panicked { logout_sent: false }))));
+        let _ = net_tx.send(result);
     });
-    let shutdown = wiring.shutdown.clone();
-    tokio::spawn(async move {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
-            shutdown.store(true, Ordering::Release);
-        }
-    });
+    if let Err(error) = spawn {
+        host.finish_session(&wiring.snapshot.load());
+        api.abort();
+        return internal_error(error).at(started);
+    }
+
     let mut interval = tokio::time::interval(Duration::from_millis(20));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut previous = Instant::now();
-    let mut frame = Frame::new(Instant::now());
-    let mut terminal: Option<String> = None;
-    let mut shutdown_started: Option<Instant> = None;
-    loop {
-        interval.tick().await;
-        let gs = wiring.snapshot.load_full();
-        // Outcomes the server already settled are applied before any fence this tick can run,
-        // so a readiness drop or zone change cannot turn a settled buy into `unknown`.
-        if host.drain_completions() {
-            frame.publish_at = Instant::now();
-        }
+    let mut frame = Frame::new(previous);
+    let readiness = Readiness::new(api_port, &session, &lifecycle.ready_once);
+    let ready_timeout = Duration::from_millis(profile.ready_timeout_ms);
+    let mut signal_seen = false;
+    let mut host_error = None;
+    let exit = loop {
+        let signal = tokio::select! {
+            biased;
+            _ = signals.recv() => true,
+            _ = interval.tick() => false,
+        };
         let now = Instant::now();
         let dt = (now - previous).as_secs_f32().min(0.05);
         previous = now;
-        if terminal.is_none() {
-            match net.try_recv() {
-                Ok(result) => {
-                    terminal = Some(result.err().unwrap_or_else(|| "session_ended".into()))
-                }
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    terminal = Some("network_task_failed".into())
-                }
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+        let ready_once = lifecycle.ready_once.load(Ordering::Acquire);
+        let mut exit = host_error.take();
+        let mut terminal = None;
+        if signal {
+            if !ready_once {
+                Exit::consider(&mut exit, Exit::new(ExitStatus::SignalLogout, None).observed("before_ready"));
+            } else if signal_seen {
+                Exit::consider(&mut exit, Exit::new(ExitStatus::SignalForced, None));
+            } else {
+                lifecycle.signal_logout(now);
             }
-            if terminal.is_some() {
+            signal_seen = true;
+        }
+        let network = net.try_recv();
+        let logout = lifecycle.logout();
+        match network {
+            Ok(Ok(Some(end))) => {
+                terminal = Some(end.event_reason().to_owned());
+                let report = Exit::from_network(end, ready_once, logout.as_ref());
+                Exit::consider(&mut exit, report);
+            }
+            Ok(Err(error)) => Exit::consider(&mut exit, error),
+            Ok(Ok(None)) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                Exit::consider(&mut exit, internal_error("network owner ended without an outcome"));
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+        }
+        let gs = wiring.snapshot.load_full();
+        if ready_once {
+            while let Ok(epoch) = zone_failures.try_recv() {
+                control.publish_event(json!({"kind":"zone_failed","zone_epoch":epoch}));
+            }
+            if let Some(start) = &logout {
+                if now.saturating_duration_since(start.at) >= LOGOUT_DEADLINE {
+                    Exit::consider(&mut exit, Exit::logout_incomplete(start));
+                }
+            }
+        } else if now.duration_since(started) >= ready_timeout {
+            Exit::consider(&mut exit, Exit::new(ExitStatus::NeverReady, None));
+        }
+        if api.is_finished() {
+            Exit::consider(&mut exit, internal_error("control HTTP server ended"));
+        }
+        // The stream owner keeps it through emergency logout before publishing network_panic.
+        if terminal.is_none() {
+            if let Some(panic_started) = lifecycle.panic_started() {
                 control.close_admission();
-                host.drain_completions();
-                host.halt("network_ended", None);
-                control.set_ready(false);
-                control.publish_event(json!({"kind":"session_ended","reason":terminal}));
+                if panic_started.elapsed() < LOGOUT_DEADLINE {
+                    continue;
+                }
+                Exit::consider(&mut exit, Exit::new(ExitStatus::NetworkPanic, None));
             }
         }
-        // The network owner may have published a newer state just before it ended; this tick's
-        // fences and settlement must see it.
-        let gs = if terminal.is_some() { wiring.snapshot.load_full() } else { gs };
         let link = || {
-            let health = wiring.health.lock().unwrap();
+            // Gameplay catches a panic and attempts logout before reporting its cause.
+            let health = wiring.health.lock().unwrap_or_else(|poison| poison.into_inner());
             Link {
                 tick_age: health.last_tick.elapsed().as_millis() as u64,
                 inbound_age: health.last_packet.elapsed().as_millis() as u64,
@@ -1221,44 +1315,65 @@ pub async fn run(profile: Profile) -> Result<(), String> {
                 dropped: health.session_drop.is_some(),
             }
         };
-        let ready = host.frame(
-            &gs,
-            &mut frame,
-            &terminal,
-            &|| wiring.shutdown.load(Ordering::Acquire),
-            &link,
-            now,
-            dt,
-            started,
-            &wiring.collision,
-            &mut |zone| load_collision(&profile.maps_dir, zone),
-        )?;
-        for command in control.drain_actions() {
-            host.dispatch(command, &gs, ready, now).await;
-        }
-        if wiring.shutdown.load(Ordering::Acquire) {
-            let started = shutdown_started.get_or_insert(now);
+        let in_shutdown = || exit.is_some() || lifecycle.logout().is_some();
+        let frame_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            if let Some(reason) = &terminal {
+                control.close_admission();
+                control.publish_event(json!({"kind":"session_ended","reason":reason}));
+                frame.publish_at = now;
+            }
+            // Apply completed outcomes before the frame can fence their receipts.
+            if host.drain_completions() {
+                frame.publish_at = now;
+            }
             if terminal.is_some() {
-                host.finish_session(&gs);
-                break;
+                host.halt("network_ended", None);
+                control.set_ready(false);
+            } else if api.is_finished() {
+                host.halt("http_server_ended", None);
             }
-            if now.duration_since(*started) >= Duration::from_secs(8) {
-                // The network owner may be parked (a kick sets shutdown and waits): no one will
-                // send what is still queued.
-                host.finish_session(&gs);
-                api.abort();
-                return Err("logout completion deadline exceeded; session outcome unknown".into());
+            host.frame(
+                &gs, &mut frame, &terminal, &in_shutdown, &link, now, dt, started,
+                &wiring.collision, &mut |zone| load_collision(&profile.maps_dir, zone),
+            )
+        }));
+        let ready = match frame_result {
+            Ok(Ok(ready)) => ready,
+            Ok(Err(error)) => {
+                Exit::consider(&mut exit, internal_error(error));
+                false
             }
+            Err(_) => {
+                Exit::consider(&mut exit, internal_error("host frame panicked"));
+                false
+            }
+        };
+        if !ready_once && started.elapsed() >= ready_timeout {
+            Exit::consider(&mut exit, Exit::new(ExitStatus::NeverReady, None));
         }
-        if api.is_finished() {
+        if let Some(exit) = exit {
+            if terminal.is_none() && lifecycle.panic_started().is_some_and(|at| at.elapsed() < LOGOUT_DEADLINE) {
+                continue;
+            }
             host.finish_session(&gs);
-            host.halt("http_server_ended", None);
-            wiring.shutdown.store(true, Ordering::Release);
-            return Err("control HTTP server ended".into());
+            break exit;
         }
-    }
+        let ready = ready && lifecycle.logout().is_none();
+        if ready && !ready_once {
+            readiness.publish(ready, host.epoch, &mut std::io::stdout().lock());
+        }
+        if lifecycle.logout().is_none()
+            && AssertUnwindSafe(async {
+                for command in control.drain_actions() {
+                    host.dispatch(command, &gs, ready, now).await;
+                }
+            }).catch_unwind().await.is_err() {
+            host_error = Some(internal_error("host command dispatch panicked"));
+        }
+    };
+    drop(cancel_network);
     api.abort();
-    Ok(())
+    exit.at(started)
 }
 
 #[cfg(test)]
