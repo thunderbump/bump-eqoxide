@@ -212,6 +212,10 @@ This is the complete list. A PR that adds a code adds it here.
 | Fences | `not_ready`, `zone_epoch_changed`, `dead` |
 | Server rejections, per registry row | `sell_vetoed`, `zone_change_rejected` (`SendZoneError`), `server_refused` (an awaited merchant open or buy, or a loot, that the server refused; prose in `detail`) |
 
+`cancelled` also ends a claimed `camp` that its `say "/camp"` toggle cancels, as `unknown`, with
+`evidence.packets` frozen at the cancel; the toggle itself is `applied_local` with evidence
+`{"kind":"camp_cancelled","cancels":<camp id>}` (central-6ly1.7 step 2, 2026-11-28).
+
 `entity_dead` (a `target` or `merchant_open` on a received dead entity), `entity_not_lootable`
 (`loot` on a living entity or a player corpse) and `quantity_exceeds_stack` (`sell` above the
 stack's charges) were added by central-6ly1.7 step 1 (PR #10), approved by coordination on
@@ -535,7 +539,7 @@ native-server run, requested through coordination.
 | `give` | .9 | `sent` → `unknown` | `returned` needs a received matching item; `accepted` evidence is to be defined | – | Inventory serialisation; ambiguous results lock transactions |
 | `respawn` | .5 | `sent` → `unknown` at 330 s, the native 300 s hover default plus margin | Candidate: recovery after this death's hover window, either Ready after re-entry or in-zone recovery | – | Needs a native run. The bind selection is sent once; the reliable transport retransmits |
 | `cross_zone` | .6 | `sent` → `unknown` at 60 s | Candidate: `zoned` whose zone equals the standing line's destination. A `SendZoneCancel` (`success = 1` with the current zone, `eqemu:zone/zoning.cpp@cd66dd0a6:382`) rewinds the server's position, so it is recorded as an observation under `unknown`, not `refused`. `SendZoneError` (`eqemu:zone/zoning.cpp@cd66dd0a6:446`) is the real refusal, `zone_change_rejected`. An unsolicited request trips `CheatDetected(MQZone)`, which is why B3 requires being at rest | – | Needs a native run. Semantics in B3 |
-| `camp` | .3 | EXIT line | `camp_timer_completed_logout_sent` | – | A6. Native sends `OP_CancelTrade` before disconnecting (`eqemu:zone/client.cpp@cd66dd0a6:884`), which is an observation only |
+| `camp` | .3 | EXIT line, or `unknown` / `cancelled` when its `say "/camp"` toggle cancels it (A2.7) | `camp_timer_completed_logout_sent` | – | A6. Native sends `OP_CancelTrade` before disconnecting (`eqemu:zone/client.cpp@cd66dd0a6:884`), which is an observation only |
 
 ## B3. Semantics that do not depend on evidence
 
