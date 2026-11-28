@@ -22,6 +22,7 @@ sha2 = "0.10"
 mime = "0.3"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 eqoxide-net = { path = "../eqoxide-net", features = ["test-fixtures"] }
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"

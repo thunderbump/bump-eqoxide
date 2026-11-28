@@ -16,7 +16,13 @@ pub(crate) fn publish(state: &HttpState) {
     let tracker = state.command.actions();
     tracker.expire();
     for action in tracker.take_events() {
-        state.chat.push_action_event(action.id, &action.kind, &action.result, &action.reason);
+        // Preserve the documented v1 event codes when the tracker reports the v2 wording.
+        let reason = match action.reason.as_str() {
+            "no_server_evidence_within_window" => "outcome_timeout",
+            "no_server_receipt_in_protocol" => "processed_without_server_confirmation",
+            reason => reason,
+        };
+        state.chat.push_action_event(action.id, &action.kind, &action.result, reason);
     }
 }
 
@@ -200,6 +206,7 @@ mod tests {
         assert_eq!(published.len(), 1);
         assert_eq!(published[0].request_id, accepted["request_id"].as_u64());
         assert_eq!(published[0].result.as_deref(), Some("unconfirmed"));
+        assert_eq!(published[0].reason.as_deref(), Some("outcome_timeout"));
         {
             let _scope = state.command.actions().drain_scope();
             assert_eq!(state.command.take_attack(), Some(true));
@@ -221,6 +228,7 @@ mod tests {
         let feed = events(&state).await;
         assert_eq!(feed["events"][0]["request_id"], accepted["request_id"]);
         assert_eq!(feed["events"][0]["result"], "unconfirmed");
+        assert_eq!(feed["events"][0]["reason"], "processed_without_server_confirmation");
         assert_eq!(feed["events"][0]["kind"], "interact.sit");
     }
 

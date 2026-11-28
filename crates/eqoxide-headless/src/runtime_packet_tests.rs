@@ -73,6 +73,10 @@ impl Session {
 
     /// Admit without dispatching, as when the command waits for the next host tick.
     async fn admit(&mut self, id: &str, operation: Value) {
+        assert_eq!(self.put(id, operation).await, StatusCode::ACCEPTED);
+    }
+
+    async fn put(&self, id: &str, operation: Value) -> StatusCode {
         let response = self.host.control.router().oneshot(
             Request::put(format!("/v2/player/commands/{id}"))
                 .header("authorization", "Bearer test-credential")
@@ -86,7 +90,16 @@ impl Session {
                 }).to_string()))
                 .unwrap(),
         ).await.unwrap();
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        response.status()
+    }
+
+    fn assert_outcome(&self, id: &str, status: Status, reason: &str) {
+        let receipt = self.host.control.command(id).unwrap();
+        assert_eq!(
+            (receipt.status, receipt.reason.as_deref()),
+            (status, Some(reason)),
+            "{id}: {receipt:?}"
+        );
     }
 
     /// Turn attack on the way a UI toggle does, outside the journal, and put it on the wire, so the
@@ -124,6 +137,127 @@ impl Session {
         }).collect();
         assert_eq!(opcodes, expected, "{id}: {trace}");
     }
+}
+
+#[tokio::test]
+async fn dispatch_distinguishes_missing_distant_and_dead_entities() {
+    let mut session = Session::new().await;
+    let [x, y, z] = session.host.published_position.unwrap();
+    session.gs.upsert_entity(make_entity(9, "distant NPC", x + 501.0, y, z, true));
+    let mut corpse = make_entity(10, "NPC corpse", x, y, z, true);
+    corpse.dead = true;
+    session.gs.upsert_entity(corpse);
+    for kind in ["target", "merchant_open"] {
+        for (entity_id, reason) in [
+            (99, "entity_not_received"),
+            (9, "entity_out_of_range"),
+            (10, "entity_dead"),
+        ] {
+            let id = format!("{kind}-{entity_id}");
+            session.dispatch(&id, json!({"kind":kind,"entity_id":entity_id})).await;
+            session.assert_outcome(&id, Status::Refused, reason);
+        }
+    }
+}
+
+#[tokio::test]
+async fn dispatch_refuses_non_lootable_entities_and_attack_without_a_live_npc() {
+    let mut session = Session::new().await;
+    let [x, y, z] = session.host.published_position.unwrap();
+    let mut player_corpse = make_entity(11, "player corpse", x, y, z, false);
+    player_corpse.dead = true;
+    session.gs.upsert_entity(player_corpse);
+    for entity_id in [7, 11] {
+        let id = format!("loot-{entity_id}");
+        session.dispatch(&id, json!({"kind":"loot","entity_id":entity_id})).await;
+        session.assert_outcome(&id, Status::Refused, "entity_not_lootable");
+    }
+
+    session.gs.target_id = Some(11);
+    session.dispatch("attack", json!({"kind":"attack","lease_ms":1000})).await;
+    session.assert_outcome("attack", Status::Refused, "no_live_npc_target_in_range");
+}
+
+#[tokio::test]
+async fn dispatch_distinguishes_transaction_preconditions() {
+    let mut session = Session::new().await;
+    for (id, operation, reason) in [
+        ("move-empty", json!({"kind":"inventory_move","from_slot":24,"to_slot":25,"quantity":1}), "item_not_in_slot"),
+        ("sell-empty", json!({"kind":"sell","slot":24,"quantity":1}), "item_not_in_slot"),
+        ("sell-stack", json!({"kind":"sell","slot":23,"quantity":2}), "quantity_exceeds_stack"),
+        ("buy-missing", json!({"kind":"buy","slot":3,"quantity":1}), "catalog_slot_not_received"),
+    ] {
+        session.dispatch(id, operation).await;
+        session.assert_outcome(id, Status::Refused, reason);
+    }
+    session.gs.merchant_open = None;
+    session.dispatch("sell-closed", json!({"kind":"sell","slot":23,"quantity":1})).await;
+    session.assert_outcome("sell-closed", Status::Refused, "merchant_closed");
+}
+
+#[tokio::test]
+async fn invalid_inventory_move_is_refused_before_dispatch() {
+    let mut session = Session::new().await;
+    // A valid live command makes this a check of admission order as well.
+    session.admit("other", json!({"kind":"sit"})).await;
+    for (id, from_slot, to_slot, quantity) in [
+        ("move-stack", 23, 24, 2),
+        ("move-from", 33, 24, 1),
+        ("move-to", 23, 33, 1),
+    ] {
+        let operation = json!({"kind":"inventory_move","from_slot":from_slot,
+            "to_slot":to_slot,"quantity":quantity});
+        assert_eq!(session.put(id, operation).await, StatusCode::CONFLICT);
+        session.assert_outcome(id, Status::Refused, "invalid_operation");
+        let receipt = session.host.control.command(id).unwrap();
+        assert_eq!(receipt.detail.as_deref(), Some("inventory_move requires quantity 1 and slots in [0,32]"));
+    }
+    assert_eq!(session.host.control.drain_actions().len(), 1);
+}
+
+#[tokio::test]
+async fn dispatch_fences_stale_epoch_before_readiness() {
+    let mut session = Session::new().await;
+    for (id, same_epoch, reason) in [
+        ("not-ready", true, "not_ready"),
+        ("old-zone", false, "stale_zone_epoch_before_dispatch"),
+    ] {
+        session.admit(id, json!({"kind":"sit"})).await;
+        let command = session.host.control.drain_actions().pop().unwrap();
+        if !same_epoch {
+            session.host.epoch += 1;
+        }
+        session.host.dispatch(command, &session.gs, false, Instant::now()).await;
+        session.assert_outcome(id, Status::Refused, reason);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatch_receipts_report_missing_protocol_receipt_or_timed_out_evidence() {
+    let mut session = Session::new().await;
+    session.dispatch("target", json!({"kind":"target","entity_id":7})).await;
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("target", Status::Unknown, "no_server_receipt_in_protocol");
+
+    session.dispatch("camp", json!({"kind":"camp"})).await;
+    session.assert_outcome("camp", Status::Unknown, "no_server_receipt_in_protocol");
+
+    session.dispatch("target-timeout", json!({"kind":"target","entity_id":7})).await;
+    tokio::time::advance(Duration::from_secs(31)).await;
+    session.host.command.actions().expire();
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("target-timeout", Status::Unknown, "no_server_evidence_within_window");
+}
+
+#[tokio::test(start_paused = true)]
+async fn awaited_buy_times_out_without_server_evidence() {
+    let mut session = Session::new().await;
+    session.dispatch("buy-timeout", json!({"kind":"buy","slot":2,"quantity":1})).await;
+    session.drain();
+    let completion = session.host.completions.1.recv().await.unwrap();
+    session.host.apply_completion(completion);
+    session.assert_outcome("buy-timeout", Status::Unknown, "no_server_evidence_within_window");
 }
 
 /// Removing the generic dispatch tag or either target-drain tag loses a row for this command.
@@ -172,7 +306,7 @@ async fn refused_sit_owns_no_packets() {
     // Occupy the slot independently of the journal's one-command admission rule.
     assert!(session.host.command.request_sit(false));
     session.dispatch("sit", json!({"kind":"sit"})).await;
-    assert_eq!(session.host.control.command("sit").unwrap().status, Status::Refused);
+    session.assert_outcome("sit", Status::Refused, "network_mailbox_busy");
     session.drain();
     session.assert_packets("sit", &[]).await;
     assert!(!session.gs.sitting, "the original stand request should drain");
@@ -997,9 +1131,7 @@ async fn an_attack_with_an_off_queued_is_not_a_renewal() {
     session.drain();
     session.host.halt("not_ready", None);
     session.dispatch("again", json!({"kind":"attack","lease_ms":1000})).await;
-    let receipt = session.host.control.command("again").unwrap();
-    assert_ne!(receipt.evidence.as_ref().map(|e| e["kind"].clone()), Some(json!("lease_extended")),
-        "{receipt:?}");
+    session.assert_outcome("again", Status::Refused, "network_mailbox_busy");
 }
 
 /// Round-1 review of PR #9: once attack is off at the network owner, a new `attack` starts it
@@ -1050,8 +1182,7 @@ async fn an_attack_behind_a_queued_on_is_not_a_renewal() {
     let mut session = Session::new().await;
     session.dispatch("attack", json!({"kind":"attack","lease_ms":1000})).await;
     session.dispatch("second", json!({"kind":"attack","lease_ms":1000})).await;
-    let receipt = session.host.control.command("second").unwrap();
-    assert_ne!(receipt.status, Status::AppliedLocal, "{receipt:?}");
+    session.assert_outcome("second", Status::Refused, "network_mailbox_busy");
 }
 
 /// Attack turned on by a v1 or UI toggle has no v2 command: a renewal names `extends: null`, and

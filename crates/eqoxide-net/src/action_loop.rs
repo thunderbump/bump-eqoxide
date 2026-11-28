@@ -1481,7 +1481,7 @@ impl ActionLoop {
     // controller-verb call so "click Loot" and "POST /v1/interact/loot" both go through the same
     // code path instead of two independent writers racing into the same `Arc<Mutex<Option<T>>>`.
     /// Settle requests held by the drains below against the server echoes the packet handlers
-    /// recorded (#347). A request with no echo is left to the watchdog's `outcome_timeout`.
+    /// recorded (#347). A request with no echo is left to the watchdog's `no_server_evidence_within_window`.
     fn settle_server_acks(&mut self, gs: &mut GameState) {
         let tracker = self.command.actions();
         for ack in std::mem::take(&mut gs.server_acks) {

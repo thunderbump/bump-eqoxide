@@ -7,7 +7,7 @@ use tokio::time::Instant;
 /// [`CommandState::refuse_drained`] is called from `eqoxide-net` and must name the same slot the
 /// `enqueue` here filled. With bare strings, a rename on one side silently matched nothing: the
 /// action fell through to [`DrainScope`] and reported `unconfirmed` /
-/// `processed_without_server_confirmation` instead of `refused`, with no error anywhere. A variant
+/// `no_server_receipt_in_protocol` instead of `refused`, with no error anywhere. A variant
 /// makes that divergence a compile failure. The label text is derived from the `group.slot` idents,
 /// so it cannot drift from the field path `enqueue` locks.
 macro_rules! action_labels {
@@ -135,7 +135,7 @@ impl ActionTracker {
     pub fn take_events(&self) -> Vec<ActionRecord> { std::mem::take(&mut self.0.lock().unwrap().events) }
     pub fn expire(&self) {
         let ids: Vec<_> = self.0.lock().unwrap().pending.iter().filter(|(_, p)| p.accepted && p.deadline <= Instant::now()).map(|(&id, _)| id).collect();
-        for id in ids { self.finish(id, "unconfirmed", "outcome_timeout"); }
+        for id in ids { self.finish(id, "unconfirmed", "no_server_evidence_within_window"); }
     }
     pub(crate) fn accept(&self, key: usize, awaited: bool, name: Action) {
         self.accept_mode(key,awaited,name,false);
@@ -243,7 +243,7 @@ impl ActionTracker {
         keys.into_iter().flat_map(|key| state.drained.remove(&key).unwrap_or_default()).collect()
     }
     /// Keep `command`'s drained requests open under `key` until the server answers (or the
-    /// watchdog reports `outcome_timeout`). Without this the drain scope reports them `unconfirmed`
+    /// watchdog reports `no_server_evidence_within_window`). Without this the drain scope reports them `unconfirmed`
     /// the moment the packet is sent.
     pub fn hold_drained(&self, command: Action, key: u64) {
         let ids = self.take_drained(command);
@@ -260,7 +260,7 @@ pub struct DrainScope(ActionTracker);
 impl Drop for DrainScope {
     fn drop(&mut self) {
         let drained = std::mem::take(&mut self.0.0.lock().unwrap().drained);
-        for id in drained.into_values().flatten() { self.0.finish(id, "unconfirmed", "processed_without_server_confirmation"); }
+        for id in drained.into_values().flatten() { self.0.finish(id, "unconfirmed", "no_server_receipt_in_protocol"); }
     }
 }
 impl crate::CommandState {
@@ -400,7 +400,7 @@ mod tests {
         tracker.expire();
         let events = tracker.take_events();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].reason, "outcome_timeout");
+        assert_eq!(events[0].reason, "no_server_evidence_within_window");
         assert!(context.accepted());
         { let _scope = tracker.drain_scope(); command.take_target(); }
         tracker.expire();
@@ -476,7 +476,7 @@ mod tests {
         tracker.expire();
         let events = tracker.take_events();
         assert_eq!(events.len(), 1);
-        assert_eq!((events[0].result.as_str(), events[0].reason.as_str()), ("unconfirmed", "outcome_timeout"));
+        assert_eq!((events[0].result.as_str(), events[0].reason.as_str()), ("unconfirmed", "no_server_evidence_within_window"));
         tracker.settle_held(Action::InteractDoorClick, 7, "confirmed", "door_moved");
         assert!(tracker.take_events().is_empty(), "a late answer cannot report a request already expired");
     }
