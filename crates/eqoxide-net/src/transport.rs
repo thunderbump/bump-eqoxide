@@ -743,6 +743,12 @@ impl EqStream {
             .is_some_and(|claim| claim.follow_ups_stopped())
     }
 
+    pub(crate) fn fence_loot_execution(&self, reason: &'static str) {
+        if let Some(actions) = &self.command_actions {
+            actions.fence_loot(reason);
+        }
+    }
+
     pub(crate) fn open_loot_execution(&self, command: Option<&Arc<str>>) {
         if let Some(actions) = &self.command_actions {
             actions.set_loot_execution(command.map(Arc::as_ref));
@@ -2054,6 +2060,33 @@ pub(crate) async fn test_stream_with_peer_encoded(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn fence_suppresses_owned_followups_at_transport_but_allows_cleanup() {
+        use crate::protocol::{OP_CONSIDER, OP_END_LOOT_REQUEST, OP_TARGET_MOUSE};
+        use eqoxide_command::{ActionTracker, ClaimSlot};
+
+        let now = std::time::Instant::now();
+        let trace = SessionTrace::new(now);
+        let (mut stream, _rx) = with_packet_trace(trace.clone(), test_stream(0, 0)).await;
+        let tracker = ActionTracker::default();
+        let owner: Arc<str> = "fenced-command".into();
+        let claim = Arc::new(ClaimSlot::new(7, now));
+        let _context = tracker.begin_claim("test", &owner, claim.clone(), false);
+        stream.bind_command_actions(tracker);
+        claim.try_claim(7, now).unwrap();
+
+        stream.send_app_packet_with_command(OP_TARGET_MOUSE, &7u32.to_le_bytes(), Some(&owner));
+        claim.try_cancel("not_ready");
+        stream.send_app_packet_with_command(OP_CONSIDER, &7u32.to_le_bytes(), Some(&owner));
+        stream.send_app_packet_with_command(OP_END_LOOT_REQUEST, &7u32.to_le_bytes(), Some(&owner));
+
+        let opcodes: Vec<_> = stream.sent_app_packets().iter().map(|(opcode, _)| *opcode).collect();
+        assert_eq!(opcodes, [OP_TARGET_MOUSE, OP_END_LOOT_REQUEST]);
+        let rows = trace.page(0, 10, None, Some(&owner)).packets;
+        assert_eq!(rows.len(), 2);
+        assert!(trace.page(0, 10, Some(crate::packet_telemetry::opcode_name(OP_CONSIDER)), Some(&owner)).packets.is_empty());
+    }
+
     use super::*;
 
     /// Strip whole-line `//` comments from Rust source before a source-level guard searches it

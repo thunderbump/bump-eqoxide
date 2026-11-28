@@ -1261,18 +1261,18 @@ pub struct Relocation {
 ///
 /// A server echo that proves (or disproves) a queued action — the input to
 /// `ActionTracker::settle_held` (#347). Only echoes that identify the request are listed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerAck {
     /// OP_GroupAcknowledge: the server put us in a group.
     GroupJoined,
     /// OP_MoveDoor for this door: the server acted on the click.
     DoorMoved { door_id: u8 },
     /// OP_MoneyOnCorpse accepted the loot request for this corpse.
-    LootOpened { corpse_id: u32 },
+    LootOpened { corpse_id: u32, command_id: Option<Arc<str>> },
     /// OP_MoneyOnCorpse refused the loot request for this corpse.
-    LootRefused { corpse_id: u32, reason: &'static str },
+    LootRefused { corpse_id: u32, command_id: Option<Arc<str>>, reason: &'static str },
     /// No OP_MoneyOnCorpse arrived in time for this corpse.
-    LootOpenTimedOut { corpse_id: u32 },
+    LootOpenTimedOut { corpse_id: u32, command_id: Option<Arc<str>> },
     /// OP_MemorizeSpell put a spell in this gem (`scribing == 1`).
     SpellMemorized { slot: u32 },
     /// OP_MemorizeSpell emptied this gem (`scribing == 2`).

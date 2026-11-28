@@ -126,6 +126,8 @@ struct Host {
     ending_motion: Option<Arc<str>>,
     attack_until: Option<Instant>,
     attack_start: Option<Arc<ClaimSlot>>,
+    /// An explicit off replaces the lease only after the network owner claims it.
+    attack_off_claim: Option<Arc<ClaimSlot>>,
     halt_on_claim: Option<(Arc<ClaimSlot>, &'static str)>,
     action_ids: HashMap<u64, (String, bool)>,
     transaction_uncertain: Arc<AtomicBool>,
@@ -234,6 +236,7 @@ impl Host {
         self.attack_until = None;
         self.attack_start = None;
         self.halt_on_claim = None;
+        self.attack_off_claim = None;
         // LAST-WINS: safety off must replace an attack still waiting in the net mailbox.
         self.command.overwrite_attack_off(command);
     }
@@ -251,9 +254,11 @@ impl Host {
             return;
         }
         if let Some((claim, reason)) = self.halt_on_claim.take() {
-            match claim.progress().0 {
-                ClaimState::Unclaimed => self.halt_on_claim = Some((claim, reason)),
+            let (state, packets) = claim.progress();
+            match state {
+                ClaimState::Unclaimed | ClaimState::Claimed => self.halt_on_claim = Some((claim, reason)),
                 ClaimState::Cancelled(_) => {}
+                ClaimState::Done if packets.is_empty() => {}
                 _ => {
                     if let Some(motion) = self.motion.take() {
                         self.control.publish_event(json!({"kind":"motion_stopped","id":motion.id.as_ref(),"reason":reason}));
@@ -269,6 +274,16 @@ impl Host {
             self.control
                 .publish_event(json!({"kind":"motion_expired","id":motion.id.as_ref()}));
             self.ending_motion = Some(motion.id);
+        }
+        if let Some(claim) = self.attack_off_claim.take() {
+            match claim.progress().0 {
+                ClaimState::Unclaimed => self.attack_off_claim = Some(claim),
+                ClaimState::Cancelled(_) => {}
+                _ => {
+                    self.attack_until = None;
+                    self.attack_start = None;
+                }
+            }
         }
         if self.attack_start.as_ref().is_some_and(|claim| matches!(claim.progress().0, ClaimState::Cancelled(_))) {
             self.attack_until = None;
@@ -439,6 +454,8 @@ impl Host {
                     (Status::Confirmed | Status::AppliedLocal, _) => (None, None),
                     (Status::Refused, "target_missing") => (Some("entity_not_received".into()), None),
                     (Status::Refused, "item_missing") => (Some("item_not_in_slot".into()), None),
+                    (Status::Unknown, "camp_already_running") =>
+                        (Some("tracking_lost".into()), Some("A camp was already running.".into())),
                     (Status::Unknown, "loot_open_timeout") => (Some("no_server_evidence_within_window".into()), None),
                     (Status::Refused, "stale_zone_epoch_before_dispatch" | "superseded_by_safety_command" | "dispatch_timeout" | "cancelled" | "dead") => {
                         (Some(event.reason), None)
@@ -574,8 +591,7 @@ impl Host {
                 );
             }
             Operation::AttackOff => {
-                self.attack_until = None;
-                self.attack_start = None;
+                self.attack_off_claim = Some(claim.clone());
                 let tracker = self.command.actions();
                 let context = tracker.begin_claim("attack_off", &id, claim.clone(), false);
                 context.scope(async {
@@ -696,6 +712,7 @@ impl Host {
                                         self.attack_until =
                                             Some(now + Duration::from_millis(lease_ms));
                                         self.attack_start = Some(claim.clone());
+                                        self.attack_off_claim = None;
                                         true
                                     }
                                     eqoxide_command::AttackStart::Renewed(origin) => {
@@ -778,6 +795,7 @@ impl Host {
                     claim.finish();
                     self.attack_until = Some(now + Duration::from_millis(lease_ms));
                     self.attack_start = None;
+                    self.attack_off_claim = None;
                     self.outcome(&id, Status::AppliedLocal, None, Some(json!({
                         "kind": "lease_extended",
                         "extends": origin.as_deref(),
@@ -1251,8 +1269,9 @@ async fn run_bound(
         motion: None,
         ending_motion: None,
         attack_until: None,
-            attack_start: None,
-            halt_on_claim: None,
+        attack_start: None,
+        attack_off_claim: None,
+        halt_on_claim: None,
         action_ids: HashMap::new(),
         transaction_uncertain: Arc::new(AtomicBool::new(false)),
         inventory_revision: 0,
@@ -1702,6 +1721,7 @@ mod tests {
             ending_motion: None,
             attack_until: None,
             attack_start: None,
+            attack_off_claim: None,
             halt_on_claim: None,
             action_ids: HashMap::new(),
             transaction_uncertain: Arc::new(AtomicBool::new(false)),
@@ -2064,6 +2084,7 @@ mod transaction_admission_tests {
             ending_motion: None,
             attack_until: None,
             attack_start: None,
+            attack_off_claim: None,
             halt_on_claim: None,
             action_ids: HashMap::new(),
             transaction_uncertain: Arc::new(AtomicBool::new(false)),

@@ -241,9 +241,21 @@ pub enum GameplayEnd {
     Panicked { logout_sent: bool },
 }
 
-// Returns a new camp owner when the request starts or cancels a camp. An unchanged timer
-// retains its owner, while a cancelled or unattributed camp has no command ID.
-pub(crate) fn drain_camp(
+// Run the priority batch before camp, and report whether the regular combat drain should skip it.
+pub(crate) fn drain_priority_and_camp(
+    action_loop: &mut ActionLoop,
+    s: &mut EqStream,
+    gs: &mut GameState,
+    camp: &eqoxide_ipc::CampReq,
+    camp_until: &eqoxide_ipc::CampUntil,
+) -> (bool, Option<Option<Arc<str>>>) {
+    let priority_attack = action_loop.drain_priority_attack(s, gs);
+    let camp_change = drain_camp(action_loop, s, gs, camp, camp_until);
+    (priority_attack, camp_change)
+}
+
+// An unchanged timer retains its owner. A cancelled or unattributed camp has no command ID.
+fn drain_camp(
     action_loop: &ActionLoop,
     s: &mut EqStream,
     gs: &mut GameState,
@@ -289,7 +301,14 @@ pub(crate) fn drain_camp(
                 actions.camp_cancelled(command_id.as_deref());
                 change = Some(None);
             }
-            CampAction::NoOp => {}
+            CampAction::NoOp => {
+                if let Some(command) = command_id {
+                    if let Some(claim) = actions.claim_slot(&command) {
+                        claim.finish();
+                    }
+                    actions.finish_command(&command, "unconfirmed", "camp_already_running");
+                }
+            }
         }
     });
     change
@@ -311,6 +330,9 @@ pub(crate) fn drain_loot_packets(
     s: &mut EqStream,
     gs: &mut GameState,
 ) {
+    if gs.is_player_dead() || gs.player_dead_since.is_some() {
+        s.fence_loot_execution("dead");
+    }
     gs.pending_loot.retain(|request| !s.loot_fenced(request.command_id.as_ref()));
     let fenced = s.loot_fenced(gs.loot_command_id.as_ref());
     if fenced && gs.loot_end_requested_at.is_none() && gs.loot_defensive_close_at.is_none() {
@@ -464,7 +486,7 @@ pub(crate) async fn run_gameplay(
             headless.begin_panic_cleanup(Instant::now());
             let mut logout_sent = false;
             if let (Some(stream), Some(rx)) = (stream.as_mut(), net_rx.as_mut()) {
-                let _ = AssertUnwindSafe(perform_clean_shutdown(stream, rx, &mut logout_sent))
+                let _ = AssertUnwindSafe(perform_clean_shutdown(stream, rx, &mut logout_sent, None))
                     .catch_unwind().await;
             }
             GameplayEnd::Panicked { logout_sent }
@@ -499,14 +521,15 @@ async fn gameplay_loop(
         s.poll_recv();
         s.poll_resend(); // retransmit un-ACKed reliables so a lost packet doesn't linkdead us (#254)
 
-        let logout = headless.is_some_and(|host| host.logout().is_some());
+        let logout = headless.and_then(HeadlessLifecycle::logout);
         let loss = session_loss(&net_health, headless.is_some());
-        if logout || shutdown.load(Ordering::Relaxed) {
+        if logout.is_some() || shutdown.load(Ordering::Relaxed) {
             if headless.is_some() && loss.is_some() {
                 return GameplayEnd::Logout { loss };
             }
             let mut logout_sent = false;
-            perform_clean_shutdown(s, rx, &mut logout_sent).await;
+            let owner = logout.as_ref().and_then(|start| start.command_id.as_ref());
+            perform_clean_shutdown(s, rx, &mut logout_sent, owner).await;
             let loss = session_loss(&net_health, headless.is_some());
             return GameplayEnd::Logout { loss };
         }
@@ -540,7 +563,9 @@ async fn gameplay_loop(
         // alive (keepalives below still fire) until CAMP_DURATION elapses, then set `shutdown` so
         // the disconnect is clean (the server has set `instalog`, so no linkdead). Cancelling sends
         // a Standing `OP_SpawnAppearance`, which disables the server-side camp timer.
-        if let Some(command_id) = drain_camp(&action_loop, s, &mut gs, &camp, &camp_until) {
+        let (priority_attack, camp_change) =
+            drain_priority_and_camp(&mut action_loop, s, &mut gs, &camp, &camp_until);
+        if let Some(command_id) = camp_change {
             camp_command_id = command_id;
         }
         // Camp deadline reached → request a clean shutdown (handled at the top of the next loop).
@@ -815,6 +840,9 @@ async fn gameplay_loop(
             }
         }
 
+        if headless.is_some() && (world_reconnect_needed || zone_redirect.is_some()) {
+            s.fence_loot_execution("zone_epoch_changed");
+        }
         drain_loot_packets(&mut corpse_loot, s, &mut gs);
 
         if world_reconnect_needed {
@@ -1007,7 +1035,7 @@ async fn gameplay_loop(
         // resolves to `Unconfirmed` promptly instead of waiting for the next inbound packet.
         action_loop.fulfill_cast(&gs);
 
-        action_loop.tick(s, &mut gs);
+        action_loop.tick_after_priority(s, &mut gs, priority_attack);
         if gs.loot_command_id.is_none() { s.open_loot_execution(None); }
 
         publish_snapshot(&gs, &game_state_snapshot, &net_health);
@@ -1075,9 +1103,10 @@ async fn perform_clean_shutdown(
     s: &mut EqStream,
     rx: &mut UnboundedReceiver<AppPacket>,
     logout_sent: &mut bool,
+    owner: Option<&Arc<str>>,
 ) {
     tracing::info!("EQ: clean shutdown requested — sending OP_Logout");
-    s.send_app_packet(OP_LOGOUT, &[]);
+    s.send_app_packet_with_command(OP_LOGOUT, &[], owner);
     *logout_sent = true;
     // RoF2 has no wire OP_LogoutReply (OP_LogoutReply=0x0000/unused in patch_RoF2.conf), so there is
     // nothing to wait for — the old code always timed out. Just give OP_Logout a brief window to
@@ -1745,7 +1774,7 @@ pub fn loot_tick_action(state: &LootTickState, now: std::time::Instant) -> LootT
 /// `OP_EndLootRequest` resolves (see `loot_tick_action`'s `defensive_close_at` branch) keeps
 /// `apply_money_on_corpse`'s stale-ack gate correctly closed until then.
 fn apply_loot_open_timeout(gs: &mut GameState, corpse_id: u32) {
-    gs.push_ack(eqoxide_core::game_state::ServerAck::LootOpenTimedOut { corpse_id });
+    gs.push_ack(eqoxide_core::game_state::ServerAck::LootOpenTimedOut { corpse_id, command_id: gs.loot_command_id.clone() });
     gs.loot_confirmed = false;
     gs.loot_last_activity = None;
     gs.loot_end_requested_at = None;
@@ -3510,17 +3539,12 @@ mod wedge_timeline_tests {
 mod shutdown_completion_tests {
     use super::*;
 
-    async fn gameplay_end(
-        net_health: eqoxide_ipc::NetHealthShared,
-        shutting_down: bool,
-        disconnect_during_flush: bool,
-    ) -> GameplayEnd {
-        let (stream, rx, peer, address) = crate::transport::test_stream_with_peer(net_health.clone()).await;
-        let slots = crate::action_loop::ActionLoopSlots {
+    fn test_action_loop(command: eqoxide_command::CommandState) -> ActionLoop {
+        ActionLoop::new(crate::action_loop::ActionLoopSlots {
             world: Default::default(),
             quest: Default::default(),
             group_slots: Default::default(),
-            command: Default::default(),
+            command,
             social: Default::default(),
             merchant_slots: Default::default(),
             inventory_slots: Default::default(),
@@ -3530,7 +3554,129 @@ mod shutdown_completion_tests {
             guild_slots: Default::default(),
             collision: Arc::new(std::sync::RwLock::new(None)),
             maps_dir: "/unused".into(),
+        })
+    }
+
+    fn lifecycle(
+        health: eqoxide_ipc::NetHealthShared,
+        camp: eqoxide_ipc::CampReq,
+        gs: &GameState,
+    ) -> GameplayLifecycle {
+        GameplayLifecycle {
+            shutdown: Default::default(),
+            camp,
+            camp_until: Default::default(),
+            respawn: Default::default(),
+            game_state_snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(gs.clone())),
+            net_health: health,
+        }
+    }
+
+    fn bad_world_credentials() -> WorldCredentials {
+        // EqStream parses this before creating or connecting a socket.
+        WorldCredentials { lsid: 0, ls_key: String::new(), world_host: "bad address".into(), world_port: 0 }
+    }
+
+    #[tokio::test]
+    async fn failed_world_reconnect_settles_offs_in_the_departed_zone() {
+        let mut payload = vec![0; SIZE_ZONE_CHANGE];
+        payload[64..66].copy_from_slice(&2u16.to_le_bytes());
+        payload[92..96].copy_from_slice(&1i32.to_le_bytes());
+        assert_failed_gameplay_handoff(OP_ZONE_CHANGE, payload).await;
+    }
+
+    #[tokio::test]
+    async fn failed_zone_redirect_settles_offs_in_the_departed_zone() {
+        let mut payload = vec![0; SIZE_ZONE_SERVER_INFO];
+        payload[..11].copy_from_slice(b"bad address");
+        assert_failed_gameplay_handoff(OP_ZONE_SERVER_INFO, payload).await;
+    }
+
+    async fn assert_failed_gameplay_handoff(opcode: u16, payload: Vec<u8>) {
+        use eqoxide_command::EXPLICIT_OFFS_PER_DRAIN;
+
+        let health = eqoxide_ipc::NetHealthShared::default();
+        let (stream, _rx, _peer, _) = crate::transport::test_stream_with_peer(health.clone()).await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(AppPacket { opcode, payload, trace_n: None }).unwrap();
+
+        let command = eqoxide_command::CommandState::default();
+        let mut gs = GameState::new();
+        gs.zone_epoch = 7;
+        gs.world.zone_id = 1;
+        for n in 0..=EXPLICIT_OFFS_PER_DRAIN {
+            let id = format!("off-{n}");
+            let claim = Arc::new(eqoxide_command::ClaimSlot::new(gs.zone_epoch, Instant::now()));
+            let context = command.actions().begin_claim("attack_off", &id, claim, false);
+            context.scope(async {
+                command.force_attack_off(Some(&id), Some(gs.zone_epoch));
+            }).await;
+        }
+        let lifecycle = lifecycle(health, Default::default(), &gs);
+        let snapshot = lifecycle.game_state_snapshot.clone();
+        let (failures, _events) = tokio::sync::mpsc::unbounded_channel();
+        let headless = HeadlessLifecycle::new(failures);
+        let end = tokio::time::timeout(Duration::from_secs(2), run_gameplay(
+            stream, rx, gs, "Fixture".into(), test_action_loop(command.clone()),
+            bad_world_credentials(), lifecycle, Some(&headless),
+        )).await.unwrap();
+        assert_eq!(end, GameplayEnd::SessionLost(SessionLoss::ZoneEntry));
+        assert_eq!(snapshot.load().zone_epoch, 7, "the handoff failed before advancing the epoch");
+
+        let last = format!("off-{EXPLICIT_OFFS_PER_DRAIN}");
+        let outcomes = command.take_attack_off_settlements(eqoxide_command::Abandon::None);
+        assert_eq!(outcomes.last().unwrap().command.as_ref(), last);
+        assert_eq!(outcomes.last().unwrap().outcome, eqoxide_ipc::AttackOffOutcome::ZoneEnded,
+            "old zone tail remained queued for opcode {opcode:#x}");
+    }
+
+    #[tokio::test]
+    async fn a_completed_camp_owns_its_logout_packet() {
+        let started = Instant::now();
+        let trace = crate::packet_telemetry::SessionTrace::new(started);
+        let health = eqoxide_ipc::NetHealthShared::default();
+        let (stream, rx, peer, _) = crate::transport::with_packet_trace(trace.clone(),
+            crate::transport::test_stream_with_peer(health.clone())).await;
+        let mut gs = GameState::new();
+        gs.zone_epoch = 7;
+        let slots = eqoxide_ipc::LifecycleSlots::default();
+        let command = eqoxide_command::CommandState::new(
+            Default::default(), Default::default(), Default::default(), Default::default(),
+            Default::default(), Default::default(), Default::default(), Default::default(),
+            Default::default(), Default::default(), slots.clone(),
+        );
+        command.request_camp_with_command(eqoxide_ipc::CampCmd::StartInZone(7), Some("my-camp"));
+        let lifecycle = lifecycle(health, slots.camp, &gs);
+        let camp_until = lifecycle.camp_until.clone();
+        let (failures, _events) = tokio::sync::mpsc::unbounded_channel();
+        let headless = HeadlessLifecycle::new(failures);
+        let finish_camp = async {
+            let mut bytes = [0; 1024];
+            peer.recv(&mut bytes).await.unwrap();
+            assert!(camp_until.lock().unwrap().is_some());
+            *camp_until.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
         };
+        let (end, _) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(run_gameplay(
+                stream, rx, gs, "Fixture".into(), test_action_loop(command),
+                bad_world_credentials(), lifecycle, Some(&headless),
+            ), finish_camp)
+        }).await.unwrap();
+        assert_eq!(end, GameplayEnd::Logout { loss: None });
+        assert_eq!(trace.page(0, 10, None, Some("my-camp")).packets.len(), 3);
+        for opcode in [OP_CAMP, OP_SPAWN_APPEARANCE, OP_LOGOUT] {
+            let name = crate::packet_telemetry::opcode_name(opcode);
+            assert_eq!(trace.page(0, 10, Some(name), Some("my-camp")).packets.len(), 1, "{name}");
+        }
+    }
+
+    async fn gameplay_end(
+        net_health: eqoxide_ipc::NetHealthShared,
+        shutting_down: bool,
+        disconnect_during_flush: bool,
+    ) -> GameplayEnd {
+        let (stream, rx, peer, address) = crate::transport::test_stream_with_peer(net_health.clone()).await;
+        let action_loop = test_action_loop(Default::default());
         let lifecycle = GameplayLifecycle {
             shutdown: Arc::new(AtomicBool::new(shutting_down)),
             camp: Default::default(),
@@ -3545,7 +3691,7 @@ mod shutdown_completion_tests {
         let (zone_failures, _events) = tokio::sync::mpsc::unbounded_channel();
         let headless = HeadlessLifecycle::new(zone_failures);
         let gameplay = run_gameplay(
-            stream, rx, GameState::new(), "Synthetic".into(), ActionLoop::new(slots),
+            stream, rx, GameState::new(), "Synthetic".into(), action_loop,
             credentials, lifecycle, Some(&headless),
         );
         let reply = async {

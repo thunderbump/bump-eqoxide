@@ -294,17 +294,15 @@ impl CommandState {
                 true
             });
         }
-        if had_explicit && explicit.is_empty() {
-            return None;
-        }
         if capped {
             *self.combat.attack_wire.lock().unwrap() = Default::default();
             return Some(AttackDrain { on, command: None, explicit });
         }
         // A stale zone fence belongs to the request that set it; explicit offs carry their own zone
-        // and are sent regardless.
+        // and are sent regardless. If every explicit claim failed, the remaining off is an
+        // untagged safety stop. It must not inherit an ID from the rejected batch.
         let command = match self.actions.drain(std::sync::Arc::as_ptr(&self.combat.attack) as usize) {
-            Ok(command) => command,
+            Ok(command) => command.filter(|_| !had_explicit || !explicit.is_empty()),
             Err(_) if !explicit.is_empty() => None,
             Err(_) => return None,
         };

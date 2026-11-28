@@ -935,6 +935,10 @@ async fn an_explicit_off_is_applied_once_sent() {
     let receipt = session.host.control.command("off").unwrap();
     assert_eq!(receipt.status, Status::AppliedLocal);
     assert_eq!(receipt.evidence, Some(json!({"kind":"attack_off_sent","server_confirmed":false,"packets":[1]})));
+    let statuses: Vec<_> = session.host.control.events_after_for_test(0).into_iter()
+        .filter(|event| event["command"]["id"] == "off")
+        .map(|event| event["command"]["status"].clone()).collect();
+    assert_eq!(statuses, vec![json!("accepted"), json!("applied_local")]);
     session.assert_packets("off", &[OP_AUTO_ATTACK]).await;
 }
 
@@ -1676,4 +1680,152 @@ async fn a_fenced_loot_execution_closes_without_taking_more_items() {
         .map(|row| row["opcode"].as_u64().unwrap() as u16).collect();
     assert_eq!(opcodes, [OP_LOOT_REQUEST, OP_MONEY_ON_CORPSE, OP_END_LOOT_REQUEST]);
     assert_eq!(session.host.control.command("loot").unwrap().evidence, receipt.evidence);
+}
+
+#[tokio::test]
+async fn review_timed_out_off_leaves_attack_on_without_a_lease() {
+    let mut session = Session::new().await;
+    session.dispatch("attack", json!({"kind":"attack","lease_ms":5000})).await;
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    let deadline = session.host.attack_until.unwrap();
+
+    session.dispatch("off", json!({"kind":"attack_off"})).await;
+    session.host.control.poll_claims(Instant::now() + Duration::from_secs(2));
+    session.host.step(&session.gs, Some(&floor()), true, deadline - Duration::from_secs(1), 0.02);
+    session.assert_outcome("off", Status::Refused, "dispatch_timeout");
+    assert!(session.gs.auto_attack);
+    assert_eq!(session.host.attack_until, Some(deadline));
+}
+
+#[tokio::test]
+async fn review_timed_out_off_swallows_a_halt_off() {
+    let mut session = Session::new().await;
+    session.engage();
+    session.dispatch("off", json!({"kind":"attack_off"})).await;
+    session.host.control.poll_claims(Instant::now() + Duration::from_secs(2));
+    session.host.halt("not_ready", None);
+    session.drain();
+    assert!(!session.gs.auto_attack);
+    session.assert_outcome("off", Status::Refused, "dispatch_timeout");
+    session.assert_packets("off", &[]).await;
+    let packets = session.packets("raw=1").await;
+    let rows = attack_rows(&packets);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["payload_hex"], "00000000");
+    assert!(rows[1]["command_id"].is_null());
+}
+
+#[tokio::test]
+async fn priority_off_claims_before_camp() {
+    let mut session = Session::new().await;
+    session.dispatch("camp", json!({"kind":"camp"})).await;
+    session.dispatch("off", json!({"kind":"attack_off"})).await;
+    session.drain();
+    let off = session.packets("command=off").await;
+    let camp = session.packets("command=camp").await;
+    assert!(off["packets"][0]["n"].as_u64().unwrap() < camp["packets"][0]["n"].as_u64().unwrap());
+    assert_eq!(camp["packets"][0]["opcode"], OP_CAMP);
+}
+
+#[tokio::test]
+async fn camp_behind_a_running_legacy_camp_settles_without_sending() {
+    let mut session = Session::new().await;
+    session.host.command.request_camp(eqoxide_ipc::CampCmd::Start);
+    session.drain();
+    let initial = *session.lifecycle.camp_until.lock().unwrap();
+    session.dispatch("camp", json!({"kind":"camp"})).await;
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("camp", Status::Unknown, "tracking_lost");
+    let receipt = session.host.control.command("camp").unwrap();
+    assert_eq!(receipt.detail.as_deref(), Some("A camp was already running."));
+    assert_eq!(*session.lifecycle.camp_until.lock().unwrap(), initial);
+    session.assert_packets("camp", &[]).await;
+}
+
+#[tokio::test]
+async fn network_owner_refuses_unclaimed_target_when_death_snapshot_has_not_reached_host() {
+    let mut session = Session::new().await;
+    session.dispatch("target", json!({"kind":"target","entity_id":7})).await;
+    session.gs.player_dead = true;
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("target", Status::Refused, "dead");
+    session.assert_packets("target", &[]).await;
+}
+
+async fn loot_session() -> Session {
+    let mut session = Session::new().await;
+    let mut corpse = make_entity(9, "a corpse", 0.0, 0.0, 0.0, true);
+    corpse.dead = true;
+    session.gs.upsert_entity(corpse);
+    session.gs.automatic_loot = false;
+    session
+}
+
+#[tokio::test]
+async fn loot_reply_only_settles_the_execution_that_sent_the_open() {
+    for legacy in [false, true] {
+        let mut session = loot_session().await;
+        let mut loot = LootFixture::default();
+        if legacy {
+            assert!(session.host.command.request_loot(9));
+        } else {
+            session.dispatch("first", json!({"kind":"loot","entity_id":9})).await;
+        }
+        session.drain();
+        session.gs.loot_queued_at = Some(Instant::now() - Duration::from_secs(1));
+        loot.tick(&mut session.stream, &mut session.gs);
+        let mut reply = vec![0; 20];
+        reply[0] = 1;
+        loot.receive_traced(&mut session.stream, &mut session.gs, OP_MONEY_ON_CORPSE, &reply);
+        session.drain();
+        session.host.update_knowledge(&session.gs);
+
+        session.dispatch("next", json!({"kind":"loot","entity_id":9})).await;
+        session.drain();
+        reply[0] = 6;
+        loot.receive_traced(&mut session.stream, &mut session.gs, OP_MONEY_ON_CORPSE, &reply);
+        session.drain();
+        session.host.update_knowledge(&session.gs);
+        session.assert_accepted("next");
+        session.assert_packets("next", &[]).await;
+
+        // Close the first execution, then verify the queued request still gets its own verdict.
+        session.gs.loot_last_activity = Some(Instant::now() - Duration::from_secs(3));
+        loot.tick(&mut session.stream, &mut session.gs);
+        loot.receive(&mut session.gs, OP_LOOT_COMPLETE, vec![]);
+        session.gs.loot_queued_at = Some(Instant::now() - Duration::from_secs(1));
+        loot.tick(&mut session.stream, &mut session.gs);
+        loot.receive_traced(&mut session.stream, &mut session.gs, OP_MONEY_ON_CORPSE, &reply);
+        session.drain();
+        session.host.update_knowledge(&session.gs);
+        assert_eq!(session.host.control.command("next").unwrap().status, Status::Sent);
+        reply[0] = 1;
+        loot.receive_traced(&mut session.stream, &mut session.gs, OP_MONEY_ON_CORPSE, &reply);
+        session.drain();
+        session.host.update_knowledge(&session.gs);
+        assert_eq!(session.host.control.command("next").unwrap().status, Status::Confirmed);
+    }
+}
+
+#[tokio::test]
+async fn network_death_stops_loot_takes_but_sends_the_cleanup_close() {
+    let mut session = loot_session().await;
+    let mut loot = LootFixture::default();
+    session.dispatch("loot", json!({"kind":"loot","entity_id":9})).await;
+    session.drain();
+    session.gs.loot_queued_at = Some(Instant::now() - Duration::from_secs(1));
+    loot.tick(&mut session.stream, &mut session.gs);
+    let mut reply = vec![0; 20];
+    reply[0] = 1;
+    loot.receive_traced(&mut session.stream, &mut session.gs, OP_MONEY_ON_CORPSE, &reply);
+    loot.receive_catalog_item(&mut session.gs);
+    session.gs.player_dead = true;
+    loot.tick(&mut session.stream, &mut session.gs);
+    let trace = session.packets("command=loot").await;
+    let rows: Vec<_> = trace["packets"].as_array().unwrap().iter()
+        .map(|row| row["opcode"].as_u64().unwrap() as u16).collect();
+    assert_eq!(rows, [OP_LOOT_REQUEST, OP_MONEY_ON_CORPSE, OP_END_LOOT_REQUEST]);
 }

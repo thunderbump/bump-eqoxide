@@ -262,6 +262,20 @@ impl ActionTracker {
             if pending.accepted { state.events.push(ActionRecord { id, kind: pending.kind, result: result.into(), reason: reason.into(), related_command }); }
         }
     }
+    pub fn finish_command(&self, command: &str, result: &str, reason: &str) {
+        let id = self.0.lock().unwrap().pending.iter().find_map(|(&id, pending)| {
+            (pending.command.as_deref() == Some(command)).then_some(id)
+        });
+        if let Some(id) = id {
+            self.finish(id, result, reason);
+        }
+    }
+
+    /// A tagged request waits for the verdict of its own loot execution after the open sends.
+    pub fn park_loot_command(&self) {
+        self.take_drained(Action::InteractLoot);
+    }
+
     pub fn camp_started(&self, owner: Option<Arc<str>>) {
         self.0.lock().unwrap().active_camp = owner;
     }

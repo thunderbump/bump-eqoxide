@@ -916,18 +916,16 @@ impl ActionLoop {
         ));
     }
 
-    /// Refuse a parked awaited-buy on OP_ShopEndConfirm (A3 Migration 1, #448). That packet is a
-    /// 0-byte body with no correlation data, but for this client it is unambiguously a buy refusal
-    /// (see `packet_handler::apply_shop_end_confirm`), so a refusal while a buy is parked resolves
-    /// THAT buy as `Refused`. No-op when nothing is parked.
+    /// An empty shop-end packet has no fields that can attribute it to a tagged buy.
+    /// Untagged callers keep the existing v1 refusal behavior.
     pub fn fulfill_buy_refused(&mut self) {
-        self.fulfill_buy_refused_with_trace(None);
-    }
-
-    fn fulfill_buy_refused_with_trace(&mut self, trace: Option<(&EqStream, u64)>) {
         if let Some(pb) = self.pending_buy.take() {
-            if let Some((stream, n)) = trace { stream.own_inbound(pb.command.as_ref(), Some(n)); }
-            let _ = pb.tx.send(eqoxide_command::CommandResult::Refused("merchant refused".into()));
+            let result = if pb.command.is_some() {
+                eqoxide_command::CommandResult::Unconfirmed
+            } else {
+                eqoxide_command::CommandResult::Refused("merchant refused".into())
+            };
+            let _ = pb.tx.send(result);
         }
     }
 
@@ -997,7 +995,7 @@ impl ActionLoop {
         let trace = packet.trace_n.map(|n| (stream, n));
         match packet.opcode {
             OP_SHOP_PLAYER_BUY => self.fulfill_buy_ok_with_trace(gs, &packet.payload, trace),
-            OP_SHOP_END_CONFIRM => self.fulfill_buy_refused_with_trace(trace),
+            OP_SHOP_END_CONFIRM => self.fulfill_buy_refused(),
             OP_SHOP_REQUEST => self.fulfill_open_with_trace(&packet.payload, trace),
             _ => {}
         }
@@ -1454,10 +1452,14 @@ impl ActionLoop {
         stream:  &mut EqStream,
         gs:      &mut GameState,
     ) {
+        let priority_attack = self.drain_priority_attack(stream, gs);
+        self.tick_after_priority(stream, gs, priority_attack);
+    }
+
+    pub(crate) fn tick_after_priority(&mut self, stream: &mut EqStream, gs: &mut GameState, priority_attack: bool) {
         stream.bind_command_actions(self.command.actions());
         self.command.actions().set_zone_epoch(gs.zone_epoch);
         self.command.actions().set_player_dead(gs.is_player_dead() || gs.player_dead_since.is_some());
-        let priority_attack = self.drain_priority_attack(stream, gs);
         let _action_scope = self.command.actions().drain_scope();
         // #492: drop any A3 pending slot the server never resolved (buy/open/cast) BEFORE the drains
         // re-check the in-flight singleton guard, so a stranded slot from a silent Unconfirmed/202
@@ -1529,18 +1531,25 @@ impl ActionLoop {
     /// recorded (#347). A request with no echo is left to the watchdog's `no_server_evidence_within_window`.
     fn settle_server_acks(&mut self, gs: &mut GameState) {
         let tracker = self.command.actions();
+        let settle_loot = |corpse_id, command_id: Option<std::sync::Arc<str>>, result, reason| {
+            if let Some(command) = command_id {
+                tracker.finish_command(&command, result, reason);
+            } else {
+                tracker.settle_held(Action::InteractLoot, corpse_id as u64, result, reason);
+            }
+        };
         for ack in std::mem::take(&mut gs.server_acks) {
             match ack {
                 ServerAck::GroupJoined =>
                     tracker.settle_held(Action::GroupAccept, 0, "confirmed", "group_joined"),
                 ServerAck::DoorMoved { door_id } =>
                     tracker.settle_held(Action::InteractDoorClick, door_id as u64, "confirmed", "door_moved"),
-                ServerAck::LootOpened { corpse_id } =>
-                    tracker.settle_held(Action::InteractLoot, corpse_id as u64, "confirmed", "corpse_opened"),
-                ServerAck::LootRefused { corpse_id, reason } =>
-                    tracker.settle_held(Action::InteractLoot, corpse_id as u64, "refused", reason),
-                ServerAck::LootOpenTimedOut { corpse_id } =>
-                    tracker.settle_held(Action::InteractLoot, corpse_id as u64, "unconfirmed", "loot_open_timeout"),
+                ServerAck::LootOpened { corpse_id, command_id } =>
+                    settle_loot(corpse_id, command_id, "confirmed", "corpse_opened"),
+                ServerAck::LootRefused { corpse_id, command_id, reason } =>
+                    settle_loot(corpse_id, command_id, "refused", reason),
+                ServerAck::LootOpenTimedOut { corpse_id, command_id } =>
+                    settle_loot(corpse_id, command_id, "unconfirmed", "loot_open_timeout"),
                 ServerAck::SpellMemorized { slot } =>
                     tracker.settle_held(Action::CombatMemSpell, mem_key(slot, MemorizeAction::Memorize), "confirmed", "spell_memorized"),
                 ServerAck::SpellUnmemorized { slot } =>
@@ -1554,8 +1563,13 @@ impl ActionLoop {
         // loop drains pending_loot — sends OP_LootRequest, echoes each OP_LootItem to take it, then
         // OP_EndLootRequest. The 500ms delay (loot_queued_at) lets the server register the corpse.
         if let Some((corpse_id, command_id)) = self.command.take_loot_with_command() {
+            let tracker = self.command.actions();
+            if command_id.is_some() {
+                tracker.park_loot_command();
+            } else {
+                tracker.hold_drained(Action::InteractLoot, corpse_id as u64);
+            }
             gs.pending_loot.push_back(eqoxide_core::game_state::LootRequest { corpse_id, command_id });
-            self.command.actions().hold_drained(Action::InteractLoot, corpse_id as u64);
             if gs.loot_queued_at.is_none() {
                 gs.loot_queued_at = Some(Instant::now());
             }
@@ -1978,9 +1992,10 @@ impl ActionLoop {
         }
     }
 
-    fn drain_priority_attack(&mut self, stream: &mut EqStream, gs: &mut GameState) -> bool {
+    pub(crate) fn drain_priority_attack(&mut self, stream: &mut EqStream, gs: &mut GameState) -> bool {
         // Preserve v1/UI ordering when only untagged requests are queued.
         if !self.command.has_priority_attack_request() { return false; }
+        stream.bind_command_actions(self.command.actions());
         self.reset_attack_epoch(gs);
         let Some(drain) = self.command.take_priority_attack_request(gs.zone_epoch) else {
             return false;
@@ -5557,9 +5572,9 @@ mod tests {
         let cases: [(&str, ServerAck, &str, &str); 7] = [
             ("group", ServerAck::GroupJoined, "confirmed", "group_joined"),
             ("door", ServerAck::DoorMoved { door_id: 7 }, "confirmed", "door_moved"),
-            ("loot", ServerAck::LootOpened { corpse_id: 9 }, "confirmed", "corpse_opened"),
-            ("loot", ServerAck::LootRefused { corpse_id: 9, reason: "too far away" }, "refused", "too far away"),
-            ("loot", ServerAck::LootOpenTimedOut { corpse_id: 9 }, "unconfirmed", "loot_open_timeout"),
+            ("loot", ServerAck::LootOpened { corpse_id: 9, command_id: None }, "confirmed", "corpse_opened"),
+            ("loot", ServerAck::LootRefused { corpse_id: 9, command_id: None, reason: "too far away" }, "refused", "too far away"),
+            ("loot", ServerAck::LootOpenTimedOut { corpse_id: 9, command_id: None }, "unconfirmed", "loot_open_timeout"),
             ("mem", ServerAck::SpellMemorized { slot: 2 }, "confirmed", "spell_memorized"),
             ("unmem", ServerAck::SpellUnmemorized { slot: 2 }, "confirmed", "spell_unmemorized"),
         ];
@@ -5589,7 +5604,7 @@ mod tests {
             }
             assert!(tracker.take_events().is_empty(), "{verb}: sending must not report an outcome");
             gs.push_ack(ServerAck::DoorMoved { door_id: 8 }); // another door: settles nothing
-            gs.push_ack(ack);
+            gs.push_ack(ack.clone());
             nav.settle_server_acks(&mut gs);
             let events = tracker.take_events();
             assert_eq!(events.len(), 1, "{verb} {ack:?}");
@@ -5706,6 +5721,21 @@ mod tests {
 
         nav.fulfill_buy_refused();
         assert!(matches!(resp.await.unwrap(), eqoxide_command::CommandResult::Refused(_)));
+        assert!(nav.pending_buy.is_none());
+    }
+
+    #[tokio::test]
+    async fn empty_shop_end_cannot_be_attributed_to_a_tagged_buy() {
+        let mut nav = new_loop();
+        let (mut stream, _rx) = crate::transport::test_stream(0, 0).await;
+        let mut gs = seed_buy_gs();
+        let (tx, resp) = tokio::sync::oneshot::channel();
+        let context = nav.command.actions().begin("buy").with_packet_command("tagged-buy");
+        assert!(context.scope(async { nav.command.request_buy_await(11, 3, tx) }).await);
+        nav.drain_merchant(&mut stream, &mut gs);
+        let packet = crate::AppPacket { trace_n: None, opcode: OP_SHOP_END_CONFIRM, payload: vec![] };
+        nav.observe_shop_packet(&stream, &gs, &packet);
+        assert!(matches!(resp.await.unwrap(), eqoxide_command::CommandResult::Unconfirmed));
         assert!(nav.pending_buy.is_none());
     }
 

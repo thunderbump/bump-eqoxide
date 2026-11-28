@@ -82,8 +82,10 @@ pub mod testkit {
         gs: &mut GameState,
         lifecycle: &gameplay::GameplayLifecycle,
     ) {
-        gameplay::drain_camp(action_loop, stream, gs, &lifecycle.camp, &lifecycle.camp_until);
-        action_loop.tick(stream, gs);
+        let (priority_attack, _) = gameplay::drain_priority_and_camp(
+            action_loop, stream, gs, &lifecycle.camp, &lifecycle.camp_until,
+        );
+        action_loop.tick_after_priority(stream, gs, priority_attack);
     }
 
     #[derive(Default)]

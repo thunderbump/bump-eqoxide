@@ -185,7 +185,9 @@ ordinary work.
 A completed camp uses the EXIT line. When `say "/camp"` cancels a running camp, the first camp
 ends `unknown` with reason `cancelled`. The toggle ends `applied_local`, with
 `evidence.kind: "camp_cancelled"`, `evidence.cancels` naming the camp, and the standing packet
-in `evidence.packets`.
+in `evidence.packets`. The camp owns its `OP_Logout` row in the packet trace. If a legacy
+camp is already running, a new v2 camp settles `unknown` with `tracking_lost` and a detail
+explaining that the existing camp owns the timer.
 
 | Check | Reason |
 | --- | --- |
@@ -205,7 +207,10 @@ A network command reports `sent` when the transport accepts its first owned pack
 reliable packet, acceptance means entry into the retransmit window. `evidence.packets` contains
 trace row numbers through the terminal transition. The packet trace filtered by command remains
 available for later execution packets, such as loot item takes and the close after a corpse-open
-confirmation. Buy, merchant-open and loot confirmation use the correlated server reply.
+confirmation. Readiness loss, death or zone departure stops loot item takes and allows the
+cleanup close. Confirmed loot evidence names `action: "loot"` and comes from the reply to the
+execution that opened the corpse. Buy and merchant-open confirmation use the correlated server
+echo. An empty `OP_ShopEndConfirm` cannot identify a tagged buy and leaves it `unknown`.
 `target` still sends `OP_TargetMouse`. It and an ordinary attack start end `unknown` with
 `no_server_receipt_in_protocol` after their sends.
 An elapsed receipt deadline, including a loot open timeout or the
@@ -222,8 +227,6 @@ process provides no exactly-once guarantee across a crash.
 
 - A merchant receipt and the snapshot with its inventory or merchant change travel on separate
   channels. A confirmed receipt can precede publication of the new revision.
-- The failed handoff regression exercises the network owner's departure notification and final
-  receipt against the last snapshot. It leaves the real reconnect exchange to session tests.
 - The explicit v2 `respawn`, `cross_zone`, `face` and `goto` operations arrive with their
   own operation work. The existing automatic crossing and v1 respawn retain their behavior.
 - The transport currently always retains a reliable app packet in its retransmit window.

@@ -3331,6 +3331,11 @@ fn apply_money_on_corpse(gs: &mut GameState, payload: &[u8]) {
         return;
     }
     let response = payload[0];
+    let command_id = gs.loot_command_id.clone();
+    if response == 6 && command_id.is_some() && !gs.loot_confirmed {
+        // LootAll trails an earlier open. A tagged request waits for its own opening reply.
+        return;
+    }
     if let Some(reason) = loot_refusal_reason(response) {
         // The corpse never opened — say so honestly (distinct from "Looting complete") instead of
         // letting the auto-loot timer silently declare the session done with zero items (#346).
@@ -3341,7 +3346,7 @@ fn apply_money_on_corpse(gs: &mut GameState, payload: &[u8]) {
         gs.loot_last_activity = None;
         gs.loot_end_requested_at = None;
         if let Some(corpse_id) = corpse_id {
-            gs.push_ack(ServerAck::LootRefused { corpse_id, reason });
+            gs.push_ack(ServerAck::LootRefused { corpse_id, command_id, reason });
         }
         let msg = format!("Loot refused: {reason}");
         gs.log_msg("loot", &msg);
@@ -3355,7 +3360,9 @@ fn apply_money_on_corpse(gs: &mut GameState, payload: &[u8]) {
     }
     // Normal(1) / Normal2(3) / LootAll(6) — the server accepted the request.
     if let Some(corpse_id) = gs.loot_current_corpse {
-        gs.push_ack(ServerAck::LootOpened { corpse_id });
+        if command_id.is_none() || !gs.loot_confirmed {
+            gs.push_ack(ServerAck::LootOpened { corpse_id, command_id });
+        }
     }
     gs.loot_confirmed = true;
     gs.loot_last_activity = Some(std::time::Instant::now());
@@ -7186,14 +7193,14 @@ mod tests {
             ServerAck::DoorMoved { door_id: 7 },
             ServerAck::SpellMemorized { slot: 2 },
             ServerAck::SpellUnmemorized { slot: 3 },
-            ServerAck::LootOpened { corpse_id: 42 },
+            ServerAck::LootOpened { corpse_id: 42, command_id: None },
         ]);
 
         let mut gs = GameState::new();
         gs.loot_session_active = true;
         gs.loot_current_corpse = Some(42);
         apply_money_on_corpse(&mut gs, &money_on_corpse_payload(5, 0, 0, 0, 0));
-        assert_eq!(gs.server_acks, vec![ServerAck::LootRefused { corpse_id: 42, reason: "too far away" }]);
+        assert_eq!(gs.server_acks, vec![ServerAck::LootRefused { corpse_id: 42, command_id: None, reason: "too far away" }]);
 
         let mut gs = GameState::new();
         apply_money_on_corpse(&mut gs, &money_on_corpse_payload(1, 0, 0, 0, 0)); // no session: stale
