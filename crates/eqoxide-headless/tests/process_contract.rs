@@ -104,3 +104,15 @@ fn zero_readiness_timeout_is_a_profile_error() {
     let profile = profile(dir.path(), 1, Some(0));
     assert_exit(&binary(&profile).output().unwrap(), 2, "profile_error", false);
 }
+
+
+#[test]
+fn runtime_construction_panic_exits_one_with_one_exit_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = profile(dir.path(), 1, None);
+    let mut output = binary(&profile).env("TOKIO_WORKER_THREADS", "0").output().unwrap();
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+    assert!(stderr.contains("TOKIO_WORKER_THREADS"), "{output:?}");
+    output.stderr.clear(); // The panic hook reports the cause on stderr.
+    assert_exit(&output, 1, "internal_error", false);
+}

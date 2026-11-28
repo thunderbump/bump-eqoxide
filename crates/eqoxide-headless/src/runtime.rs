@@ -1126,7 +1126,7 @@ async fn run_bound(
     listener: tokio::net::TcpListener,
     bound_at: Instant,
     lifecycle: Arc<HeadlessLifecycle>,
-    mut zone_failures: tokio::sync::mpsc::UnboundedReceiver<u64>,
+    zone_failures: tokio::sync::mpsc::UnboundedReceiver<u64>,
     process: &Process,
 ) -> Exit {
     let session = format!(
@@ -1209,12 +1209,44 @@ async fn run_bound(
         return internal_error(error);
     }
 
+    let exit = run_host(
+        &mut host,
+        &wiring.snapshot,
+        &wiring.health,
+        &wiring.collision,
+        &lifecycle,
+        zone_failures,
+        process,
+        &session,
+        || api.is_finished(),
+        |zone| load_collision(&profile.maps_dir, zone),
+    ).await;
+    drop(cancel_network);
+    api.abort();
+    exit
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_host(
+    host: &mut Host,
+    snapshot: &ipc::GameStateSnapshot,
+    health: &ipc::NetHealthShared,
+    collision: &SharedCollision,
+    lifecycle: &HeadlessLifecycle,
+    mut zone_failures: tokio::sync::mpsc::UnboundedReceiver<u64>,
+    process: &Process,
+    session: &str,
+    api_ended: impl Fn() -> bool + Send,
+    mut load: impl FnMut(&str) -> Result<(Arc<Collision>, Value), String> + Send,
+) -> Exit {
+    let control = host.control.clone();
+    let started = control.started();
     let mut interval = tokio::time::interval(Duration::from_millis(20));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut previous = Instant::now();
     let mut frame = Frame::new(previous);
     let mut host_error = None;
-    let exit = loop {
+    loop {
         interval.tick().await;
         let now = Instant::now();
         let dt = (now - previous).as_secs_f32().min(0.05);
@@ -1222,13 +1254,13 @@ async fn run_bound(
         let ready_once = lifecycle.ready_once.load(Ordering::Acquire);
         let mut exit = host_error.take();
         let terminal = process.poll_exit(now, &mut exit);
-        let gs = wiring.snapshot.load_full();
+        let gs = snapshot.load_full();
         if ready_once {
             while let Ok(epoch) = zone_failures.try_recv() {
                 control.publish_event(json!({"kind":"zone_failed","zone_epoch":epoch}));
             }
         }
-        if api.is_finished() {
+        if api_ended() {
             Exit::consider(&mut exit, internal_error("control HTTP server ended"));
         }
         // The stream owner keeps it through emergency logout before publishing network_panic.
@@ -1243,7 +1275,7 @@ async fn run_bound(
         }
         let link = || {
             // Gameplay catches a panic and attempts logout before reporting its cause.
-            let health = wiring.health.lock().unwrap_or_else(|poison| poison.into_inner());
+            let health = health.lock().unwrap_or_else(|poison| poison.into_inner());
             Link {
                 tick_age: health.last_tick.elapsed().as_millis() as u64,
                 inbound_age: health.last_packet.elapsed().as_millis() as u64,
@@ -1265,12 +1297,12 @@ async fn run_bound(
             if terminal.is_some() {
                 host.halt("network_ended", None);
                 control.set_ready(false);
-            } else if api.is_finished() {
+            } else if api_ended() {
                 host.halt("http_server_ended", None);
             }
             host.frame(
                 &gs, &mut frame, &terminal, &in_shutdown, &link, now, dt, started,
-                &wiring.collision, &mut |zone| load_collision(&profile.maps_dir, zone),
+                collision, &mut load,
             )
         }));
         let ready = match frame_result {
@@ -1287,10 +1319,13 @@ async fn run_bound(
         // The frame can block in map loading. Re-read the network outcome before a timeout
         // wins, and finish against its latest snapshot if it arrived during the frame.
         let latest_terminal = process.poll_exit(Instant::now(), &mut exit);
+        if latest_terminal.is_none()
+            && lifecycle.panic_started().is_some_and(|at| at.elapsed() < LOGOUT_DEADLINE)
+        {
+            control.close_admission();
+            continue;
+        }
         if let Some(exit) = exit {
-            if latest_terminal.is_none() && lifecycle.panic_started().is_some_and(|at| at.elapsed() < LOGOUT_DEADLINE) {
-                continue;
-            }
             process.host_ending(&exit);
             if terminal.is_none() {
                 if let Some(reason) = latest_terminal {
@@ -1298,12 +1333,12 @@ async fn run_bound(
                     control.publish_event(json!({"kind":"session_ended","reason":reason}));
                 }
             }
-            host.finish_session(&wiring.snapshot.load());
+            host.finish_session(&snapshot.load());
             break exit;
         }
         let ready = ready && lifecycle.logout().is_none();
         if ready && !ready_once {
-            process.announce_ready(&session, host.epoch);
+            process.announce_ready(session, host.epoch);
         }
         if lifecycle.logout().is_none()
             && AssertUnwindSafe(async {
@@ -1313,16 +1348,47 @@ async fn run_bound(
             }).catch_unwind().await.is_err() {
             host_error = Some(internal_error("host command dispatch panicked"));
         }
-    };
-    drop(cancel_network);
-    api.abort();
-    exit
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use eqoxide_zone_geometry::collision::ServerTriangle;
+    #[tokio::test]
+    async fn host_rechecks_network_outcome_before_returning_a_frame_error() {
+        let wiring = Wiring::new("/unused".into());
+        let mut host = host_with_wiring(&wiring);
+        let mut gs = GameState::new();
+        gs.player_id = 1;
+        gs.player_pos_known = true;
+        gs.world.new_zone_applied = true;
+        gs.world.zone_name = "fixture".into();
+        wiring.snapshot.store(Arc::new(gs));
+
+        let process = Process::default();
+        let (events, zone_failures) = tokio::sync::mpsc::unbounded_channel();
+        let lifecycle = HeadlessLifecycle::new(events);
+        let exit = run_host(
+            &mut host,
+            &wiring.snapshot,
+            &wiring.health,
+            &wiring.collision,
+            &lifecycle,
+            zone_failures,
+            &process,
+            "fixture",
+            || false,
+            |_| {
+                process.network_ended(Ok(LoginEnd::Gameplay(GameplayEnd::Panicked { logout_sent: true })));
+                panic!("test frame panic after the network reports its outcome");
+            },
+        ).await;
+
+        assert_eq!(exit.status, ExitStatus::NetworkPanic);
+        assert!(host.control.is_closed());
+    }
+
     #[test]
     fn finish_session_closes_a_poisoned_journal() {
         let host = host();

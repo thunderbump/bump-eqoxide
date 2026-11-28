@@ -195,6 +195,11 @@ impl HeadlessLifecycle {
         self.logout.lock().unwrap().clone()
     }
 
+    /// Publish the start of emergency logout before attempting any transport work.
+    pub fn begin_panic_cleanup(&self, at: Instant) {
+        *self.panic_started.lock().unwrap() = Some(at);
+    }
+
     pub fn panic_started(&self) -> Option<Instant> {
         *self.panic_started.lock().unwrap()
     }
@@ -423,7 +428,7 @@ pub(crate) async fn run_gameplay(
     match AssertUnwindSafe(gameplay).catch_unwind().await {
         Ok(end) => end,
         Err(_) => {
-            *headless.panic_started.lock().unwrap() = Some(Instant::now());
+            headless.begin_panic_cleanup(Instant::now());
             let mut logout_sent = false;
             if let (Some(stream), Some(rx)) = (stream.as_mut(), net_rx.as_mut()) {
                 let _ = AssertUnwindSafe(perform_clean_shutdown(stream, rx, &mut logout_sent))

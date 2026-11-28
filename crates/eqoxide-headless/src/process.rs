@@ -6,6 +6,7 @@ use eqoxide_net::{
 use serde::Serialize;
 use std::{
     io::{self, Write},
+    panic::{self, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex, MutexGuard,
@@ -133,6 +134,8 @@ struct ProcessState {
     network_event: Option<String>,
     host_exit: Option<Exit>,
     signal_seen: bool,
+    #[cfg(test)]
+    panic_in_watch: bool,
 }
 
 struct Bound {
@@ -159,8 +162,10 @@ impl Process {
                 });
             match setup {
                 Ok((runtime, signals)) => {
-                    if registered.send(Ok(())).is_ok() {
-                        runtime.block_on(process.watch(signals));
+                    if registered.send(Ok(())).is_ok()
+                        && panic::catch_unwind(AssertUnwindSafe(|| runtime.block_on(process.watch(signals)))).is_err()
+                    {
+                        process.finish(Exit::new(Status::InternalError, None));
                     }
                 }
                 Err(error) => { let _ = registered.send(Err(error)); }
@@ -181,6 +186,8 @@ impl Process {
                 _ = interval.tick() => false,
             };
             let mut state = self.state();
+            #[cfg(test)]
+            assert!(!state.panic_in_watch, "test watchdog panic");
             if let Some(exit) = state.watchdog_exit(Instant::now(), signal) {
                 state.finish(exit);
             }
@@ -249,6 +256,18 @@ impl ProcessState {
     }
 
     fn deadline(&self, now: Instant) -> Option<Exit> {
+        if self.network_exit.is_some() {
+            return None;
+        }
+        let bound = self.bound.as_ref()?;
+        if let Some(panicked_at) = bound.lifecycle.panic_started() {
+            return (now.saturating_duration_since(panicked_at) >= LOGOUT_DEADLINE)
+                .then(|| Exit::new(Status::NetworkPanic, None));
+        }
+        self.ordinary_deadline(now)
+    }
+
+    fn ordinary_deadline(&self, now: Instant) -> Option<Exit> {
         let bound = self.bound.as_ref()?;
         if !self.is_ready() && now.saturating_duration_since(bound.started) >= bound.ready_timeout {
             return Some(Exit::new(Status::NeverReady, None));
@@ -265,7 +284,12 @@ impl ProcessState {
     }
 
     fn watchdog_exit(&mut self, now: Instant, signal: bool) -> Option<Exit> {
-        let mut exit = self.deadline(now);
+        let mut exit = match &self.network_exit {
+            // The host can still be blocked after the network finishes. At the watchdog
+            // limit, report the outcome already recorded instead of synthesizing a timeout.
+            Some(recorded) => self.ordinary_deadline(now).map(|_| recorded.clone()),
+            None => self.deadline(now),
+        };
         if signal {
             if !self.is_ready() {
                 Exit::consider(&mut exit, Exit::new(Status::SignalLogout, None).observed("before_ready"));
@@ -276,8 +300,7 @@ impl ProcessState {
             }
             self.signal_seen = true;
         }
-        // A network failure recorded while the host is busy must still win over a timeout
-        // or signal when A6 gives it precedence.
+        // A recorded outcome can still compete with a signal under A6 precedence.
         exit.as_ref()?;
         self.consider_recorded(&mut exit);
         exit
@@ -385,6 +408,87 @@ mod tests {
     }
 
     #[test]
+    fn recorded_network_outcomes_disarm_both_deadlines() {
+        for (ready, end, expected) in [
+            (true, LoginEnd::Gameplay(GameplayEnd::Logout { loss: None }), Status::SignalLogout),
+            (false, LoginEnd::Gameplay(GameplayEnd::SessionLost(SessionLoss::GmKick)), Status::SessionLost),
+        ] {
+            let process = Process::default();
+            let started = Instant::now();
+            let lifecycle = test_bound(&process, started, ready);
+            if ready {
+                lifecycle.signal_logout(started);
+            }
+            process.network_ended(Ok(end));
+
+            let late = started + LOGOUT_DEADLINE;
+            assert!(process.state().deadline(late).is_none());
+            assert_eq!(process.state().watchdog_exit(late, false).unwrap().status, expected);
+            let mut host_exit = None;
+            process.poll_exit(late, &mut host_exit);
+            assert_eq!(host_exit.unwrap().status, expected);
+        }
+    }
+
+    #[test]
+    fn watchdog_gives_emergency_logout_its_own_eight_second_bound() {
+        for ready in [false, true] {
+            let process = Process::default();
+            let started = Instant::now();
+            let lifecycle = test_bound(&process, started, ready);
+            let ordinary_deadline = if ready {
+                lifecycle.signal_logout(started);
+                started + LOGOUT_DEADLINE
+            } else {
+                started + Duration::from_millis(250)
+            };
+            let panicked_at = ordinary_deadline - Duration::from_millis(10);
+            lifecycle.begin_panic_cleanup(panicked_at);
+
+            assert!(process.state().watchdog_exit(ordinary_deadline, false).is_none());
+            assert!(process.state().watchdog_exit(panicked_at + LOGOUT_DEADLINE - Duration::from_millis(1), false).is_none());
+            assert_eq!(
+                process.state().watchdog_exit(panicked_at + LOGOUT_DEADLINE, false).unwrap().status,
+                Status::NetworkPanic,
+            );
+        }
+
+        // A running, Ready host can be blocked with neither a camp nor a signal pending.
+        let process = Process::default();
+        let started = Instant::now();
+        let lifecycle = test_bound(&process, started, true);
+        lifecycle.begin_panic_cleanup(started);
+        assert!(process.state().watchdog_exit(started, false).is_none());
+        assert_eq!(
+            process.state().watchdog_exit(started + LOGOUT_DEADLINE, false).unwrap().status,
+            Status::NetworkPanic,
+        );
+    }
+
+    #[test]
+    fn a_panicked_watchdog_exits_through_the_shared_guard() {
+        const CHILD: &str = "EQOXIDE_TEST_WATCHDOG_PANIC";
+        if std::env::var_os(CHILD).is_some() {
+            let process = Process::default();
+            process.state().panic_in_watch = true;
+            process.start_watchdog().unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            panic!("watchdog panic did not exit the process");
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "process::tests::a_panicked_watchdog_exits_through_the_shared_guard", "--nocapture", "--quiet"])
+            .env(CHILD, "1")
+            .output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stdout = std::str::from_utf8(&output.stdout).unwrap();
+        let mut lines = stdout.lines().filter_map(|line| line.strip_prefix("EQOXIDE_EXIT "));
+        let record: serde_json::Value = serde_json::from_str(lines.next().expect("EXIT record")).unwrap();
+        assert_eq!(record["status"], "internal_error");
+        assert!(lines.next().is_none());
+    }
+
+    #[test]
     fn watchdog_checks_the_deadline_from_the_first_signal() {
         let process = Process::default();
         let started = Instant::now();
@@ -405,8 +509,9 @@ mod tests {
         for decided in [false, true] {
             let process = Process::default();
             let now = Instant::now();
-            test_bound(&process, now, true);
+            let lifecycle = test_bound(&process, now, true);
             assert!(process.state().watchdog_exit(now, true).is_none());
+            lifecycle.begin_panic_cleanup(now);
             if decided {
                 process.network_ended(Ok(LoginEnd::Gameplay(GameplayEnd::Panicked { logout_sent: true })));
             }
