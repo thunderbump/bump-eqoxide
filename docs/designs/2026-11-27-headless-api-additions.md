@@ -207,10 +207,16 @@ This is the complete list. A PR that adds a code adds it here.
 | --- | --- |
 | Admission | `stale_session`, `stale_zone_epoch`, `invalid_operation`, `not_ready`, `dead`, `not_dead`, `moving`, `busy_merchant`, `busy_inventory`, `busy_same_kind`, `lifecycle_pending` |
 | Claim | `cancelled`, `superseded_by_safety_command`, `stale_zone_epoch_before_dispatch`, `network_mailbox_busy`, `dispatch_timeout` |
-| Precondition at dispatch or claim | `entity_not_received`, `entity_out_of_range`, `no_live_npc_target_in_range`, `item_not_in_slot`, `catalog_slot_not_received`, `merchant_closed`, `inventory_revision_required_or_stale`, `merchant_revision_required_or_stale`, `transaction_outcome_unknown_relog_required`, `stand_before_moving`, `not_grounded`, `in_water`, `not_in_zone_line`, `region_data_unavailable` |
+| Precondition at dispatch or claim | `entity_not_received`, `entity_out_of_range`, `entity_dead`, `entity_not_lootable`, `quantity_exceeds_stack`, `no_live_npc_target_in_range`, `item_not_in_slot`, `catalog_slot_not_received`, `merchant_closed`, `inventory_revision_required_or_stale`, `merchant_revision_required_or_stale`, `transaction_outcome_unknown_relog_required`, `stand_before_moving`, `not_grounded`, `in_water`, `not_in_zone_line`, `region_data_unavailable` |
 | After the claim | `partial_send`, `no_server_receipt_in_protocol`, `no_server_evidence_within_window`, `tracking_lost` |
 | Fences | `not_ready`, `zone_epoch_changed`, `dead` |
 | Server rejections, per registry row | `sell_vetoed`, `zone_change_rejected` (`SendZoneError`), `server_refused` (an awaited merchant open or buy the server refused; prose in `detail`) |
+
+`entity_dead` (a `target` or `merchant_open` on a received dead entity), `entity_not_lootable`
+(`loot` on a living entity or a player corpse) and `quantity_exceeds_stack` (`sell` above the
+stack's charges) were added by central-6ly1.7 step 1 (PR #10), approved by coordination on
+2026-11-28. That step also moved `inventory_move`'s quantity and slot checks to admission, as
+`invalid_operation`.
 
 These replace `outcome_timeout`, `no_correlated_server_receipt_relog_before_another_transaction`,
 `precondition_failed_or_network_mailbox_busy`, `queued_without_server_receipt` and
