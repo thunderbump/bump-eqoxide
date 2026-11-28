@@ -548,6 +548,22 @@ impl Host {
                 return;
             }
         }
+        if operation.is_camp_toggle() {
+            match self.command.cancel_queued_camp(&claim, self.epoch, now) {
+                Ok(Some(original)) => {
+                    self.control.poll_claims(now);
+                    self.outcome(&id, Status::AppliedLocal, None, Some(json!({
+                        "kind":"camp_cancelled", "cancels":original.as_ref(), "packets":[]
+                    })));
+                    return;
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    self.outcome(&id, Status::Refused, Some(reason), None);
+                    return;
+                }
+            }
+        }
         match operation {
             Operation::MoveFor {
                 east,

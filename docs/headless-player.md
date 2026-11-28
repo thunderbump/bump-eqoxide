@@ -139,12 +139,14 @@ Stop, attack-off, death, connection loss, shutdown and a new zone entry stop app
 Attack-off on the wire.
 
 - **Implicit stops.** These are lease expiry, readiness loss, death, zone entry, `sit` and `camp`. They send `OP_AutoAttack 0` only while the last attack packet the client sent was on; with attack already off, they send nothing, as a real client does. A zone entry resets that state to off, because the new zone's server starts with attack off.
-- **Explicit `attack_off`.** It always sends its own `OP_AutoAttack 0`, attributed to it in `/v2/player/packets?command=<id>`, even when the client believes attack is off. Two explicit offs accepted before one send are two packets. Its receipt stays `accepted` until the network owner settles it, normally within one network tick:
+- **Explicit `attack_off`.** Once claimed, it sends its own `OP_AutoAttack 0`, attributed to it in `/v2/player/packets?command=<id>`, even when the client believes attack is off. Two explicit offs accepted before one send are two packets. Its receipt stays `accepted` until the network owner settles it, normally within one network tick:
   - `applied_local` with evidence `{"kind":"attack_off_sent","packets":[n],"server_confirmed":false}` once its packet is queued into the reliable window, which retransmits it until acknowledged (the trace row's `acked_at_ms` shows acknowledgement);
   - `refused` with reason `stale_zone_epoch_before_dispatch` and evidence `{"kind":"attack_off_not_sent","packets":[]}` when the zone it was accepted in ended first. Such an off is not sent into the next zone.
 
   Death, link loss and geometry loading leave `attack_off` available: it is the safety stop for that moment. When the session ends (including a kick or a logout deadline), a queued off that no network owner will send ends `refused` with reason `not_ready`, or `stale_zone_epoch_before_dispatch` if its zone had already ended. The first shutdown frame closes admission and settles an off whose claim is still unclaimed. If shutdown reaches an off after the claim and before its send record, its receipt is `unknown`. That claimed execution may still send its one packet. Every refused `attack_off` carries the `attack_off_not_sent` evidence, whichever step refused it. A burst of explicit offs goes out at most 8 per network tick, in order.
-- **An implicit stop queued with an explicit off** adds no packet.
+- **An implicit stop queued with an explicit off** adds no packet if the explicit off sends.
+  If the explicit claim fails, the independent stop can still send an untagged off. A refused
+  explicit off by itself sends nothing and leaves the running lease in force.
 - **v1 and UI requests.** v1 `DELETE /v1/combat/attack` and UI toggles also always send, even over a queued off or a queued on (which they replace), but they carry no packet attribution and no zone.
 
 | Operation kind | Fields / limits |
@@ -183,8 +185,9 @@ Fences settle live receipts according to who won the claim. A successful cancell
 ordinary work.
 
 A completed camp uses the EXIT line. When `say "/camp"` cancels a running camp, the first camp
-ends `unknown` with reason `cancelled`. The toggle ends `applied_local`, with
-`evidence.kind: "camp_cancelled"`, `evidence.cancels` naming the camp, and the standing packet
+ends `unknown` with reason `cancelled`. If the start is still queued when the toggle arrives,
+the start ends `refused` with reason `cancelled`, and the toggle sends nothing. In both cases the
+toggle ends `applied_local` with `evidence.kind: "camp_cancelled"`, `evidence.cancels` naming the camp, and any standing packet
 in `evidence.packets`. The camp owns its `OP_Logout` row in the packet trace. If a legacy
 camp is already running, a new v2 camp settles `unknown` with `tracking_lost` and a detail
 explaining that the existing camp owns the timer.
@@ -208,7 +211,7 @@ reliable packet, acceptance means entry into the retransmit window. `evidence.pa
 trace row numbers through the terminal transition. The packet trace filtered by command remains
 available for later execution packets, such as loot item takes and the close after a corpse-open
 confirmation. Readiness loss, death or zone departure stops loot item takes and allows the
-cleanup close. Confirmed loot evidence names `action: "loot"` and comes from the reply to the
+cleanup close. A tagged loot request still waiting to open is dropped on death. Confirmed loot evidence names `action: "loot"` and comes from the reply to the
 execution that opened the corpse. Buy and merchant-open confirmation use the correlated server
 echo. An empty `OP_ShopEndConfirm` cannot identify a tagged buy and leaves it `unknown`.
 `target` still sends `OP_TargetMouse`. It and an ordinary attack start end `unknown` with

@@ -387,17 +387,21 @@ impl ActionTracker {
     /// it will never be sent. Without this, a safety off over a queued request from an earlier zone
     /// inherits that request's stale fence and is dropped at the drain.
     pub(crate) fn replace_with_safety(&self, key: usize, command: Option<&str>) {
+        self.replace_with_reason(key, command, "superseded_by_safety_command");
+    }
+
+    pub(crate) fn replace_with_reason(&self, key: usize, command: Option<&str>, reason: &'static str) {
         let mut state = self.0.lock().unwrap();
         state.fences.remove(&key);
         let mut replaced = state.queued.remove(&key).unwrap_or_default();
         if let Some(binding) = state.slot_claims.remove(&key) {
-            binding.slot.try_cancel("superseded_by_safety_command");
+            binding.slot.try_cancel(reason);
             if !replaced.contains(&binding.id) { replaced.push(binding.id); }
         }
         Self::replace_packet_command(&mut state, key, command.map(Arc::from));
         drop(state);
         for id in replaced {
-            self.cancel_entry(id, "superseded_by_safety_command");
+            self.cancel_entry(id, reason);
         }
     }
 
@@ -431,6 +435,16 @@ impl ActionTracker {
         for (id, reason) in stale {self.finish(id,"refused",reason);}
         keep
     }
+    pub(crate) fn unclaimed_command(&self, key: usize) -> PacketCommand {
+        let state = self.0.lock().unwrap();
+        let binding = state.slot_claims.get(&key)?;
+        if binding.slot.progress().0 == crate::ClaimState::Unclaimed {
+            state.packet_commands.get(&key).cloned()
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn has_claim(&self, key: usize) -> bool {
         self.0.lock().unwrap().slot_claims.contains_key(&key)
     }

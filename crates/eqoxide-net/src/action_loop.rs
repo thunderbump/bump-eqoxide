@@ -2026,14 +2026,8 @@ impl ActionLoop {
                 self.send_auto_attack(stream, gs, false, off.command.as_ref());
                 self.command.complete_attack_off(&off);
             }
-        } else if self.auto_attack {
+        } else if drain.implicit_off && self.auto_attack {
             self.send_auto_attack(stream, gs, false, drain.command.as_ref());
-        } else {
-            // An implicit off while the server's flag is already off changes nothing there, and a
-            // real client never sends one. Every safety stop (zone entry, readiness loss, lease
-            // expiry, sit, camp) writes off unconditionally; this is where it becomes a packet
-            // only if attack is actually on.
-            tracing::debug!("EQ: auto-attack already off; nothing sent");
         }
     }
 

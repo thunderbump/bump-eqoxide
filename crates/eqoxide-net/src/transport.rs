@@ -749,6 +749,16 @@ impl EqStream {
         }
     }
 
+    pub(crate) fn cancel_queued_loot(&self, command: &str, reason: &'static str) {
+        if let Some(actions) = &self.command_actions {
+            if let Some(claim) = actions.claim_slot(command) {
+                claim.try_cancel(reason);
+                claim.finish();
+            }
+            actions.finish_command(command, "unconfirmed", reason);
+        }
+    }
+
     pub(crate) fn open_loot_execution(&self, command: Option<&Arc<str>>) {
         if let Some(actions) = &self.command_actions {
             actions.set_loot_execution(command.map(Arc::as_ref));

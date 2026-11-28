@@ -255,6 +255,7 @@ fn main() {
     };
     let combat = ipc::CombatSlots {
         attack:     Arc::new(Mutex::new(None)),
+        attack_off_implicit: Default::default(),
         attack_off_explicit: Default::default(),
         attack_off_settled: Default::default(),
         attack_wire: Default::default(),

@@ -332,6 +332,11 @@ pub(crate) fn drain_loot_packets(
 ) {
     if gs.is_player_dead() || gs.player_dead_since.is_some() {
         s.fence_loot_execution("dead");
+        gs.pending_loot.retain(|request| {
+            let Some(command) = request.command_id.as_deref() else { return true; };
+            s.cancel_queued_loot(command, "dead");
+            false
+        });
     }
     gs.pending_loot.retain(|request| !s.loot_fenced(request.command_id.as_ref()));
     let fenced = s.loot_fenced(gs.loot_command_id.as_ref());
@@ -557,26 +562,13 @@ async fn gameplay_loop(
             continue;
         }
 
-        // ── Camp ─────────────────────────────────────────────────────────────
-        // Drain a camp command (from /exit, /camp, the HUD button, or the `/camp` chat keyword)
-        // and start/cancel the camp. `OP_Camp` arms EQEmu's ~29s camp timer; we keep the session
-        // alive (keepalives below still fire) until CAMP_DURATION elapses, then set `shutdown` so
-        // the disconnect is clean (the server has set `instalog`, so no linkdead). Cancelling sends
-        // a Standing `OP_SpawnAppearance`, which disables the server-side camp timer.
-        let (priority_attack, camp_change) =
-            drain_priority_and_camp(&mut action_loop, s, &mut gs, &camp, &camp_until);
-        if let Some(command_id) = camp_change {
-            camp_command_id = command_id;
-        }
-        // Camp deadline reached → request a clean shutdown (handled at the top of the next loop).
-        let now = Instant::now();
-        if camp_expired(*camp_until.lock().unwrap(), now) {
-            tracing::info!("EQ: camp complete — disconnecting cleanly (no linkdead)");
-            if let Some(host) = headless {
-                host.begin_logout(LogoutStart {
-                    initiator: LogoutInitiator::Camp, at: now, command_id: camp_command_id.take(),
-                });
-            } else {
+        // The graphical path keeps the original camp order. Headless checks inbound
+        // handoffs before it claims any priority off or camp on the old stream.
+        if headless.is_none() {
+            if let Some(owner) = drain_camp(&action_loop, s, &mut gs, &camp, &camp_until) {
+                camp_command_id = owner;
+            }
+            if camp_expired(*camp_until.lock().unwrap(), Instant::now()) {
                 shutdown.store(true, Ordering::Relaxed);
             }
         }
@@ -996,6 +988,24 @@ async fn gameplay_loop(
                 tracing::debug!("EQ: liveness probe — sent self-consider (#371)");
             }
         }
+
+        let priority_attack = if let Some(host) = headless {
+            let (priority, camp_change) =
+                drain_priority_and_camp(&mut action_loop, s, &mut gs, &camp, &camp_until);
+            if let Some(owner) = camp_change {
+                camp_command_id = owner;
+            }
+            let now = Instant::now();
+            if camp_expired(*camp_until.lock().unwrap(), now) {
+                tracing::info!("EQ: camp complete — disconnecting cleanly (no linkdead)");
+                host.begin_logout(LogoutStart {
+                    initiator: LogoutInitiator::Camp, at: now, command_id: camp_command_id.take(),
+                });
+            }
+            priority
+        } else {
+            false
+        };
 
         // Respawn drive (#284): we no longer auto-respawn. While dead, we recover ONLY once the
         // agent asks via POST /v1/lifecycle/respawn (which sets `respawn`). Then reply to the held
@@ -3596,7 +3606,10 @@ mod shutdown_completion_tests {
         use eqoxide_command::EXPLICIT_OFFS_PER_DRAIN;
 
         let health = eqoxide_ipc::NetHealthShared::default();
-        let (stream, _rx, _peer, _) = crate::transport::test_stream_with_peer(health.clone()).await;
+        let trace = crate::packet_telemetry::SessionTrace::new(Instant::now());
+        let (stream, _rx, _peer, _) = crate::transport::with_packet_trace(
+            trace.clone(), crate::transport::test_stream_with_peer(health.clone()),
+        ).await;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         tx.send(AppPacket { opcode, payload, trace_n: None }).unwrap();
 
@@ -3623,11 +3636,14 @@ mod shutdown_completion_tests {
         assert_eq!(end, GameplayEnd::SessionLost(SessionLoss::ZoneEntry));
         assert_eq!(snapshot.load().zone_epoch, 7, "the handoff failed before advancing the epoch");
 
-        let last = format!("off-{EXPLICIT_OFFS_PER_DRAIN}");
         let outcomes = command.take_attack_off_settlements(eqoxide_command::Abandon::None);
-        assert_eq!(outcomes.last().unwrap().command.as_ref(), last);
-        assert_eq!(outcomes.last().unwrap().outcome, eqoxide_ipc::AttackOffOutcome::ZoneEnded,
-            "old zone tail remained queued for opcode {opcode:#x}");
+        assert_eq!(outcomes.len(), EXPLICIT_OFFS_PER_DRAIN + 1);
+        for (n, off) in outcomes.into_iter().enumerate() {
+            assert_eq!(off.command.as_ref(), format!("off-{n}"));
+            assert_eq!(off.outcome, eqoxide_ipc::AttackOffOutcome::ZoneEnded, "handoff {opcode:#x}");
+        }
+        let attack = crate::packet_telemetry::opcode_name(OP_AUTO_ATTACK);
+        assert!(trace.page(0, 20, Some(attack), None).packets.is_empty());
     }
 
     #[tokio::test]

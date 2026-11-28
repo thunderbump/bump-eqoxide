@@ -34,6 +34,26 @@ impl CommandState {
         }
     }
 
+    /// A tagged local toggle can cancel a camp start before the network takes the mailbox.
+    pub fn cancel_queued_camp(
+        &self,
+        toggle: &crate::ClaimSlot,
+        epoch: u64,
+        now: std::time::Instant,
+    ) -> Result<Option<Arc<str>>, &'static str> {
+        let mut slot = self.lifecycle.camp.lock().unwrap();
+        if *slot != Some(CampCmd::StartInZone(epoch)) {
+            return Ok(None);
+        }
+        let key = Arc::as_ptr(&self.lifecycle.camp) as usize;
+        let Some(original) = self.actions.unclaimed_command(key) else { return Ok(None); };
+        toggle.try_claim(epoch, now)?;
+        self.actions.replace_with_reason(key, None, "cancelled");
+        *slot = None;
+        toggle.finish();
+        Ok(Some(original))
+    }
+
     pub fn drain_camp_with_command(
         &self,
         camp: &CampReq,

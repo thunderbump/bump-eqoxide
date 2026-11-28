@@ -41,6 +41,7 @@ pub enum AttackStart {
 #[derive(Debug)]
 pub struct AttackDrain {
     pub on: bool,
+    pub implicit_off: bool,
     /// Attribution for an implicit off, or for an on.
     pub command: Option<std::sync::Arc<str>>,
     /// Explicit offs, in request order. Non-empty only when `on` is false.
@@ -100,12 +101,12 @@ impl CommandState {
     /// network owner sends it only while attack is on; with attack off it is drained and nothing
     /// goes on the wire. An overwritten attack must never lend its ID to the off packet.
     ///
-    /// Over a queued off it changes no payload. With an explicit off queued it does nothing: that
-    /// off goes out and owns its packet. Over an implicit off, a command ID (`sit`, `camp`) takes
-    /// the packet's attribution, and no ID (a halt) never erases one.
+    /// An explicit off satisfies this safety stop if it sends. Otherwise the drain still owes
+    /// the implicit stop. A tagged safety stop owns its packet when no explicit off is queued.
     pub fn overwrite_attack_off(&self, command: Option<&str>) {
         let key = std::sync::Arc::as_ptr(&self.combat.attack) as usize;
         let mut slot = self.combat.attack.lock().unwrap();
+        *self.combat.attack_off_implicit.lock().unwrap() = true;
         if *slot == Some(false) {
             if command.is_some() && self.combat.attack_off_explicit.lock().unwrap().is_empty() {
                 self.actions.set_packet_command(key, command);
@@ -270,12 +271,13 @@ impl CommandState {
             return None;
         }
         let on = slot.take()?;
+        let implicit_off = std::mem::take(&mut *self.combat.attack_off_implicit.lock().unwrap());
         let mut explicit = std::mem::take(&mut *self.combat.attack_off_explicit.lock().unwrap());
+        let had_explicit = !explicit.is_empty();
         if let Some(current) = zone_epoch {
             let stale = drain_stale(&mut explicit, current);
             self.settle_attack_offs(stale, AttackOffOutcome::ZoneEnded);
         }
-        let had_explicit = !explicit.is_empty();
         // A burst of explicit offs goes out a few per network tick, so the transport processes
         // acknowledgements between them; the rest stay queued with the off still in the slot.
         let capped = explicit.len() > EXPLICIT_OFFS_PER_DRAIN;
@@ -295,12 +297,14 @@ impl CommandState {
             });
         }
         if capped {
-            *self.combat.attack_wire.lock().unwrap() = Default::default();
-            return Some(AttackDrain { on, command: None, explicit });
+            if implicit_off || !explicit.is_empty() {
+                *self.combat.attack_wire.lock().unwrap() = Default::default();
+            }
+            return Some(AttackDrain { on, implicit_off, command: None, explicit });
         }
         // A stale zone fence belongs to the request that set it; explicit offs carry their own zone
-        // and are sent regardless. If every explicit claim failed, the remaining off is an
-        // untagged safety stop. It must not inherit an ID from the rejected batch.
+        // and are sent regardless. Any independent safety stop left by an entirely refused
+        // batch is untagged.
         let command = match self.actions.drain(std::sync::Arc::as_ptr(&self.combat.attack) as usize) {
             Ok(command) => command.filter(|_| !had_explicit || !explicit.is_empty()),
             Err(_) if !explicit.is_empty() => None,
@@ -309,10 +313,10 @@ impl CommandState {
         // Whatever the network owner then sends, this request decides the state: an on turns
         // attack on, owned by its command; any off leaves it off.
         let mut wire = self.combat.attack_wire.lock().unwrap();
-        if !on || !wire.on {
+        if (!on && (implicit_off || !explicit.is_empty())) || (on && !wire.on) {
             *wire = eqoxide_ipc::AttackWire { on, origin: command.clone().filter(|_| on) };
         }
-        Some(AttackDrain { on, command, explicit })
+        Some(AttackDrain { on, implicit_off, command, explicit })
     }
 
     pub fn complete_attack_off(&self, off: &ExplicitAttackOff) {

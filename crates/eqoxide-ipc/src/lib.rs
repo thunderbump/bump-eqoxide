@@ -2088,6 +2088,8 @@ pub enum AttackOffOutcome {
 #[derive(Clone, Default)]
 pub struct CombatSlots {
     pub attack:   AttackReq,
+    /// Independent safety off merged into the slot. Access under the attack lock.
+    pub attack_off_implicit: Arc<Mutex<bool>>,
     /// Explicit offs (`attack_off`, v1 `DELETE /v1/combat/attack`, a UI toggle) waiting for the
     /// network owner, one per request, written under the `attack` lock while it holds an off. The
     /// drain sends one `OP_AutoAttack 0` per entry still in its zone, even when it believes attack

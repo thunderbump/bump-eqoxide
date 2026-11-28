@@ -1829,3 +1829,73 @@ async fn network_death_stops_loot_takes_but_sends_the_cleanup_close() {
         .map(|row| row["opcode"].as_u64().unwrap() as u16).collect();
     assert_eq!(rows, [OP_LOOT_REQUEST, OP_MONEY_ON_CORPSE, OP_END_LOOT_REQUEST]);
 }
+
+#[tokio::test]
+async fn review2_timed_out_off_does_not_send_until_lease_expiry() {
+    let mut session = Session::new().await;
+    session.dispatch("attack", json!({"kind":"attack","lease_ms":5000})).await;
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    let deadline = session.host.attack_until.unwrap();
+
+    session.dispatch("off", json!({"kind":"attack_off"})).await;
+    session.host.control.poll_claims(Instant::now() + Duration::from_secs(2));
+    session.drain();
+    session.assert_outcome("off", Status::Refused, "dispatch_timeout");
+    assert!(session.gs.auto_attack);
+    assert_eq!(
+        session.host.command.start_or_renew_attack(false),
+        eqoxide_command::AttackStart::Renewed(Some("attack".into())),
+    );
+    session.assert_packets("off", &[]).await;
+    assert_eq!(attack_rows(&session.packets("raw=1").await).len(), 1);
+
+    session.host.step(&session.gs, Some(&floor()), true, deadline, 0.02);
+    session.drain();
+    session.drain();
+    assert!(!session.gs.auto_attack);
+    let packets = session.packets("raw=1").await;
+    let rows = attack_rows(&packets);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["payload_hex"], "00000000");
+    assert!(rows[1]["command_id"].is_null());
+}
+
+#[tokio::test]
+async fn network_death_cancels_claimed_loot_before_its_open() {
+    let mut session = loot_session().await;
+    let mut loot = LootFixture::default();
+    session.dispatch("loot", json!({"kind":"loot","entity_id":9})).await;
+    session.drain();
+    assert_eq!(session.gs.pending_loot.len(), 1);
+    session.gs.loot_queued_at = Some(Instant::now() - Duration::from_secs(1));
+
+    session.gs.player_dead = true;
+    loot.tick(&mut session.stream, &mut session.gs);
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("loot", Status::Unknown, "dead");
+    assert!(session.gs.pending_loot.is_empty());
+    session.assert_packets("loot", &[]).await;
+
+    session.gs.player_dead = false;
+    loot.tick(&mut session.stream, &mut session.gs);
+    session.assert_packets("loot", &[]).await;
+}
+
+#[tokio::test]
+async fn camp_toggle_cancels_a_queued_start_without_sending() {
+    let mut session = Session::new().await;
+    session.dispatch("camp", json!({"kind":"camp"})).await;
+    session.assert_accepted("camp");
+
+    session.dispatch("toggle", json!({"kind":"say","text":"/camp"})).await;
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("camp", Status::Refused, "cancelled");
+    let toggle = session.host.control.command("toggle").unwrap();
+    assert_eq!(toggle.status, Status::AppliedLocal);
+    assert_eq!(toggle.evidence, Some(json!({"kind":"camp_cancelled","cancels":"camp","packets":[]})));
+    assert!(session.lifecycle.camp_until.lock().unwrap().is_none());
+    session.assert_packets("camp", &[]).await;
+    session.assert_packets("toggle", &[]).await;
+}
