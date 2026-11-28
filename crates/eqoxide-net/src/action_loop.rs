@@ -1176,6 +1176,7 @@ impl ActionLoop {
     /// the departed zone's hold on its very next tick. This is a read-only borrow — the handshake
     /// has no business driving the loop, it just needs the shared slots.
     pub fn controller_slots(&self) -> &eqoxide_ipc::ControllerSlots { &self.controller }
+    pub fn command_state(&self) -> &eqoxide_command::CommandState { &self.command }
 
     /// The shared world index, for the zone-entry handshake to CLEAR (#1010). Same shape as
     /// [`Self::controller_slots`] — a read-only borrow of the slots, not the loop.
