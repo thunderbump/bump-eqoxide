@@ -78,6 +78,8 @@
 //!    `#[allow(dead_code)]`. (`combat.rs` is the reference for the METHOD shape; note combat also
 //!    already removed its field — that is the eventual end state, NOT what a Wave-2 domain does.)
 
+mod claim;
+pub use claim::{ClaimSlot, ClaimState, DISPATCH_TIMEOUT};
 mod actions;
 // `Action` is public because `refuse_drained`'s callers live in eqoxide-net — see `actions.rs`.
 pub use actions::{Action, ActionTracker, ActionContext, ActionRecord};

@@ -86,7 +86,7 @@ impl CommandState {
     ) -> Option<TracedRequest<(u32, u32, oneshot::Sender<CommandResult<BuyOk>>)>> {
         match self.dequeue_checked_with_command(&self.merchant.buy_await) {
             Ok(value)=>value,
-            Err((_,_,tx))=>{let _=tx.send(CommandResult::Refused("stale_zone_epoch_before_dispatch".into()));None}
+            Err(((_,_,tx),reason))=>{let _=tx.send(CommandResult::Refused(reason.into()));None}
         }
     }
 
@@ -120,7 +120,7 @@ impl CommandState {
     ) -> Option<TracedRequest<(u32, oneshot::Sender<CommandResult<OpenOk>>)>> {
         match self.dequeue_checked_with_command(&self.merchant.open_await) {
             Ok(value)=>value,
-            Err((_,tx))=>{let _=tx.send(CommandResult::Refused("stale_zone_epoch_before_dispatch".into()));None}
+            Err(((_,tx),reason))=>{let _=tx.send(CommandResult::Refused(reason.into()));None}
         }
     }
 }

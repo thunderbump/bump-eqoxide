@@ -34,6 +34,7 @@ pub enum AttackStart {
     MailboxBusy,
     NoTarget,
     Queued,
+    ClaimRefused(&'static str),
 }
 
 /// One drained attack request; see [`CommandState::take_attack_request`].
@@ -73,17 +74,25 @@ impl CommandState {
             (Some(true), false) => {
                 // An off replaces a queued on, which is never sent.
                 self.actions.replace_with_safety(key, None);
-                self.combat.attack_off_explicit.lock().unwrap().push(ExplicitAttackOff::default());
+                self.combat.attack_off_explicit.lock().unwrap().push(ExplicitAttackOff {
+                    action_id: self.actions.accept_entry(),
+                    ..ExplicitAttackOff::default()
+                });
                 *slot = Some(false);
             }
             (Some(false), false) | (None, false) => {
-                self.combat.attack_off_explicit.lock().unwrap().push(ExplicitAttackOff::default());
+                self.combat.attack_off_explicit.lock().unwrap().push(ExplicitAttackOff {
+                    action_id: self.actions.accept_entry(),
+                    ..ExplicitAttackOff::default()
+                });
                 *slot = Some(false);
             }
             (None, true) => *slot = Some(true),
             (Some(_), _) => return false,
         }
-        self.actions.accept(key, false, Action::CombatAttack);
+        if on {
+            self.actions.accept(key, false, Action::CombatAttack);
+        }
         true
     }
 
@@ -114,14 +123,34 @@ impl CommandState {
     pub fn force_attack_off(&self, command: Option<&str>, zone_epoch: Option<u64>) {
         let key = std::sync::Arc::as_ptr(&self.combat.attack) as usize;
         let mut slot = self.combat.attack.lock().unwrap();
+        let explicit = ExplicitAttackOff {
+            command: command.map(std::sync::Arc::from),
+            zone_epoch,
+            action_id: self.actions.accept_entry(),
+        };
+        if zone_epoch.is_some_and(|epoch| self.actions.zone_departed(epoch)) {
+            self.settle_attack_offs(vec![explicit], AttackOffOutcome::ZoneEnded);
+            return;
+        }
         if *slot != Some(false) {
             *slot = Some(false);
             self.actions.replace_with_safety(key, None);
         }
-        self.combat.attack_off_explicit.lock().unwrap().push(ExplicitAttackOff {
-            command: command.map(std::sync::Arc::from),
-            zone_epoch,
-        });
+        self.combat.attack_off_explicit.lock().unwrap().push(explicit);
+    }
+
+    /// The stream is retiring now, even if the next zone never completes its handshake.
+    pub fn depart_attack_zone(&self, epoch: u64) {
+        let _slot = self.combat.attack.lock().unwrap();
+        self.actions.set_departed_zone(epoch);
+        let stale = {
+            let mut queued = self.combat.attack_off_explicit.lock().unwrap();
+            let (stale, keep) = std::mem::take(&mut *queued).into_iter()
+                .partition(|off| off.zone_epoch == Some(epoch));
+            *queued = keep;
+            stale
+        };
+        self.settle_attack_offs(stale, AttackOffOutcome::ZoneEnded);
     }
 
     /// A headless `attack`, decided in one step under the attack slot's lock (design A2.4):
@@ -142,7 +171,10 @@ impl CommandState {
         {
             let wire = self.combat.attack_wire.lock().unwrap();
             if slot.is_none() && wire.on {
-                return AttackStart::Renewed(wire.origin.clone());
+                return match self.actions.claim_current() {
+                    Ok(()) => AttackStart::Renewed(wire.origin.clone()),
+                    Err(reason) => AttackStart::ClaimRefused(reason),
+                };
             }
         }
         if slot.is_some() {
@@ -221,37 +253,77 @@ impl CommandState {
     /// `zone_epoch`, an explicit off accepted in another zone is not returned: it is settled as
     /// not sent, under the same lock, so the host can publish its receipt.
     pub fn take_attack_request(&self, zone_epoch: Option<u64>) -> Option<AttackDrain> {
+        self.take_attack_matching(zone_epoch, false)
+    }
+
+    pub fn has_priority_attack_request(&self) -> bool {
+        self.combat.attack_off_explicit.lock().unwrap().iter().any(|off| off.command.is_some())
+    }
+
+    pub fn take_priority_attack_request(&self, zone_epoch: u64) -> Option<AttackDrain> {
+        self.take_attack_matching(Some(zone_epoch), true)
+    }
+
+    fn take_attack_matching(&self, zone_epoch: Option<u64>, priority_only: bool) -> Option<AttackDrain> {
         let mut slot = self.combat.attack.lock().unwrap();
+        if priority_only && !self.combat.attack_off_explicit.lock().unwrap().iter().any(|off| off.command.is_some()) {
+            return None;
+        }
         let on = slot.take()?;
         let mut explicit = std::mem::take(&mut *self.combat.attack_off_explicit.lock().unwrap());
         if let Some(current) = zone_epoch {
             let stale = drain_stale(&mut explicit, current);
             self.settle_attack_offs(stale, AttackOffOutcome::ZoneEnded);
         }
+        let had_explicit = !explicit.is_empty();
         // A burst of explicit offs goes out a few per network tick, so the transport processes
         // acknowledgements between them; the rest stay queued with the off still in the slot.
-        if explicit.len() > EXPLICIT_OFFS_PER_DRAIN {
+        let capped = explicit.len() > EXPLICIT_OFFS_PER_DRAIN;
+        if capped {
             let rest = explicit.split_off(EXPLICIT_OFFS_PER_DRAIN);
             *self.combat.attack_off_explicit.lock().unwrap() = rest;
             *slot = Some(on);
-            // The tracker is drained only with the last batch: a v1 request's entry may be in the
-            // remainder, and it must not report processed before its packet goes out.
+        }
+        if let Some(epoch) = zone_epoch {
+            explicit.retain(|off| {
+                let Some(id) = off.action_id else { return true; };
+                if let Err(reason) = self.actions.claim_entry(id, epoch, off.command.is_some()) {
+                    self.actions.finish(id, "refused", reason);
+                    return false;
+                }
+                true
+            });
+        }
+        if had_explicit && explicit.is_empty() {
+            return None;
+        }
+        if capped {
+            *self.combat.attack_wire.lock().unwrap() = Default::default();
             return Some(AttackDrain { on, command: None, explicit });
         }
         // A stale zone fence belongs to the request that set it; explicit offs carry their own zone
         // and are sent regardless.
         let command = match self.actions.drain(std::sync::Arc::as_ptr(&self.combat.attack) as usize) {
             Ok(command) => command,
-            Err(()) if !explicit.is_empty() => None,
-            Err(()) => return None,
+            Err(_) if !explicit.is_empty() => None,
+            Err(_) => return None,
         };
         // Whatever the network owner then sends, this request decides the state: an on turns
         // attack on, owned by its command; any off leaves it off.
-        *self.combat.attack_wire.lock().unwrap() = eqoxide_ipc::AttackWire {
-            on,
-            origin: if on { command.clone() } else { None },
-        };
+        let mut wire = self.combat.attack_wire.lock().unwrap();
+        if !on || !wire.on {
+            *wire = eqoxide_ipc::AttackWire { on, origin: command.clone().filter(|_| on) };
+        }
         Some(AttackDrain { on, command, explicit })
+    }
+
+    pub fn complete_attack_off(&self, off: &ExplicitAttackOff) {
+        if let Some(id) = off.action_id {
+            self.actions.finish(id, "unconfirmed", "no_server_receipt_in_protocol");
+        }
+        if let Some(command) = &off.command {
+            self.attack_off_sent(command);
+        }
     }
 
     /// Record that the network owner put this explicit off on the wire.
@@ -284,6 +356,15 @@ impl CommandState {
     }
 
     fn settle_attack_offs(&self, offs: Vec<ExplicitAttackOff>, outcome: AttackOffOutcome) {
+        for off in &offs {
+            if let Some(id) = off.action_id {
+                let reason = match outcome {
+                    AttackOffOutcome::ZoneEnded => "stale_zone_epoch_before_dispatch",
+                    _ => "not_ready",
+                };
+                self.actions.cancel_entry(id, reason);
+            }
+        }
         let mut settled = self.combat.attack_off_settled.lock().unwrap();
         settled.extend(offs.into_iter().filter_map(|off| off.command).map(|command| AttackOffSettled { command, outcome }));
     }
@@ -314,6 +395,25 @@ impl CommandState {
     /// Drain a pending pet command byte.
     pub fn take_pet_command(&self) -> Option<u8> {
         self.dequeue(&self.combat.pet_cmd)
+    }
+}
+
+#[cfg(test)]
+mod attack_batch_tests {
+    use super::*;
+
+    #[test]
+    fn attack_wire_is_off_as_soon_as_the_first_off_batch_drains() {
+        let command = CommandState::default();
+        assert!(command.request_attack(true));
+        assert!(command.take_attack_request(Some(0)).unwrap().on);
+        for _ in 0..=EXPLICIT_OFFS_PER_DRAIN {
+            assert!(command.request_attack(false));
+        }
+        let batch = command.take_attack_request(Some(0)).unwrap();
+        assert_eq!(batch.explicit.len(), EXPLICIT_OFFS_PER_DRAIN);
+        assert!(!command.combat.attack_wire.lock().unwrap().on);
+        assert_eq!(command.start_or_renew_attack(true), AttackStart::MailboxBusy);
     }
 }
 

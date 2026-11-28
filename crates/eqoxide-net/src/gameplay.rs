@@ -250,8 +250,12 @@ pub(crate) fn drain_camp(
     camp: &eqoxide_ipc::CampReq,
     camp_until: &eqoxide_ipc::CampUntil,
 ) -> Option<Option<Arc<str>>> {
+    let actions = action_loop.command_actions();
+    actions.set_zone_epoch(gs.zone_epoch);
+    s.bind_command_actions(actions.clone());
     let mut change = None;
     action_loop.drain_camp_request(camp, |cmd, command_id| {
+        let explicit_start = matches!(cmd, eqoxide_ipc::CampCmd::StartInZone(_));
         let Some(cmd) = cmd.for_epoch(gs.zone_epoch) else { return; };
         let now = std::time::Instant::now();
         let current = *camp_until.lock().unwrap();
@@ -260,6 +264,9 @@ pub(crate) fn drain_camp(
         use crate::protocol::build_spawn_appearance_packet;
         match action {
             CampAction::Started => {
+                if let Some(command) = command_id.as_deref().filter(|_| explicit_start) {
+                    action_loop.start_camp_safety(command);
+                }
                 s.send_app_packet_with_command(OP_CAMP, &[], command_id.as_ref());
                 // Sit, like the real client — camping is a seated action and standing cancels it.
                 s.send_app_packet_with_command(OP_SPAWN_APPEARANCE,
@@ -268,6 +275,7 @@ pub(crate) fn drain_camp(
                 gs.sitting = true;
                 gs.log_msg("system", "Camping to desktop...");
                 tracing::info!("EQ: camp started — clean shutdown in {}s", CAMP_DURATION.as_secs());
+                actions.camp_started(command_id.clone());
                 change = Some(command_id);
             }
             CampAction::Cancelled => {
@@ -278,6 +286,7 @@ pub(crate) fn drain_camp(
                 gs.sitting = false;
                 gs.log_msg("system", "Camp cancelled.");
                 tracing::info!("EQ: camp cancelled");
+                actions.camp_cancelled(command_id.as_deref());
                 change = Some(None);
             }
             CampAction::NoOp => {}
@@ -286,12 +295,35 @@ pub(crate) fn drain_camp(
     change
 }
 
+pub(crate) fn apply_gameplay_packet(s: &EqStream, gs: &mut GameState, packet: &AppPacket) {
+    let loot_response = (packet.opcode == OP_MONEY_ON_CORPSE && !gs.loot_confirmed)
+        .then(|| gs.loot_command_id.clone()).flatten();
+    apply_packet(gs, packet);
+    if let Some(owner) = loot_response {
+        if gs.loot_confirmed || !gs.loot_session_active {
+            s.own_inbound(Some(&owner), packet.trace_n);
+        }
+    }
+}
+
 pub(crate) fn drain_loot_packets(
     corpse_loot: &mut crate::corpse_loot::CorpseLoot,
     s: &mut EqStream,
     gs: &mut GameState,
 ) {
-    if let Some(request) = corpse_loot.next_request(gs, std::time::Instant::now()) {
+    gs.pending_loot.retain(|request| !s.loot_fenced(request.command_id.as_ref()));
+    let fenced = s.loot_fenced(gs.loot_command_id.as_ref());
+    if fenced && gs.loot_end_requested_at.is_none() && gs.loot_defensive_close_at.is_none() {
+        if let Some(corpse_id) = gs.loot_current_corpse {
+            s.send_app_packet_with_command(OP_END_LOOT_REQUEST, &corpse_id.to_le_bytes(), gs.loot_command_id.as_ref());
+            if gs.loot_confirmed {
+                gs.loot_end_requested_at = Some(std::time::Instant::now());
+            } else {
+                apply_loot_open_timeout(gs, corpse_id);
+            }
+        }
+    }
+    if let Some(request) = (!fenced).then(|| corpse_loot.next_request(gs, std::time::Instant::now())).flatten() {
         s.send_app_packet_with_command(OP_LOOT_ITEM, &request, gs.loot_command_id.as_ref());
     }
 
@@ -315,6 +347,7 @@ pub(crate) fn drain_loot_packets(
             let request = gs.pending_loot.pop_front().expect("Open selects the front corpse");
             debug_assert_eq!(request.corpse_id, corpse_id);
             gs.loot_command_id = request.command_id;
+            s.open_loot_execution(gs.loot_command_id.as_ref());
             s.send_app_packet_with_command(OP_LOOT_REQUEST, &corpse_id.to_le_bytes(), gs.loot_command_id.as_ref());
             gs.loot_session_active = true;
             gs.loot_confirmed = false;
@@ -539,7 +572,7 @@ async fn gameplay_loop(
                     continue;
                 }
             }
-            apply_packet(&mut gs, &packet);
+            apply_gameplay_packet(s, &mut gs, &packet);
             corpse_loot.observe(&mut gs, &packet, std::time::Instant::now());
             record_app_packet(&mut net_health.lock().unwrap(), std::time::Instant::now());
             action_loop.sync_entities(&gs);
@@ -569,14 +602,8 @@ async fn gameplay_loop(
             // parked and resolves to `Unconfirmed` via the HTTP timeout (the honesty invariant). Both
             // fulfils are non-blocking sends; the net tick never `.await`s. See `command_state::result`.
             match packet.opcode {
-                OP_SHOP_PLAYER_BUY  => action_loop.fulfill_buy_ok(&gs, &packet.payload),
-                OP_SHOP_END_CONFIRM => action_loop.fulfill_buy_refused(),
-                // eqoxide#479: resolve an awaited merchant open on its OP_ShopRequest echo. Both a
-                // confirmed open (command=1) and a real refusal (command=0) share this one opcode —
-                // `fulfill_open` reads the echoed `command` field to tell them apart. A non-merchant
-                // / out-of-range target sends NO echo at all, so that case never reaches here — it
-                // resolves via the HTTP timeout instead (the honesty invariant).
-                OP_SHOP_REQUEST     => action_loop.fulfill_open(&packet.payload),
+                OP_SHOP_PLAYER_BUY | OP_SHOP_END_CONFIRM | OP_SHOP_REQUEST =>
+                    action_loop.observe_shop_packet(s, &gs, &packet),
                 // A3 Migration 2 (#448); verify-transfer (#486): OP_FinishTrade ends the trade SESSION
                 // — it does NOT prove the NPC accepted the item (a rejected / out-of-range turn-in fires
                 // it too, then RETURNS the item). So we only NOTE the finish here (applied above with the
@@ -791,6 +818,9 @@ async fn gameplay_loop(
         drain_loot_packets(&mut corpse_loot, s, &mut gs);
 
         if world_reconnect_needed {
+            if headless.is_some() {
+                action_loop.command_state().depart_attack_zone(gs.zone_epoch);
+            }
             tracing::info!("EQ: zone change approved — reconnecting to world for zone handoff");
             let reconnect = reconnect_via_world(
                 stream, net_rx, &mut gs, &char_name, &world_creds, &net_health,
@@ -842,6 +872,9 @@ async fn gameplay_loop(
         }
 
         if let Some((zone_ip, zone_port)) = zone_redirect {
+            if headless.is_some() {
+                action_loop.command_state().depart_attack_zone(gs.zone_epoch);
+            }
             tracing::info!("EQ: zone transition → {}:{}", zone_ip, zone_port);
             let (new_tx, new_rx) = tokio::sync::mpsc::unbounded_channel::<AppPacket>();
             // Drop old connections (Option::take returns the value, dropping it).
@@ -975,6 +1008,7 @@ async fn gameplay_loop(
         action_loop.fulfill_cast(&gs);
 
         action_loop.tick(s, &mut gs);
+        if gs.loot_command_id.is_none() { s.open_loot_execution(None); }
 
         publish_snapshot(&gs, &game_state_snapshot, &net_health);
 
@@ -2156,7 +2190,7 @@ mod zone_entry_handshake_publish_tests {
             ).await;
         });
 
-        tx.send(AppPacket { opcode: OP_NEW_ZONE, payload: new_zone_payload("newzone") }).unwrap();
+        tx.send(AppPacket { trace_n: None, opcode: OP_NEW_ZONE, payload: new_zone_payload("newzone") }).unwrap();
 
         // Give the 10ms-cadence drain loop a handful of ticks to pick up the packet and publish —
         // well short of the 30s handshake deadline, which is never reached (OP_WEATHER/
@@ -2538,7 +2572,7 @@ mod zone_entry_handshake_publish_tests {
         rec[..4].copy_from_slice(b"HHD1"); // name @0
         rec[60] = 7;                        // door_id @60
         rec[61] = 58;                       // opentype @61
-        tx.send(AppPacket { opcode: OP_SPAWN_DOOR, payload: rec.to_vec() }).unwrap();
+        tx.send(AppPacket { trace_n: None, opcode: OP_SPAWN_DOOR, payload: rec.to_vec() }).unwrap();
 
         // Give the 10ms-cadence drain loop a handful of ticks to pick up the packet and publish —
         // well short of the 30s handshake deadline, which is never reached.
@@ -2695,7 +2729,7 @@ mod zone_entry_handshake_publish_tests {
         rec_a[..4].copy_from_slice(b"HHD1");
         rec_a[60] = 7;
         rec_a[61] = 58;
-        tx.send(AppPacket { opcode: OP_SPAWN_DOOR, payload: rec_a.to_vec() }).unwrap();
+        tx.send(AppPacket { trace_n: None, opcode: OP_SPAWN_DOOR, payload: rec_a.to_vec() }).unwrap();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
@@ -2708,7 +2742,7 @@ mod zone_entry_handshake_publish_tests {
         rec_b[..4].copy_from_slice(b"HHD2");
         rec_b[60] = 9; // a DIFFERENT door_id from the first
         rec_b[61] = 58;
-        tx.send(AppPacket { opcode: OP_SPAWN_DOOR, payload: rec_b.to_vec() }).unwrap();
+        tx.send(AppPacket { trace_n: None, opcode: OP_SPAWN_DOOR, payload: rec_b.to_vec() }).unwrap();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
@@ -2790,7 +2824,7 @@ mod zone_entry_handshake_publish_tests {
         rec[..4].copy_from_slice(b"HHD1");
         rec[60] = 7;
         rec[61] = 58;
-        tx.send(AppPacket { opcode: OP_SPAWN_DOOR, payload: rec.to_vec() }).unwrap();
+        tx.send(AppPacket { trace_n: None, opcode: OP_SPAWN_DOOR, payload: rec.to_vec() }).unwrap();
 
         // PIN THE PREMISE: prove the door was actually published mid-handshake, before letting the
         // handshake run on to its own timeout below. Without this poll, a build that never published

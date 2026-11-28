@@ -299,6 +299,7 @@ fn mem_key(slot: u32, action: MemorizeAction) -> u64 {
 /// never resolved (`SHOP_PENDING_REAP`) so a later buy isn't stranded behind it. For why the
 /// `Sender` is parked here and not in `GameState`, see [`GiveState`].
 struct PendingBuy {
+    command: Option<std::sync::Arc<str>>,
     tx:          tokio::sync::oneshot::Sender<eqoxide_command::CommandResult<eqoxide_command::BuyOk>>,
     merchant_id: u32,
     slot:        u32,
@@ -315,6 +316,7 @@ struct PendingBuy {
 /// without the reap it would strand this `Sender` and 409-block every later open until a zone
 /// change. For why the `Sender` is parked here and not in `GameState`, see [`GiveState`].
 struct PendingOpen {
+    command: Option<std::sync::Arc<str>>,
     tx:          tokio::sync::oneshot::Sender<eqoxide_command::CommandResult<eqoxide_command::OpenOk>>,
     merchant_id: u32,
     /// Park time — drives the #492 `reap_expired_pending` sweep (`SHOP_PENDING_REAP`).
@@ -883,6 +885,10 @@ impl ActionLoop {
     /// `oneshot` send is non-blocking and never `.await`s, so a net tick is never stalled on an HTTP
     /// caller, and `let _ =` swallows the dropped-receiver case (HTTP already timed out).
     pub fn fulfill_buy_ok(&mut self, gs: &GameState, payload: &[u8]) {
+        self.fulfill_buy_ok_with_trace(gs, payload, None);
+    }
+
+    fn fulfill_buy_ok_with_trace(&mut self, gs: &GameState, payload: &[u8], trace: Option<(&EqStream, u64)>) {
         if payload.len() < 32 { return; }
         let echo_merchant = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
         let echo_slot     = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
@@ -900,6 +906,7 @@ impl ActionLoop {
             .is_some_and(|pb| pb.merchant_id == echo_merchant && pb.slot == echo_slot);
         if !correlates { return; }
         let pb = self.pending_buy.take().unwrap();
+        if let Some((stream, n)) = trace { stream.own_inbound(pb.command.as_ref(), Some(n)); }
         let item_name = gs.merchant_items.iter()
             .find(|m| m.merchant_slot == echo_slot)
             .map(|m| m.name.clone())
@@ -914,7 +921,12 @@ impl ActionLoop {
     /// (see `packet_handler::apply_shop_end_confirm`), so a refusal while a buy is parked resolves
     /// THAT buy as `Refused`. No-op when nothing is parked.
     pub fn fulfill_buy_refused(&mut self) {
+        self.fulfill_buy_refused_with_trace(None);
+    }
+
+    fn fulfill_buy_refused_with_trace(&mut self, trace: Option<(&EqStream, u64)>) {
         if let Some(pb) = self.pending_buy.take() {
+            if let Some((stream, n)) = trace { stream.own_inbound(pb.command.as_ref(), Some(n)); }
             let _ = pb.tx.send(eqoxide_command::CommandResult::Refused("merchant refused".into()));
         }
     }
@@ -951,6 +963,10 @@ impl ActionLoop {
     /// No-op when nothing is parked or the echo doesn't correlate — leaving an unrelated open still
     /// parked.
     pub fn fulfill_open(&mut self, payload: &[u8]) {
+        self.fulfill_open_with_trace(payload, None);
+    }
+
+    fn fulfill_open_with_trace(&mut self, payload: &[u8], trace: Option<(&EqStream, u64)>) {
         if payload.len() < 12 { return; }
         let echo_npc = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
         let command  = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
@@ -964,6 +980,7 @@ impl ActionLoop {
         let correlates = self.pending_open.as_ref().is_some_and(|po| po.merchant_id == echo_npc);
         if !correlates { return; }
         let po = self.pending_open.take().unwrap();
+        if let Some((stream, n)) = trace { stream.own_inbound(po.command.as_ref(), Some(n)); }
         if command == 1 {
             let _ = po.tx.send(eqoxide_command::CommandResult::Resolved(
                 eqoxide_command::OpenOk { merchant_id: echo_npc },
@@ -973,6 +990,16 @@ impl ActionLoop {
                 "merchant refused to open the window (faction, engaged, feigned/invisible, \
                  charmed, or busy)".into(),
             ));
+        }
+    }
+
+    pub(crate) fn observe_shop_packet(&mut self, stream: &EqStream, gs: &GameState, packet: &crate::AppPacket) {
+        let trace = packet.trace_n.map(|n| (stream, n));
+        match packet.opcode {
+            OP_SHOP_PLAYER_BUY => self.fulfill_buy_ok_with_trace(gs, &packet.payload, trace),
+            OP_SHOP_END_CONFIRM => self.fulfill_buy_refused_with_trace(trace),
+            OP_SHOP_REQUEST => self.fulfill_open_with_trace(&packet.payload, trace),
+            _ => {}
         }
     }
 
@@ -1278,6 +1305,14 @@ impl ActionLoop {
     /// (`sync_doors` from `run_gameplay_phase`, and `run_zone_entry_handshake`) that go through here.
     pub fn doors_shared(&self) -> &eqoxide_ipc::DoorsShared { &self.interact.doors_shared }
 
+    pub(crate) fn command_actions(&self) -> eqoxide_command::ActionTracker {
+        self.command.actions()
+    }
+
+    pub(crate) fn start_camp_safety(&self, id: &str) {
+        self.command.overwrite_attack_off(Some(id));
+    }
+
     pub(crate) fn drain_camp_request(
         &self,
         camp: &eqoxide_ipc::CampReq,
@@ -1419,7 +1454,10 @@ impl ActionLoop {
         stream:  &mut EqStream,
         gs:      &mut GameState,
     ) {
+        stream.bind_command_actions(self.command.actions());
         self.command.actions().set_zone_epoch(gs.zone_epoch);
+        self.command.actions().set_player_dead(gs.is_player_dead() || gs.player_dead_since.is_some());
+        let priority_attack = self.drain_priority_attack(stream, gs);
         let _action_scope = self.command.actions().drain_scope();
         // #492: drop any A3 pending slot the server never resolved (buy/open/cast) BEFORE the drains
         // re-check the in-flight singleton guard, so a stranded slot from a silent Unconfirmed/202
@@ -1443,13 +1481,19 @@ impl ActionLoop {
         self.drain_chat(stream, gs);
         self.drain_target(stream, gs);
         self.drain_who_friends(stream);
-        self.drain_combat(stream, gs);
+        let headless_sit = self.command.take_headless_sit();
+        if !priority_attack {
+            if let Some((_, Some(id))) = &headless_sit {
+                self.command.overwrite_attack_off(Some(id));
+            }
+            self.drain_combat(stream, gs);
+        }
         self.drain_pet(stream, gs);
         self.drain_read_book(stream, gs);
         self.drain_guild(stream, gs);
         self.drain_cast(stream, gs);
         self.drain_mem_spell(stream, gs);
-        self.drain_sit(stream, gs);
+        self.drain_sit(stream, gs, headless_sit);
         self.drain_run_mode(stream, gs); // #625 — distinct fn, does not touch any other drain
         self.drain_consider(stream, gs);
         self.drain_merchant(stream, gs);
@@ -1928,13 +1972,33 @@ impl ActionLoop {
     fn drain_combat(&mut self, stream: &mut EqStream, gs: &mut GameState) {
         // Check attack request — send OP_AUTO_ATTACK(1) to start, OP_AUTO_ATTACK(0) to stop.
         // Server expects exactly 4 bytes; byte[0]=1 enables, byte[0]=0 disables.
+        self.reset_attack_epoch(gs);
+        if let Some(drain) = self.command.take_attack_request(Some(gs.zone_epoch)) {
+            self.apply_attack_request(stream, gs, drain);
+        }
+    }
+
+    fn drain_priority_attack(&mut self, stream: &mut EqStream, gs: &mut GameState) -> bool {
+        // Preserve v1/UI ordering when only untagged requests are queued.
+        if !self.command.has_priority_attack_request() { return false; }
+        self.reset_attack_epoch(gs);
+        let Some(drain) = self.command.take_priority_attack_request(gs.zone_epoch) else {
+            return false;
+        };
+        self.apply_attack_request(stream, gs, drain);
+        true
+    }
+
+    fn reset_attack_epoch(&mut self, gs: &mut GameState) {
         if gs.zone_epoch != self.auto_attack_epoch {
             self.auto_attack_epoch = gs.zone_epoch;
             self.auto_attack = false;
             gs.auto_attack = false;
             self.command.attack_wire_reset();
         }
-        let Some(drain) = self.command.take_attack_request(Some(gs.zone_epoch)) else { return; };
+    }
+
+    fn apply_attack_request(&mut self, stream: &mut EqStream, gs: &mut GameState, drain: eqoxide_command::AttackDrain) {
         if drain.on {
             self.send_auto_attack(stream, gs, true, drain.command.as_ref());
             return;
@@ -1945,9 +2009,7 @@ impl ActionLoop {
         if !drain.explicit.is_empty() {
             for off in drain.explicit {
                 self.send_auto_attack(stream, gs, false, off.command.as_ref());
-                if let Some(command) = &off.command {
-                    self.command.attack_off_sent(command);
-                }
+                self.command.complete_attack_off(&off);
             }
         } else if self.auto_attack {
             self.send_auto_attack(stream, gs, false, drain.command.as_ref());
@@ -2177,9 +2239,14 @@ impl ActionLoop {
         }
     }
 
-    fn drain_sit(&mut self, stream: &mut EqStream, gs: &mut GameState) {
+    fn drain_sit(
+        &mut self,
+        stream: &mut EqStream,
+        gs: &mut GameState,
+        headless_sit: Option<(bool, Option<std::sync::Arc<str>>)>,
+    ) {
         // Sit / stand (OP_SpawnAppearance type=14, param 110/100).
-        let sit_req = self.command.take_sit_with_command();
+        let sit_req = headless_sit.or_else(|| self.command.take_sit_with_command());
         if let Some((sit, command_id)) = sit_req {
             let param = if sit { 110u32 } else { 100u32 };
             let payload = build_spawn_appearance_packet(gs.player_id as u16, 14, param);
@@ -2261,7 +2328,7 @@ impl ActionLoop {
                 tracing::info!("EQ: awaited shop buy REJECTED — one already in flight (merchant_id={merchant_id} slot={slot})");
             } else {
                 send_shop_buy(stream, gs, merchant_id, slot, command_id.as_ref());
-                self.pending_buy = Some(PendingBuy { tx, merchant_id, slot, sent_at: Instant::now() });
+                self.pending_buy = Some(PendingBuy { command: command_id, tx, merchant_id, slot, sent_at: Instant::now() });
                 tracing::info!("EQ: awaited shop buy parked — merchant_id={merchant_id} slot={slot}");
             }
         }
@@ -2342,7 +2409,7 @@ impl ActionLoop {
                 gs.begin_shop_open_for(merchant_id);
                 let open = merchant_click(merchant_id, gs.player_id, 1);
                 stream.send_app_packet_with_command(OP_SHOP_REQUEST, &open, command_id.as_ref());
-                self.pending_open = Some(PendingOpen { tx, merchant_id, sent_at: Instant::now() });
+                self.pending_open = Some(PendingOpen { command: command_id, tx, merchant_id, sent_at: Instant::now() });
                 tracing::info!("EQ: awaited shop open parked — merchant_id={merchant_id}");
             }
         }
@@ -3318,7 +3385,7 @@ mod tests {
         let mut gs = GameState::new();
         gs.player_id = 42;            // so the packet is treated as OUR OWN position
         gs.player_z = -999.0;         // poisoned: only the handler's conversion can fix it
-        apply_packet(&mut gs, &AppPacket {
+        apply_packet(&mut gs, &AppPacket { trace_n: None,
             opcode: crate::protocol::OP_CLIENT_UPDATE, payload: server_pkt });
         assert!((gs.player_z - foot).abs() < 1e-4,
             "foot→wire→foot must be the identity through the real handler: sent {foot}, gs.player_z {}",
@@ -5590,7 +5657,7 @@ mod tests {
         // The confirming echo arrives — apply it (deducts coin, logs "Bought item") THEN fulfil,
         // exactly as the gameplay loop does after `apply_packet`.
         let echo = buy_echo(11, 3, 5);
-        apply_packet(&mut gs, &AppPacket { opcode: OP_SHOP_PLAYER_BUY, payload: echo.clone() });
+        apply_packet(&mut gs, &AppPacket { trace_n: None, opcode: OP_SHOP_PLAYER_BUY, payload: echo.clone() });
         nav.fulfill_buy_ok(&gs, &echo);
 
         assert_eq!(
@@ -5721,7 +5788,7 @@ mod tests {
 
         // The single echo resolves A (the parked buy) — proving no mis-attribution onto B.
         let echo = buy_echo(11, 3, 5);
-        apply_packet(&mut gs, &AppPacket { opcode: OP_SHOP_PLAYER_BUY, payload: echo.clone() });
+        apply_packet(&mut gs, &AppPacket { trace_n: None, opcode: OP_SHOP_PLAYER_BUY, payload: echo.clone() });
         nav.fulfill_buy_ok(&gs, &echo);
         assert!(matches!(resp_a.await.unwrap(), eqoxide_command::CommandResult::Resolved(_)),
             "the echo must resolve the FIRST (parked) buy, not the rejected second one");
@@ -5806,7 +5873,7 @@ mod tests {
         assert!(nav.pending_open.is_some(), "the awaited open must be parked after the drain");
 
         let echo = open_echo(11, 1);
-        apply_packet(&mut gs, &AppPacket { opcode: OP_SHOP_REQUEST, payload: echo.clone() });
+        apply_packet(&mut gs, &AppPacket { trace_n: None, opcode: OP_SHOP_REQUEST, payload: echo.clone() });
         nav.fulfill_open(&echo);
 
         assert_eq!(
@@ -5852,7 +5919,7 @@ mod tests {
         nav.drain_merchant(&mut stream, &mut gs);
 
         let echo = open_echo(11, 0);
-        apply_packet(&mut gs, &AppPacket { opcode: OP_SHOP_REQUEST, payload: echo.clone() });
+        apply_packet(&mut gs, &AppPacket { trace_n: None, opcode: OP_SHOP_REQUEST, payload: echo.clone() });
         nav.fulfill_open(&echo);
         assert!(matches!(resp.await.unwrap(), eqoxide_command::CommandResult::Refused(_)));
         assert!(nav.pending_open.is_none());
@@ -5929,7 +5996,7 @@ mod tests {
         assert!(nav.pending_open.is_some(), "open A must STILL be the parked open after B is rejected");
 
         let echo = open_echo(11, 1);
-        apply_packet(&mut gs, &AppPacket { opcode: OP_SHOP_REQUEST, payload: echo.clone() });
+        apply_packet(&mut gs, &AppPacket { trace_n: None, opcode: OP_SHOP_REQUEST, payload: echo.clone() });
         nav.fulfill_open(&echo);
         assert!(matches!(resp_a.await.unwrap(), eqoxide_command::CommandResult::Resolved(_)),
             "the echo must resolve the FIRST (parked) open, not the rejected second one");
@@ -6353,7 +6420,7 @@ mod tests {
 
         // A's DELAYED real echo now lands. It must be DROPPED (quarantined key), NOT credited to B.
         let echo = buy_echo(11, 3, 5);
-        apply_packet(&mut gs, &AppPacket { opcode: OP_SHOP_PLAYER_BUY, payload: echo.clone() });
+        apply_packet(&mut gs, &AppPacket { trace_n: None, opcode: OP_SHOP_PLAYER_BUY, payload: echo.clone() });
         nav.fulfill_buy_ok(&gs, &echo);
         assert!(matches!(resp_b.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)),
             "B must NOT be credited with A's stale echo — that would be a silent wrong Resolved");
@@ -6468,7 +6535,7 @@ mod tests {
         // OP_FinishTrade arrives — apply it (clears trade slots) THEN note it, exactly as the gameplay
         // loop does after `apply_packet`. The NPC ACCEPTED the item, so nothing is returned: the item is
         // GONE from the mirror (the trade slot was cleared and no return-item packet follows).
-        apply_packet(&mut gs, &AppPacket { opcode: OP_FINISH_TRADE, payload: vec![] });
+        apply_packet(&mut gs, &AppPacket { trace_n: None, opcode: OP_FINISH_TRADE, payload: vec![] });
         nav.note_finish_trade();
         // #486: the verdict is DEFERRED across the returned-item watch window. Tick through it; the item
         // never comes back, so the give resolves `Resolved(GiveOk)` — an honest confirmed transfer.
@@ -6511,7 +6578,7 @@ mod tests {
         // Server sequence for a NON-accepted turn-in (EQEmu eqemu:zone/client_packet.cpp@ca704c7f8:15488 then
         // FinishTrade→PushItemOnCursor): OP_FinishTrade FIRST (clears the trade slot), then the item is
         // RETURNED to the cursor via OP_ItemPacket. Replay that exact ORDER.
-        apply_packet(&mut gs, &AppPacket { opcode: OP_FINISH_TRADE, payload: vec![] });
+        apply_packet(&mut gs, &AppPacket { trace_n: None, opcode: OP_FINISH_TRADE, payload: vec![] });
         nav.note_finish_trade();
         // The returned item lands on the CURSOR (slot 33) under its REAL item_id, AFTER the finish — the
         // crux of the bug. The verdict keys on cursor+item_id, so this is the positive "returned" signal.
@@ -6558,7 +6625,7 @@ mod tests {
 
         // NPC ACCEPTS: OP_FinishTrade clears the trade slot and NOTHING returns to the cursor. The
         // duplicate at slot 24 stays put. The cursor holds no Bone Chips → the give transferred.
-        apply_packet(&mut gs, &AppPacket { opcode: OP_FINISH_TRADE, payload: vec![] });
+        apply_packet(&mut gs, &AppPacket { trace_n: None, opcode: OP_FINISH_TRADE, payload: vec![] });
         nav.note_finish_trade();
         for _ in 0..GIVE_FINISH_SETTLE_TICKS { nav.tick_give(&mut stream, &mut gs); }
 
@@ -6599,7 +6666,7 @@ mod tests {
 
         // The NPC returns the item to the cursor under its REAL id/name (which the mirror only learns
         // now, from the server) — exactly the case the old name-fallback would have mis-read as success.
-        apply_packet(&mut gs, &AppPacket { opcode: OP_FINISH_TRADE, payload: vec![] });
+        apply_packet(&mut gs, &AppPacket { trace_n: None, opcode: OP_FINISH_TRADE, payload: vec![] });
         nav.note_finish_trade();
         gs.inventory.push(eqoxide_core::game_state::InvItem {
             slot: SLOT_CURSOR as i32, item_id: BONE_CHIPS_ID, name: "Bone Chips".into(), ..Default::default()
@@ -6735,7 +6802,7 @@ mod tests {
         // A still resolves normally on its own OP_FinishTrade.
         gs.trade_ack_ready = true;
         nav.tick_give(&mut stream, &mut gs); // accept → phase 2
-        apply_packet(&mut gs, &AppPacket { opcode: OP_FINISH_TRADE, payload: vec![] });
+        apply_packet(&mut gs, &AppPacket { trace_n: None, opcode: OP_FINISH_TRADE, payload: vec![] });
         nav.note_finish_trade();
         for _ in 0..GIVE_FINISH_SETTLE_TICKS { nav.tick_give(&mut stream, &mut gs); } // #486 settle
         assert!(matches!(resp_a.await.unwrap(), eqoxide_command::CommandResult::Resolved(_)),
@@ -6814,7 +6881,7 @@ mod tests {
 
         // C's late OP_FinishTrade lands → it consumes C (silently — no await_tx), and there is no D in
         // the machine to wrongly resolve. No fabricated 200 for D.
-        apply_packet(&mut gs, &AppPacket { opcode: OP_FINISH_TRADE, payload: vec![] });
+        apply_packet(&mut gs, &AppPacket { trace_n: None, opcode: OP_FINISH_TRADE, payload: vec![] });
         nav.note_finish_trade();
         for _ in 0..GIVE_FINISH_SETTLE_TICKS { nav.tick_give(&mut stream, &mut gs); } // #486 settle
         assert!(nav.give_state.is_none(), "C's finish must consume C's held state");
@@ -6837,7 +6904,7 @@ mod tests {
         nav.tick_give(&mut stream, &mut gs);         // ack → accept; phase 2, HELD
         assert!(nav.give_state.is_some(), "a fire-and-forget give is now held through the finish");
 
-        apply_packet(&mut gs, &AppPacket { opcode: OP_FINISH_TRADE, payload: vec![] });
+        apply_packet(&mut gs, &AppPacket { trace_n: None, opcode: OP_FINISH_TRADE, payload: vec![] });
         nav.note_finish_trade();
         for _ in 0..GIVE_FINISH_SETTLE_TICKS { nav.tick_give(&mut stream, &mut gs); } // #486 settle
         assert!(nav.give_state.is_none(), "the finish clears the completed give — the machine is free again");

@@ -5240,7 +5240,7 @@ mod tests {
         gs.loot_confirmed = true;
         gs.loot_current_corpse = Some(7);
         gs.loot_end_requested_at = Some(std::time::Instant::now());
-        super::apply_packet(&mut gs, &AppPacket {
+        super::apply_packet(&mut gs, &AppPacket { trace_n: None,
             opcode: crate::protocol::OP_LOOT_COMPLETE,
             payload: Vec::new(), // OP_LootComplete is a 0-byte packet (corpse.cpp EndLoot)
         });
@@ -5266,7 +5266,7 @@ mod tests {
         assert_eq!(gs.target_id, Some(10));
 
         // Server force-targets spawn 42 (e.g. Sense Undead points us at the nearest undead).
-        super::apply_packet(&mut gs, &AppPacket {
+        super::apply_packet(&mut gs, &AppPacket { trace_n: None,
             opcode: crate::protocol::OP_TARGET_COMMAND,
             payload: 42u32.to_le_bytes().to_vec(), // ClientTarget_Struct = single u32 new_target
         });
@@ -5275,7 +5275,7 @@ mod tests {
             "target_name must reflect the NEW server-chosen target, not the stale one");
 
         // new_target == 0 is EQEmu's clear-target sentinel (merc-hire clear).
-        super::apply_packet(&mut gs, &AppPacket {
+        super::apply_packet(&mut gs, &AppPacket { trace_n: None,
             opcode: crate::protocol::OP_TARGET_COMMAND,
             payload: 0u32.to_le_bytes().to_vec(),
         });
@@ -9387,7 +9387,7 @@ mod tests {
             gs.player_id = sid as u32;
             gs.cur_hp = 441; gs.max_hp = 441; gs.hp_pct = 100.0;
 
-            super::apply_packet(&mut gs, &crate::transport::AppPacket {
+            super::apply_packet(&mut gs, &crate::transport::AppPacket { trace_n: None,
                 opcode: crate::protocol::OP_HP_UPDATE, payload: hp_update_wire(sid, 214, 441),
             });
 
@@ -9410,7 +9410,7 @@ mod tests {
             gs.player_id = player as u32;
             gs.cur_hp = 441; gs.max_hp = 441; gs.hp_pct = 100.0;
 
-            super::apply_packet(&mut gs, &crate::transport::AppPacket {
+            super::apply_packet(&mut gs, &crate::transport::AppPacket { trace_n: None,
                 opcode: crate::protocol::OP_HP_UPDATE, payload: hp_update_wire(other, 1, 441),
             });
 
@@ -9438,7 +9438,7 @@ mod tests {
             let mut payload = Vec::with_capacity(3);
             payload.extend_from_slice(&(sid as u16).to_le_bytes());
             payload.push(37u8);
-            super::apply_packet(&mut gs, &crate::transport::AppPacket {
+            super::apply_packet(&mut gs, &crate::transport::AppPacket { trace_n: None,
                 opcode: crate::protocol::OP_MOB_HEALTH, payload,
             });
 
@@ -9488,7 +9488,7 @@ mod corpse_catalog_inventory_tests {
         let mut gs = GameState::new();
         let mut catalog = 0x66u32.to_le_bytes().to_vec();
         catalog.extend(crate::item::tests::fixture());
-        let packet = crate::transport::AppPacket {
+        let packet = crate::transport::AppPacket { trace_n: None,
             opcode: OP_ITEM_PACKET,
             payload: catalog,
         };
@@ -9502,7 +9502,7 @@ mod corpse_catalog_inventory_tests {
         acquired.extend(crate::item::tests::fixture());
         apply_packet(
             &mut gs,
-            &crate::transport::AppPacket {
+            &crate::transport::AppPacket { trace_n: None,
                 opcode: OP_ITEM_PACKET,
                 payload: acquired,
             },
@@ -9524,7 +9524,7 @@ mod received_bag_item_tests {
         payload.extend(blob);
         apply_packet(
             gs,
-            &crate::transport::AppPacket {
+            &crate::transport::AppPacket { trace_n: None,
                 opcode: OP_ITEM_PACKET,
                 payload,
             },

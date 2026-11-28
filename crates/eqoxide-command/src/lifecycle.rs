@@ -7,7 +7,7 @@
 //!
 //! The HTTP handlers, HUD buttons, and `/camp` keyword share these request methods.
 
-use super::CommandState;
+use super::{Action, CommandState};
 use eqoxide_ipc::{CampCmd, CampReq};
 use std::sync::Arc;
 
@@ -23,8 +23,15 @@ impl CommandState {
         // POST /v1/lifecycle/exit (`CampCmd::Start`) must be able to override an in-progress camp —
         // it is the only way to tear down a wedged session. Refusing here would strand it.
         let mut slot = self.lifecycle.camp.lock().unwrap();
+        let key = Arc::as_ptr(&self.lifecycle.camp) as usize;
+        if slot.is_some() {
+            self.actions.replace_with_safety(key, None);
+        }
         *slot = Some(cmd);
-        self.actions.set_packet_command(Arc::as_ptr(&self.lifecycle.camp) as usize, command);
+        self.actions.accept(key, true, Action::LifecycleCamp);
+        if command.is_some() {
+            self.actions.set_packet_command(key, command);
+        }
     }
 
     pub fn drain_camp_with_command(
@@ -32,10 +39,8 @@ impl CommandState {
         camp: &CampReq,
         apply: impl FnOnce(CampCmd, Option<Arc<str>>),
     ) {
-        let mut slot = camp.lock().unwrap();
-        if let Some(cmd) = slot.take() {
-            let command = self.actions.take_packet_command(Arc::as_ptr(camp) as usize);
-            // Keep the lock through application so the next writer sees the updated camp timer.
+        let request = self.dequeue_with_command(camp);
+        if let Some((cmd, command)) = request {
             apply(cmd, command);
         }
     }

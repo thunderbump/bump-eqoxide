@@ -356,6 +356,7 @@ impl FragmentBuffer {
 
 #[derive(Debug, Clone)]
 pub struct AppPacket {
+    pub trace_n: Option<u64>,
     pub opcode: u16,
     pub payload: Vec<u8>,
 }
@@ -539,6 +540,7 @@ pub struct EqStream {
     /// link. Whoever receives the datagram owns the clock — a future loop gets this for free.
     net_health: eqoxide_ipc::NetHealthShared,
     packet_trace: Option<SessionTrace>,
+    command_actions: Option<eqoxide_command::ActionTracker>,
     capture_zone_packets: bool,
     pending_packet_acks: VecDeque<(u16, u64)>,
     incoming_high_water: Option<u16>,
@@ -588,6 +590,7 @@ impl EqStream {
             frags: FragmentBuffer::new(),
             net_health,
             packet_trace: PACKET_TRACE.try_with(Clone::clone).ok(),
+            command_actions: None,
             capture_zone_packets,
             pending_packet_acks: VecDeque::new(),
             incoming_high_water: None,
@@ -715,6 +718,43 @@ impl EqStream {
         self.send_raw(OP_SESSION_REQUEST, &payload)
     }
 
+    pub(crate) fn bind_command_actions(&mut self, actions: eqoxide_command::ActionTracker) {
+        if self.capture_zone_packets && self.command_actions.is_none() {
+            self.command_actions = Some(actions);
+        }
+    }
+
+    fn record_owned_packet(&self, command: Option<&Arc<str>>, n: Option<u64>) {
+        if let (Some(actions), Some(command), Some(n)) = (&self.command_actions, command, n) {
+            actions.claim_packet(command, n);
+        }
+    }
+
+    pub(crate) fn own_inbound(&self, command: Option<&Arc<str>>, n: Option<u64>) {
+        if let (Some(trace), Some(command), Some(n)) = (&self.packet_trace, command, n) {
+            trace.attribute(n, command);
+            self.record_owned_packet(Some(command), Some(n));
+        }
+    }
+
+    pub(crate) fn loot_fenced(&self, command: Option<&Arc<str>>) -> bool {
+        self.command_actions.as_ref().zip(command)
+            .and_then(|(actions, command)| actions.claim_slot(command))
+            .is_some_and(|claim| claim.follow_ups_stopped())
+    }
+
+    pub(crate) fn open_loot_execution(&self, command: Option<&Arc<str>>) {
+        if let Some(actions) = &self.command_actions {
+            actions.set_loot_execution(command.map(Arc::as_ref));
+        }
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn capture_fixture_packet(&mut self, opcode: u16, payload: &[u8]) -> AppPacket {
+        let trace_n = self.capture_app(Dir::In, opcode, payload, None, None, ReceiveEvidence::default(), None);
+        AppPacket { trace_n, opcode, payload: payload.to_vec() }
+    }
+
     /// Send an application-level EQ packet (2-byte LE opcode + payload).
     pub fn send_app_packet(&mut self, opcode: u16, payload: &[u8]) {
         self.send_app_packet_with_command(opcode, payload, None);
@@ -728,9 +768,16 @@ impl EqStream {
         payload: &[u8],
         command: Option<&Arc<str>>,
     ) {
+        if !matches!(opcode, crate::protocol::OP_END_LOOT_REQUEST | crate::protocol::OP_LOGOUT | crate::protocol::OP_CANCEL_TRADE)
+            && self.command_actions.as_ref().zip(command)
+                .and_then(|(actions, command)| actions.claim_slot(command))
+                .is_some_and(|claim| !claim.permits_follow_up())
+        {
+            return;
+        }
         // Telemetry boundary (#525): record BEFORE send_reliable assigns the sequence, so `send_seq`
         // is the sequence this packet's first datagram will carry. Zero cost when disabled.
-        self.capture_app(Dir::Out, opcode, payload, Some(self.send_seq), command, ReceiveEvidence::default(), None);
+        let n = self.capture_app(Dir::Out, opcode, payload, Some(self.send_seq), command, ReceiveEvidence::default(), None);
         let mut app_data = Vec::with_capacity(2 + payload.len());
         app_data.write_u16::<byteorder::LittleEndian>(opcode).unwrap();
         app_data.extend_from_slice(payload);
@@ -761,6 +808,7 @@ impl EqStream {
                  window and will be retransmitted (#612)", opcode, e.kind(),
             );
         }
+        self.record_owned_packet(command, n);
     }
 
     /// Send an application packet UNRELIABLY: a raw datagram with no sequence number and no
@@ -795,7 +843,7 @@ impl EqStream {
         reason: Option<&'static str>,
     ) -> std::io::Result<()> {
         // Telemetry boundary (#525): unreliable — no sequence number.
-        self.capture_app(Dir::Out, opcode, payload, None, command, ReceiveEvidence::default(), reason);
+        let n = self.capture_app(Dir::Out, opcode, payload, None, command, ReceiveEvidence::default(), reason);
         debug_assert!(opcode & 0xFF != 0, "raw app packets need a non-zero low opcode byte");
         let body = encode_raw_app(
             opcode, payload,
@@ -807,7 +855,9 @@ impl EqStream {
         // `send_failures` and `send_failures_unretried` by `transmit`. This is the one send class
         // where "it did not go out" is genuinely unrecoverable at the transport layer, which is
         // exactly why it must be observable rather than discarded.
-        self.transmit(&datagram, SendRetry::None, false)
+        let result = self.transmit(&datagram, SendRetry::None, false);
+        self.record_owned_packet(command, n);
+        result
     }
 
     fn capture_app(
@@ -819,7 +869,7 @@ impl EqStream {
         command: Option<&Arc<str>>,
         receive: ReceiveEvidence,
         send_reason: Option<&'static str>,
-    ) {
+    ) -> Option<u64> {
         packet_telemetry::capture(dir, opcode, payload, wire_seq.is_some(), wire_seq);
         // Opcode names and field layouts on this route are for the zone protocol.
         if let Some(trace) = self.packet_trace.as_ref().filter(|_| self.capture_zone_packets) {
@@ -831,6 +881,9 @@ impl EqStream {
                 }
                 self.pending_packet_acks.push_back((seq, n));
             }
+            Some(n)
+        } else {
+            None
         }
     }
 
@@ -1480,10 +1533,10 @@ impl EqStream {
             ) {
                 // Telemetry boundary (#525): raw unreliable app packet (e.g. NPC position
                 // broadcasts) — no reliable sequence. Zero cost when disabled.
-                self.capture_app(Dir::In, opcode, &payload, None, None, ReceiveEvidence {
+                let trace_n = self.capture_app(Dir::In, opcode, &payload, None, None, ReceiveEvidence {
                     arrival, acked_at: None,
                 }, None);
-                let _ = self.app_tx.send(AppPacket { opcode, payload });
+                let _ = self.app_tx.send(AppPacket { trace_n, opcode, payload });
             }
             return;
         }
@@ -1761,9 +1814,9 @@ impl EqStream {
         }
         let opcode = Cursor::new(&data[..2]).read_u16::<byteorder::LittleEndian>().unwrap();
         // Telemetry boundary (#525): reliable iff we know a sequence for it. Zero cost when disabled.
-        self.capture_app(Dir::In, opcode, &data[2..], rel_seq, None, receive, None);
+        let trace_n = self.capture_app(Dir::In, opcode, &data[2..], rel_seq, None, receive, None);
         let payload = data[2..].to_vec();
-        let _ = self.app_tx.send(AppPacket { opcode, payload });
+        let _ = self.app_tx.send(AppPacket { trace_n, opcode, payload });
     }
 }
 
@@ -1917,6 +1970,7 @@ pub(crate) async fn test_stream_with_health(
         frags: FragmentBuffer::new(),
         net_health,
         packet_trace: PACKET_TRACE.try_with(Clone::clone).ok(),
+            command_actions: None,
         capture_zone_packets: true,
         pending_packet_acks: VecDeque::new(),
         incoming_high_water: None,
@@ -1952,6 +2006,7 @@ pub async fn test_stream_with_peer(
         frags: FragmentBuffer::new(),
         net_health,
         packet_trace: PACKET_TRACE.try_with(Clone::clone).ok(),
+            command_actions: None,
         capture_zone_packets: true,
         pending_packet_acks: VecDeque::new(),
         incoming_high_water: None,
@@ -1988,6 +2043,7 @@ pub(crate) async fn test_stream_with_peer_encoded(
         frags: FragmentBuffer::new(),
         net_health,
         packet_trace: PACKET_TRACE.try_with(Clone::clone).ok(),
+            command_actions: None,
         capture_zone_packets: true,
         pending_packet_acks: VecDeque::new(),
         incoming_high_water: None,

@@ -140,19 +140,11 @@ Attack-off on the wire.
 
 - **Implicit stops.** These are lease expiry, readiness loss, death, zone entry, `sit` and `camp`. They send `OP_AutoAttack 0` only while the last attack packet the client sent was on; with attack already off, they send nothing, as a real client does. A zone entry resets that state to off, because the new zone's server starts with attack off.
 - **Explicit `attack_off`.** It always sends its own `OP_AutoAttack 0`, attributed to it in `/v2/player/packets?command=<id>`, even when the client believes attack is off. Two explicit offs accepted before one send are two packets. Its receipt stays `accepted` until the network owner settles it, normally within one network tick:
-  - `applied_local` with evidence `{"kind":"attack_off_sent"}` once its packet is queued into the reliable window, which retransmits it until acknowledged (the trace row's `acked_at_ms` shows acknowledgement);
+  - `applied_local` with evidence `{"kind":"attack_off_sent","packets":[n],"server_confirmed":false}` once its packet is queued into the reliable window, which retransmits it until acknowledged (the trace row's `acked_at_ms` shows acknowledgement);
   - `refused` with reason `stale_zone_epoch_before_dispatch` and evidence `{"kind":"attack_off_not_sent","packets":[]}` when the zone it was accepted in ended first. Such an off is not sent into the next zone.
 
-  A readiness drop (death, link loss, geometry loading) does not fence an `attack_off`: it is the safety stop for that moment. When the session ends (including a kick or a logout deadline), a queued off that no network owner will send ends `refused` with reason `not_ready`, or `stale_zone_epoch_before_dispatch` if its zone had already ended. From the moment shutdown begins, `attack_off` commands are refused at admission. Every refused `attack_off` carries the `attack_off_not_sent` evidence, whichever step refused it. A burst of explicit offs goes out at most 8 per network tick, in order.
+  Death, link loss and geometry loading leave `attack_off` available: it is the safety stop for that moment. When the session ends (including a kick or a logout deadline), a queued off that no network owner will send ends `refused` with reason `not_ready`, or `stale_zone_epoch_before_dispatch` if its zone had already ended. The first shutdown frame closes admission and settles an off whose claim is still unclaimed. If shutdown reaches an off after the claim and before its send record, its receipt is `unknown`. That claimed execution may still send its one packet. Every refused `attack_off` carries the `attack_off_not_sent` evidence, whichever step refused it. A burst of explicit offs goes out at most 8 per network tick, in order.
 - **An implicit stop queued with an explicit off** adds no packet.
-- **Known windows, until central-6ly1.7's claim slot.** In this build an `attack_off` receipt can settle wrongly, or late, in these cases. The packet trace (`/v2/player/packets?command=<id>`) is the authority for what was actually sent.
-  - **Kick or other parked shutdown.** An off admitted and dispatched just before shutdown can stay `accepted` for up to 8 s. It is then `refused` / `not_ready` as the API closes.
-  - **Host exit with the off already claimed.** If the network owner has taken an off but not yet sent it when the host exits (logout deadline, HTTP end), the receipt is `unknown` with no evidence.
-  - **Same-iteration terminal and zone change.** The network owner can publish a new zone and end in the same host iteration. The host rereads its snapshot so the zone's reason wins, but that ordering is not under test.
-  - **v1 backlog.** A v1 or UI off reports its outcome only when the whole explicit-off backlog has been sent, 8 per network tick.
-  - **Failed zone handoff.** A zone crossing whose world reconnect fails ends a queued off `refused` / `not_ready`, not as a zone end.
-  - **Lease event after a v1 off.** A v1 or UI off over a queued v2 `attack` can still be followed by an `attack_lease_expired` event; nothing is sent.
-  - **Host-side failures.** A failed state publication, or the control server ending, can leave a queued off `accepted`, or settle it from a stale zone.
 - **v1 and UI requests.** v1 `DELETE /v1/combat/attack` and UI toggles also always send, even over a queued off or a queued on (which they replace), but they carry no packet attribution and no zone.
 
 | Operation kind | Fields / limits |
@@ -164,7 +156,7 @@ Attack-off on the wire.
 | `attack_off` | none; priority attack stop; always sends its own `OP_AutoAttack 0` while its zone lasts |
 | `loot` | `entity_id` of a received dead NPC within 20 units; ordinary loot protocol |
 | `sit`, `stand` | none; sit stops movement and attack (attack-off only if attack is on) |
-| `say` | `text`, maximum 512 bytes |
+| `say` | `text`, maximum 512 bytes. `/camp` toggles camp locally |
 | `tell` | `recipient`, `text` |
 | `merchant_open` | `entity_id`, received within 30 units |
 | `merchant_close` | none |
@@ -177,13 +169,23 @@ Receipts distinguish `accepted`, `sent`, `applied_local`, `confirmed`, `refused`
 Each receipt carries `terminal`, `accepted_at_ms` and `updated_at_ms` on the host clock. `reason` is
 always a snake_case code. A validation failure is `invalid_operation`, with prose in `detail`.
 Inventory moves with a quantity other than one or a slot outside 0–32 fail validation at admission.
-Only `accepted` and `sent` are non-terminal, and a terminal receipt never changes. A readiness drop or
-zone change fences only non-terminal receipts: never-dispatched work becomes `refused`, and
-dispatched work becomes `unknown`. Late server evidence for a fenced receipt is not applied.
+Only `accepted` and `sent` are non-terminal. Each admitted ID can execute once in this session.
+Admission starts a 2-second claim deadline. If a single-slot mailbox is occupied, the host retries
+each tick. If the mailbox stays occupied through the deadline, the receipt is `refused` with
+`network_mailbox_busy`. A queued command that misses its network claim deadline is `refused` with
+`dispatch_timeout`. A claim for a different zone is `refused` with
+`stale_zone_epoch_before_dispatch`.
 
-At dispatch, a mismatched zone epoch takes precedence (`stale_zone_epoch_before_dispatch`).
-An ordinary command that reaches dispatch while the host is unready is refused with `not_ready`.
-A rejected mailbox request is `network_mailbox_busy`. Other dispatch refusals identify the failed check.
+Fences settle live receipts according to who won the claim. A successful cancellation gives
+`refused`. A fence after claim gives `unknown`. Death fences ordinary work and leaves readiness,
+`stop`, `attack_off` and camp available. A priority stop cancels an unclaimed move, and
+`attack_off` cancels unclaimed attacks. The network owner takes queued priority offs before
+ordinary work.
+
+A completed camp uses the EXIT line. When `say "/camp"` cancels a running camp, the first camp
+ends `unknown` with reason `cancelled`. The toggle ends `applied_local`, with
+`evidence.kind: "camp_cancelled"`, `evidence.cancels` naming the camp, and the standing packet
+in `evidence.packets`.
 
 | Check | Reason |
 | --- | --- |
@@ -199,10 +201,14 @@ A rejected mailbox request is `network_mailbox_busy`. Other dispatch refusals id
 The network drain can also refuse `target` with `entity_not_received` if the target despawns
 after dispatch, or `inventory_move` with `item_not_in_slot` if the source slot becomes empty.
 
-This host leaves queued network work accepted until an actual drain outcome or correlated reply;
-it does not manufacture a send receipt. Buy and merchant-open confirmation comes from the real
-server echo. A command without a correlated protocol receipt can report `unknown` with
-`no_server_receipt_in_protocol`. An elapsed receipt deadline, including a loot open timeout or the
+A network command reports `sent` when the transport accepts its first owned packet. For a
+reliable packet, acceptance means entry into the retransmit window. `evidence.packets` contains
+trace row numbers through the terminal transition. The packet trace filtered by command remains
+available for later execution packets, such as loot item takes and the close after a corpse-open
+confirmation. Buy, merchant-open and loot confirmation use the correlated server reply.
+`target` still sends `OP_TargetMouse`. It and an ordinary attack start end `unknown` with
+`no_server_receipt_in_protocol` after their sends.
+An elapsed receipt deadline, including a loot open timeout or the
 network's six-second merchant evidence window, reports
 `unknown` with `no_server_evidence_within_window`. A live merchant wait abandoned before its deadline
 reports `unknown` with `tracking_lost`. Local attack toggles do not prove landed melee; local chat echoes
@@ -211,6 +217,18 @@ an ambiguous buy does too. A buy that exceeds the eight-second receipt wait stay
 until a fresh process, even if a later zone fence proves that no packet was sent. Late in-process
 transaction recovery is unsupported in this POC. Use normal camp/save/relog to reconcile. This
 process provides no exactly-once guarantee across a crash.
+
+### Known windows
+
+- A merchant receipt and the snapshot with its inventory or merchant change travel on separate
+  channels. A confirmed receipt can precede publication of the new revision.
+- The failed handoff regression exercises the network owner's departure notification and final
+  receipt against the last snapshot. It leaves the real reconnect exchange to session tests.
+- The explicit v2 `respawn`, `cross_zone`, `face` and `goto` operations arrive with their
+  own operation work. The existing automatic crossing and v1 respawn retain their behavior.
+- The transport currently always retains a reliable app packet in its retransmit window.
+  A local queue-capacity refusal and its `partial_send` result are part of reliable
+  send-window capacity work.
 
 State contains one published revision, native geometry digest, network tick/inbound/link ages,
 predicted feet position, vitals, inventory and catalog revisions. The roster is received knowledge

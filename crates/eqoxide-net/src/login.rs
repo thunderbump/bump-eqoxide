@@ -1236,13 +1236,13 @@ mod sod_login_tests {
             (b"192.168.1.221", 9, b"Bump Staging"),
         ]);
         assert!(matches!(proto.handle(
-            &AppPacket { opcode: OP_SERVER_LIST_RESPONSE, payload }, &mut stream, &gs,
+            &AppPacket { trace_n: None, opcode: OP_SERVER_LIST_RESPONSE, payload }, &mut stream, &gs,
         ), PhaseResult::Continue));
         assert_eq!(proto.world_server_id, 42);
         assert_eq!(proto.world_host, expected.host);
         assert_eq!(stream.sent_app_packets(), vec![(OP_PLAY_EVERQUEST_REQ, build_play_everquest(42))]);
         match proto.handle(
-            &AppPacket { opcode: OP_PLAY_EVERQUEST_RESP, payload: Vec::new() }, &mut stream, &gs,
+            &AppPacket { trace_n: None, opcode: OP_PLAY_EVERQUEST_RESP, payload: Vec::new() }, &mut stream, &gs,
         ) {
             PhaseResult::ReconnectWorld { host, port } => {
                 assert_eq!(host, expected.host);
@@ -1267,7 +1267,7 @@ mod sod_login_tests {
             let mut proto = LoginProtocol::new_selected(&config, &expected);
             let (mut stream, _rx) = crate::transport::test_stream(0, 0).await;
             assert!(matches!(proto.handle(
-                &AppPacket { opcode: OP_SERVER_LIST_RESPONSE, payload }, &mut stream, &gs,
+                &AppPacket { trace_n: None, opcode: OP_SERVER_LIST_RESPONSE, payload }, &mut stream, &gs,
             ), PhaseResult::Fatal(_)));
             assert!(!proto.done_server_list);
             assert!(proto.world_host.is_empty());
@@ -1288,7 +1288,7 @@ mod sod_login_tests {
             (OP_APPROVE_NAME, vec![1]),
             (OP_SEND_CHAR_INFO, b"Tester\0".to_vec()),
         ] {
-            assert!(matches!(proto.handle(&AppPacket { opcode, payload }, &mut stream, &gs), PhaseResult::Continue));
+            assert!(matches!(proto.handle(&AppPacket { trace_n: None, opcode, payload }, &mut stream, &gs), PhaseResult::Continue));
         }
         let packets = stream.sent_app_packets();
         assert_eq!(packets.iter().map(|(opcode, _)| *opcode).collect::<Vec<_>>(),

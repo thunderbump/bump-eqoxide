@@ -333,6 +333,7 @@ fn session_and_epoch_fences_apply_before_any_new_dispatch() {
     current["zone_epoch"] = json!(5);
     control.admit("sent".into(), current).unwrap();
     control.drain_actions();
+    control.mark_dispatched("sent").unwrap();
     control
         .publish_outcome(
             "sent",

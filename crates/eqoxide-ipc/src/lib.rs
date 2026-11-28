@@ -2054,6 +2054,7 @@ pub type ZoneInfo = Arc<Mutex<(String, u16)>>;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExplicitAttackOff {
     pub command: Option<Arc<str>>,
+    pub action_id: Option<u64>,
     pub zone_epoch: Option<u64>,
 }
 

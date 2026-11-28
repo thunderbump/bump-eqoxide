@@ -1,6 +1,7 @@
-use std::{collections::{HashMap, HashSet, VecDeque}, future::Future, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::Duration};
+use std::{collections::{HashMap, VecDeque}, future::Future, sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}}, time::Duration};
 
 use tokio::time::Instant;
+use crate::ClaimSlot;
 
 /// Names one tracked command slot as a typed variant instead of a string.
 ///
@@ -60,6 +61,9 @@ action_labels! {
     TrainerOpenReq        => trainer.trainer_open_req,
     TrainerTrainReq       => trainer.trainer_train_req,
     ChatSend              => chat.chat_send,
+    LifecycleCamp         => lifecycle.camp,
+    LifecycleRespawn      => lifecycle.respawn,
+    LifecycleCrossZone    => lifecycle.cross_zone,
 }
 
 #[derive(Clone, Default)]
@@ -68,10 +72,16 @@ pub struct ActionTracker(Arc<Mutex<State>>);
 struct State {
     next: u64,
     zone_epoch: u64,
+    departed_zone: Option<u64>,
+    player_dead: bool,
     fences: HashMap<usize, (u64, u64)>,
+    slot_claims: HashMap<usize, ClaimBinding>,
     fifo_fences: HashMap<usize, VecDeque<FifoEntry>>,
     packet_commands: HashMap<usize, Arc<str>>,
     pending: HashMap<u64, Pending>,
+    claims: HashMap<Arc<str>, Weak<ClaimSlot>>,
+    active_camp: Option<Arc<str>>,
+    active_loot: Option<Arc<ClaimSlot>>,
     queued: HashMap<usize, Vec<u64>>,
     names: HashMap<usize, Action>,
     drained: HashMap<usize, Vec<u64>>,
@@ -81,14 +91,30 @@ struct State {
 type PacketCommand = Option<Arc<str>>;
 pub(crate) type TracedRequest<T> = (T, PacketCommand);
 
+struct ClaimBinding {
+    id: u64,
+    slot: Arc<ClaimSlot>,
+    allow_dead: bool,
+}
+
+impl ClaimBinding {
+    fn try_claim(&self, state: &State) -> Result<(), &'static str> {
+        if state.player_dead && !self.allow_dead {
+            self.slot.try_cancel("dead");
+        }
+        self.slot.try_claim(state.zone_epoch, std::time::Instant::now())
+    }
+}
+
 struct FifoEntry {
     fence: Option<(u64, u64)>,
+    claim: Option<ClaimBinding>,
     command: PacketCommand,
 }
 
-struct Pending { kind: String, accepted: bool, deadline: Instant, zone_epoch: Option<u64> }
+struct Pending { kind: String, accepted: bool, deadline: Instant, zone_epoch: Option<u64>, claim: Option<Arc<ClaimSlot>>, spans_fences: bool, command: PacketCommand }
 #[derive(Clone, Debug)]
-pub struct ActionRecord { pub id: u64, pub kind: String, pub result: String, pub reason: String }
+pub struct ActionRecord { pub id: u64, pub kind: String, pub result: String, pub reason: String, pub related_command: Option<Arc<str>> }
 #[derive(Clone)]
 pub struct ActionContext {
     tracker: ActionTracker,
@@ -112,7 +138,7 @@ impl ActionTracker {
         let mut state = self.0.lock().unwrap();
         state.next = state.next.checked_add(1).expect("action ID exhausted");
         let id = state.next;
-        state.pending.insert(id, Pending { kind: kind.into(), accepted: false, deadline: Instant::now() + Duration::from_secs(30), zone_epoch: None });
+        state.pending.insert(id, Pending { kind: kind.into(), accepted: false, deadline: Instant::now() + Duration::from_secs(30), zone_epoch: None, claim: None, spans_fences: false, command: None });
         ActionContext { tracker: self.clone(), id, accepted: Arc::new(AtomicBool::new(false)), packet_command: None }
     }
     /// Attach caller knowledge to the network mailbox, without changing legacy UI callers.
@@ -121,21 +147,171 @@ impl ActionTracker {
         self.0.lock().unwrap().pending.get_mut(&context.id).unwrap().zone_epoch = Some(zone_epoch);
         context
     }
+    pub fn begin_claim(&self, kind: &str, command: &str, claim: Arc<ClaimSlot>, spans_fences: bool) -> ActionContext {
+        let context = self.begin(kind).with_packet_command(command);
+        let mut state = self.0.lock().unwrap();
+        state.claims.retain(|_, claim| claim.strong_count() > 0);
+        state.claims.insert(command.into(), Arc::downgrade(&claim));
+        let pending = state.pending.get_mut(&context.id).unwrap();
+        pending.claim = Some(claim);
+        pending.spans_fences = spans_fences;
+        pending.command = context.packet_command.clone();
+        context
+    }
+
+    pub fn claim_slot(&self, command: &str) -> Option<Arc<ClaimSlot>> {
+        self.0.lock().unwrap().claims.get(command).and_then(Weak::upgrade)
+    }
+
+    pub fn claim_packet(&self, command: &str, n: u64) {
+        if let Some(claim) = self.claim_slot(command) {
+            claim.packet(n);
+        }
+    }
+
+    pub fn set_loot_execution(&self, command: Option<&str>) {
+        let mut state = self.0.lock().unwrap();
+        let next = command.and_then(|command| state.claims.get(command)).and_then(Weak::upgrade);
+        if let Some(previous) = std::mem::replace(&mut state.active_loot, next) {
+            previous.finish();
+        }
+    }
+
+    pub fn fence_loot(&self, reason: &'static str) {
+        let active = self.0.lock().unwrap().active_loot.clone();
+        if let Some(claim) = active {
+            claim.try_cancel(reason);
+        }
+    }
+
+    fn claim_pending(state: &State, id: u64) -> Result<(), &'static str> {
+        if let Some(claim) = state.pending.get(&id).and_then(|p| p.claim.as_ref()) {
+            if state.player_dead { claim.try_cancel("dead"); }
+            claim.try_claim(state.zone_epoch, std::time::Instant::now())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn claim_current(&self) -> Result<(), &'static str> {
+        if let Ok(context) = CONTEXT.try_with(Clone::clone) {
+            if Arc::ptr_eq(&self.0, &context.tracker.0) {
+                Self::claim_pending(&self.0.lock().unwrap(), context.id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Explicit offs carry their own tracker ID, even when they share the attack mailbox.
+    pub(crate) fn accept_entry(&self) -> Option<u64> {
+        let context = CONTEXT.try_with(Clone::clone).ok().filter(|c| Arc::ptr_eq(&self.0, &c.tracker.0))?;
+        let mut state = self.0.lock().unwrap();
+        let pending = state.pending.get_mut(&context.id)?;
+        pending.accepted = true;
+        pending.deadline = Instant::now() + Duration::from_secs(30);
+        context.accepted.store(true, Ordering::Release);
+        Some(context.id)
+    }
+
+    pub(crate) fn claim_entry(&self, id: u64, epoch: u64, headless: bool) -> Result<(), &'static str> {
+        let state = self.0.lock().unwrap();
+        if let Some(claim) = state.pending.get(&id).and_then(|p| p.claim.as_ref()) {
+            claim.try_claim(epoch, std::time::Instant::now())?;
+        } else if headless {
+            return Err("cancelled");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cancel_entry(&self, id: u64, reason: &'static str) {
+        let claim = self.0.lock().unwrap().pending.get(&id).and_then(|p| p.claim.clone());
+        if let Some(claim) = claim {
+            claim.try_cancel(reason);
+        }
+        self.finish(id, "refused", reason);
+    }
+
     /// Called by the sole network owner before draining any gameplay commands.
     pub fn set_zone_epoch(&self, zone_epoch: u64) { self.0.lock().unwrap().zone_epoch = zone_epoch; }
+    pub(crate) fn set_departed_zone(&self, epoch: u64) {
+        self.0.lock().unwrap().departed_zone = Some(epoch);
+    }
+
+    pub(crate) fn zone_departed(&self, epoch: u64) -> bool {
+        self.0.lock().unwrap().departed_zone == Some(epoch)
+    }
+
+    pub fn set_player_dead(&self, player_dead: bool) {
+        self.0.lock().unwrap().player_dead = player_dead;
+    }
+
     pub fn is_accepted(&self, id: u64) -> bool { self.0.lock().unwrap().pending.get(&id).is_some_and(|p| p.accepted) }
     pub fn discard(&self, id: u64) { self.0.lock().unwrap().pending.remove(&id); }
     pub fn finish(&self, id: u64, result: &str, reason: &str) {
+        self.finish_with_related(id, result, reason, None);
+    }
+
+    fn finish_with_related(&self, id: u64, result: &str, reason: &str, related_command: Option<Arc<str>>) {
         let mut state = self.0.lock().unwrap();
         if let Some(pending) = state.pending.remove(&id) {
             state.held.retain(|_, ids| { ids.retain(|&held| held != id); !ids.is_empty() });
-            if pending.accepted { state.events.push(ActionRecord { id, kind: pending.kind, result: result.into(), reason: reason.into() }); }
+            if !pending.spans_fences || result == "refused" {
+                if let Some(claim) = &pending.claim {
+                    if pending.kind != "loot" { claim.finish(); }
+                }
+            }
+            if pending.accepted { state.events.push(ActionRecord { id, kind: pending.kind, result: result.into(), reason: reason.into(), related_command }); }
         }
     }
+    pub fn camp_started(&self, owner: Option<Arc<str>>) {
+        self.0.lock().unwrap().active_camp = owner;
+    }
+
+    pub fn camp_cancelled(&self, toggle: Option<&str>) {
+        let (owner, original_id, toggle_id) = {
+            let mut state = self.0.lock().unwrap();
+            let owner = state.active_camp.take();
+            let find = |command: Option<&str>| {
+                command.and_then(|command| state.pending.iter().find_map(|(&id, pending)| {
+                    (pending.command.as_deref() == Some(command)).then_some(id)
+                }))
+            };
+            let original_id = find(owner.as_deref());
+            (owner, original_id, find(toggle))
+        };
+        if let Some(id) = original_id {
+            if let Some(claim) = owner.as_ref().and_then(|owner| self.claim_slot(owner)) {
+                claim.try_cancel("cancelled");
+                claim.finish();
+            }
+            self.finish(id, "unconfirmed", "cancelled");
+        }
+        if let Some(id) = toggle_id {
+            if let Some(claim) = toggle.and_then(|toggle| self.claim_slot(toggle)) {
+                claim.finish();
+            }
+            self.finish_with_related(id, "applied_local", "camp_cancelled", owner);
+        }
+    }
+
     pub fn take_events(&self) -> Vec<ActionRecord> { std::mem::take(&mut self.0.lock().unwrap().events) }
     pub fn expire(&self) {
-        let ids: Vec<_> = self.0.lock().unwrap().pending.iter().filter(|(_, p)| p.accepted && p.deadline <= Instant::now()).map(|(&id, _)| id).collect();
-        for id in ids { self.finish(id, "unconfirmed", "no_server_evidence_within_window"); }
+        let expired: Vec<_> = self.0.lock().unwrap().pending.iter().filter_map(|(&id, pending)| {
+            (pending.accepted && !pending.spans_fences)
+                .then(|| (id, pending.deadline, pending.claim.clone()))
+        }).collect();
+        for (id, deadline, claim) in expired {
+            if let Some(claim) = claim {
+                if std::time::Instant::now() >= claim.deadline()
+                    && claim.cancel_unclaimed("dispatch_timeout").is_some()
+                {
+                    self.finish(id, "refused", "dispatch_timeout");
+                    continue;
+                }
+            }
+            if deadline <= Instant::now() {
+                self.finish(id, "unconfirmed", "no_server_evidence_within_window");
+            }
+        }
     }
     pub(crate) fn accept(&self, key: usize, awaited: bool, name: Action) {
         self.accept_mode(key,awaited,name,false);
@@ -147,6 +323,7 @@ impl ActionTracker {
         let context = CONTEXT.try_with(Clone::clone).ok().filter(|c|Arc::ptr_eq(&self.0,&c.tracker.0));
         let mut state=self.0.lock().unwrap();
         let mut fence=None;
+        let mut action_id = None;
         let mut command = None;
         if let Some(context)=context {
             state.names.insert(key,name);
@@ -155,13 +332,25 @@ impl ActionTracker {
                 context.accepted.store(true,Ordering::Release);
                 fence=p.zone_epoch.map(|epoch|(epoch,context.id));
                 command = context.packet_command;
+                action_id = Some(context.id);
                 if !awaited {state.queued.entry(key).or_default().push(context.id);}
             }
         }
+        let claim = action_id.and_then(|id| {
+            let pending = &state.pending[&id];
+            pending.claim.clone().map(|slot| ClaimBinding {
+                id,
+                slot,
+                allow_dead: pending.spans_fences || pending.kind == "attack_off",
+            })
+        });
         if fifo {
-            state.fifo_fences.entry(key).or_default().push_back(FifoEntry { fence, command });
+            state.fifo_fences.entry(key).or_default().push_back(FifoEntry { fence, command, claim });
         } else {
             if let Some(fence) = fence { state.fences.insert(key, fence); }
+            if let Some(binding) = claim {
+                state.slot_claims.insert(key, binding);
+            }
             Self::replace_packet_command(&mut state, key, command);
         }
     }
@@ -186,49 +375,69 @@ impl ActionTracker {
     pub(crate) fn replace_with_safety(&self, key: usize, command: Option<&str>) {
         let mut state = self.0.lock().unwrap();
         state.fences.remove(&key);
-        let replaced = state.queued.remove(&key).unwrap_or_default();
+        let mut replaced = state.queued.remove(&key).unwrap_or_default();
+        if let Some(binding) = state.slot_claims.remove(&key) {
+            binding.slot.try_cancel("superseded_by_safety_command");
+            if !replaced.contains(&binding.id) { replaced.push(binding.id); }
+        }
         Self::replace_packet_command(&mut state, key, command.map(Arc::from));
         drop(state);
         for id in replaced {
-            self.finish(id, "refused", "superseded_by_safety_command");
+            self.cancel_entry(id, "superseded_by_safety_command");
         }
-    }
-
-    pub(crate) fn take_packet_command(&self, key: usize) -> PacketCommand {
-        self.0.lock().unwrap().packet_commands.remove(&key)
     }
 
     /// FIFO metadata has one entry per payload, including unscoped graphical messages.
     pub(crate) fn drain_fifo(&self, key: usize, len: usize) -> Vec<Result<PacketCommand, ()>> {
         let mut state=self.0.lock().unwrap();
         let mut fences=state.fifo_fences.remove(&key).unwrap_or_default();
-        let mut stale=HashSet::new();
+        let mut stale=HashMap::new();
         let keep=(0..len).map(|_| {
             let Some(entry) = fences.pop_front() else { return Ok(None); };
             match entry.fence {
                 Some((epoch, id)) if epoch != state.zone_epoch => {
-                    stale.insert(id);
+                    stale.insert(id, "stale_zone_epoch_before_dispatch");
                     Err(())
                 }
-                _ => Ok(entry.command),
+                _ => {
+                    if let Some(binding) = entry.claim {
+                        if let Err(reason) = binding.try_claim(&state) {
+                            stale.insert(binding.id, reason);
+                            return Err(());
+                        }
+                    }
+                    Ok(entry.command)
+                },
             }
         }).collect();
         if let Some(ids)=state.queued.remove(&key) {
-            state.drained.entry(key).or_default().extend(ids.into_iter().filter(|id|!stale.contains(id)));
+            state.drained.entry(key).or_default().extend(ids.into_iter().filter(|id|!stale.contains_key(id)));
         }
         drop(state);
-        for id in stale {self.finish(id,"refused","stale_zone_epoch_before_dispatch");}
+        for (id, reason) in stale {self.finish(id,"refused",reason);}
         keep
     }
-    pub(crate) fn drain(&self, key: usize) -> Result<PacketCommand, ()> {
+    pub(crate) fn has_claim(&self, key: usize) -> bool {
+        self.0.lock().unwrap().slot_claims.contains_key(&key)
+    }
+
+    pub(crate) fn drain(&self, key: usize) -> Result<PacketCommand, &'static str> {
         let mut state = self.0.lock().unwrap();
         let command = state.packet_commands.remove(&key);
+        if let Some(binding) = state.slot_claims.remove(&key) {
+            if let Err(reason) = binding.try_claim(&state) {
+                state.queued.remove(&key);
+                drop(state);
+                self.finish(binding.id, "refused", reason);
+                return Err(reason);
+            }
+        }
         if let Some((expected, id)) = state.fences.remove(&key) {
             if expected != state.zone_epoch {
                 state.queued.remove(&key);
                 drop(state);
                 self.finish(id, "refused", "stale_zone_epoch_before_dispatch");
-                return Err(());
+                return Err("stale_zone_epoch_before_dispatch");
             }
         }
         if let Some(ids) = state.queued.remove(&key) { state.drained.entry(key).or_default().extend(ids); }
@@ -301,12 +510,12 @@ impl crate::CommandState {
     pub(crate) fn dequeue_checked_with_command<T>(
         &self,
         slot: &Mutex<Option<T>>,
-    ) -> Result<Option<TracedRequest<T>>, T> {
+    ) -> Result<Option<TracedRequest<T>>, (T, &'static str)> {
         let mut value = slot.lock().unwrap();
         let Some(payload) = value.take() else { return Ok(None); };
         match self.actions.drain(slot as *const _ as usize) {
             Ok(command) => Ok(Some((payload, command))),
-            Err(()) => Err(payload),
+            Err(reason) => Err((payload, reason)),
         }
     }
 }
@@ -535,5 +744,26 @@ mod mixed_fifo_epoch_tests {
         tracker.set_zone_epoch(2);
         let messages=command.take_chat_send();assert_eq!(messages.len(),1);assert_eq!(messages[0].text,"current");
         let events=tracker.take_events();assert_eq!(events.len(),1);assert_eq!(events[0].result,"refused");
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+    use crate::CommandState;
+    use std::time::Instant as WallInstant;
+
+    #[tokio::test]
+    async fn watchdog_cancels_an_untaken_headless_request_as_dispatch_timeout() {
+        let command = CommandState::default();
+        let tracker = command.actions();
+        let claim = Arc::new(ClaimSlot::new(0, WallInstant::now() - Duration::from_secs(3)));
+        let context = tracker.begin_claim("target", "target", claim, false);
+        context.scope(async { assert!(command.request_target(7)); }).await;
+        tracker.expire();
+        assert!(command.take_target().is_none());
+        let events = tracker.take_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!((events[0].result.as_str(), events[0].reason.as_str()), ("refused", "dispatch_timeout"));
     }
 }
