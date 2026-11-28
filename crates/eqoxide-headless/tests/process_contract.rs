@@ -96,3 +96,11 @@ fn printed_ephemeral_port_is_listening_and_sighup_exits_before_ready() {
     let exit = assert_exit(&output, 0, "signal_logout", true);
     assert_eq!(exit["observed"], "before_ready");
 }
+
+
+#[test]
+fn zero_readiness_timeout_is_a_profile_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = profile(dir.path(), 1, Some(0));
+    assert_exit(&binary(&profile).output().unwrap(), 2, "profile_error", false);
+}

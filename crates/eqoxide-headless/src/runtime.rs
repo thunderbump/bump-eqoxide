@@ -1,7 +1,7 @@
 //! CPU host for the normal login/world/zone session and the shared physical controller.
 use crate::{
     control::{AdmittedCommand, CommandStatus as Status, Control, Operation},
-    process::{stdout_line, Exit, Readiness, Status as ExitStatus},
+    process::{Exit, Process, Status as ExitStatus, LOGOUT_DEADLINE},
     profile::Profile,
 };
 use eqoxide_command::CommandState;
@@ -1096,43 +1096,12 @@ impl Host {
         Ok(ready)
     }
 }
-const LOGOUT_DEADLINE: Duration = Duration::from_secs(8);
-
-struct Signals {
-    interrupt: tokio::signal::unix::Signal,
-    terminate: tokio::signal::unix::Signal,
-    hangup: tokio::signal::unix::Signal,
-}
-
-impl Signals {
-    fn new() -> std::io::Result<Self> {
-        use tokio::signal::unix::{signal, SignalKind};
-        Ok(Self {
-            interrupt: signal(SignalKind::interrupt())?,
-            terminate: signal(SignalKind::terminate())?,
-            hangup: signal(SignalKind::hangup())?,
-        })
-    }
-
-    async fn recv(&mut self) {
-        tokio::select! {
-            _ = self.interrupt.recv() => {}
-            _ = self.terminate.recv() => {}
-            _ = self.hangup.recv() => {}
-        }
-    }
-}
-
 fn internal_error(detail: impl std::fmt::Display) -> Exit {
     tracing::error!("{detail}");
     Exit::new(ExitStatus::InternalError, None)
 }
 
-pub async fn run(profile: Profile) -> Exit {
-    let signals = match Signals::new() {
-        Ok(signals) => signals,
-        Err(error) => return internal_error(error),
-    };
+pub async fn run(profile: Profile, process: &Process) -> Exit {
     // Bind before opening any gameplay connection: a busy control port fails without logging in.
     let listener = match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, profile.api_port)).await {
         Ok(listener) => listener,
@@ -1144,25 +1113,28 @@ pub async fn run(profile: Profile) -> Exit {
     let bound_at = Instant::now();
     let api_port = match listener.local_addr() {
         Ok(address) => address.port(),
-        Err(error) => return internal_error(error).at(bound_at),
+        Err(error) => return internal_error(error),
     };
-    stdout_line(format_args!("API_PORT={api_port}"));
-    run_bound(profile, listener, api_port, bound_at, signals).await
+    let (zone_failure, zone_failures) = tokio::sync::mpsc::unbounded_channel();
+    let lifecycle = Arc::new(HeadlessLifecycle::new(zone_failure));
+    process.bound(bound_at, Duration::from_millis(profile.ready_timeout_ms), api_port, lifecycle.clone());
+    run_bound(profile, listener, bound_at, lifecycle, zone_failures, process).await
 }
 
 async fn run_bound(
     profile: Profile,
     listener: tokio::net::TcpListener,
-    api_port: u16,
     bound_at: Instant,
-    mut signals: Signals,
+    lifecycle: Arc<HeadlessLifecycle>,
+    mut zone_failures: tokio::sync::mpsc::UnboundedReceiver<u64>,
+    process: &Process,
 ) -> Exit {
     let session = format!(
         "{}-{}",
         std::process::id(),
         match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
             Ok(elapsed) => elapsed.as_nanos(),
-            Err(error) => return internal_error(error).at(bound_at),
+            Err(error) => return internal_error(error),
         }
     );
     let wiring = Wiring::new(profile.maps_dir.clone());
@@ -1171,7 +1143,7 @@ async fn run_bound(
     // share one origin.
     let control = match Control::new_at(session.clone(), profile.control_token.clone(), 65_536, 32_768, bound_at) {
         Ok(control) => control,
-        Err(error) => return internal_error(error).at(bound_at),
+        Err(error) => return internal_error(error),
     };
     let started = control.started();
     let trace = eqoxide_net::packet_telemetry::SessionTrace::new(started);
@@ -1202,11 +1174,9 @@ async fn run_bound(
         last_death_count: 0,
         published_position: None,
     };
-    let (net_tx, mut net) = tokio::sync::oneshot::channel();
     let (cancel_network, cancelled) = tokio::sync::oneshot::channel::<()>();
-    let (zone_failure, mut zone_failures) = tokio::sync::mpsc::unbounded_channel();
-    let lifecycle = Arc::new(HeadlessLifecycle::new(zone_failure));
     let network_lifecycle = lifecycle.clone();
+    let network_process = process.clone();
     let config = profile.login_config();
     let expected = profile.expected();
     let spawn = std::thread::Builder::new().name("headless-net".into()).spawn(move || {
@@ -1227,70 +1197,36 @@ async fn run_bound(
             })
         }))
         .unwrap_or_else(|_| Ok(Some(LoginEnd::Gameplay(GameplayEnd::Panicked { logout_sent: false }))));
-        let _ = net_tx.send(result);
+        match result {
+            Ok(Some(end)) => network_process.network_ended(Ok(end)),
+            Err(error) => network_process.network_ended(Err(error)),
+            Ok(None) => {}
+        }
     });
     if let Err(error) = spawn {
         host.finish_session(&wiring.snapshot.load());
         api.abort();
-        return internal_error(error).at(started);
+        return internal_error(error);
     }
 
     let mut interval = tokio::time::interval(Duration::from_millis(20));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut previous = Instant::now();
     let mut frame = Frame::new(previous);
-    let readiness = Readiness::new(api_port, &session, &lifecycle.ready_once);
-    let ready_timeout = Duration::from_millis(profile.ready_timeout_ms);
-    let mut signal_seen = false;
     let mut host_error = None;
     let exit = loop {
-        let signal = tokio::select! {
-            biased;
-            _ = signals.recv() => true,
-            _ = interval.tick() => false,
-        };
+        interval.tick().await;
         let now = Instant::now();
         let dt = (now - previous).as_secs_f32().min(0.05);
         previous = now;
         let ready_once = lifecycle.ready_once.load(Ordering::Acquire);
         let mut exit = host_error.take();
-        let mut terminal = None;
-        if signal {
-            if !ready_once {
-                Exit::consider(&mut exit, Exit::new(ExitStatus::SignalLogout, None).observed("before_ready"));
-            } else if signal_seen {
-                Exit::consider(&mut exit, Exit::new(ExitStatus::SignalForced, None));
-            } else {
-                lifecycle.signal_logout(now);
-            }
-            signal_seen = true;
-        }
-        let network = net.try_recv();
-        let logout = lifecycle.logout();
-        match network {
-            Ok(Ok(Some(end))) => {
-                terminal = Some(end.event_reason().to_owned());
-                let report = Exit::from_network(end, ready_once, logout.as_ref());
-                Exit::consider(&mut exit, report);
-            }
-            Ok(Err(error)) => Exit::consider(&mut exit, error),
-            Ok(Ok(None)) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                Exit::consider(&mut exit, internal_error("network owner ended without an outcome"));
-            }
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
-        }
+        let terminal = process.poll_exit(now, &mut exit);
         let gs = wiring.snapshot.load_full();
         if ready_once {
             while let Ok(epoch) = zone_failures.try_recv() {
                 control.publish_event(json!({"kind":"zone_failed","zone_epoch":epoch}));
             }
-            if let Some(start) = &logout {
-                if now.saturating_duration_since(start.at) >= LOGOUT_DEADLINE {
-                    Exit::consider(&mut exit, Exit::logout_incomplete(start));
-                }
-            }
-        } else if now.duration_since(started) >= ready_timeout {
-            Exit::consider(&mut exit, Exit::new(ExitStatus::NeverReady, None));
         }
         if api.is_finished() {
             Exit::consider(&mut exit, internal_error("control HTTP server ended"));
@@ -1348,19 +1284,26 @@ async fn run_bound(
                 false
             }
         };
-        if !ready_once && started.elapsed() >= ready_timeout {
-            Exit::consider(&mut exit, Exit::new(ExitStatus::NeverReady, None));
-        }
+        // The frame can block in map loading. Re-read the network outcome before a timeout
+        // wins, and finish against its latest snapshot if it arrived during the frame.
+        let latest_terminal = process.poll_exit(Instant::now(), &mut exit);
         if let Some(exit) = exit {
-            if terminal.is_none() && lifecycle.panic_started().is_some_and(|at| at.elapsed() < LOGOUT_DEADLINE) {
+            if latest_terminal.is_none() && lifecycle.panic_started().is_some_and(|at| at.elapsed() < LOGOUT_DEADLINE) {
                 continue;
             }
-            host.finish_session(&gs);
+            process.host_ending(&exit);
+            if terminal.is_none() {
+                if let Some(reason) = latest_terminal {
+                    control.close_admission();
+                    control.publish_event(json!({"kind":"session_ended","reason":reason}));
+                }
+            }
+            host.finish_session(&wiring.snapshot.load());
             break exit;
         }
         let ready = ready && lifecycle.logout().is_none();
         if ready && !ready_once {
-            readiness.publish(ready, host.epoch, &mut std::io::stdout().lock());
+            process.announce_ready(&session, host.epoch);
         }
         if lifecycle.logout().is_none()
             && AssertUnwindSafe(async {
@@ -1373,13 +1316,101 @@ async fn run_bound(
     };
     drop(cancel_network);
     api.abort();
-    exit.at(started)
+    exit
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use eqoxide_zone_geometry::collision::ServerTriangle;
+    #[test]
+    fn finish_session_closes_a_poisoned_journal() {
+        let host = host();
+        host.control.poison_journal();
+        host.finish_session(&GameState::new());
+        assert!(host.control.is_closed());
+    }
+
+    #[test]
+    fn watchdog_exits_while_map_read_is_blocked() {
+        use std::process::{Command, Stdio};
+        const MAP_DIR: &str = "EQOXIDE_TEST_BLOCKED_MAP_DIR";
+        const QUEUE_FAILURE: &str = "EQOXIDE_TEST_BLOCKED_MAP_FAILURE";
+        if let Some(dir) = std::env::var_os(MAP_DIR) {
+            let dir = std::path::PathBuf::from(dir);
+            let mut host = host();
+            let process = Process::default();
+            process.start_watchdog().unwrap();
+            let (events, _) = tokio::sync::mpsc::unbounded_channel();
+            let lifecycle = Arc::new(HeadlessLifecycle::new(events));
+            let mut gs = GameState::new();
+            gs.player_id = 1;
+            gs.player_pos_known = true;
+            gs.world.new_zone_applied = true;
+            gs.world.zone_name = "blocked".into();
+            let started = Instant::now();
+            let mut frame = Frame::new(started);
+            process.bound(started, Duration::from_millis(250), 1, lifecycle);
+            let mut exit = None;
+            let terminal = process.poll_exit(started, &mut exit);
+            assert!(terminal.is_none() && exit.is_none());
+
+            let _ = host.frame(
+                &gs, &mut frame, &terminal, &|| false,
+                &|| Link { tick_age: 0, inbound_age: 0, link_age: 0, dropped: false },
+                started, 0.02, started, &Arc::new(std::sync::RwLock::new(None)),
+                &mut |zone| {
+                    if std::env::var_os(QUEUE_FAILURE).is_some() {
+                        process.network_ended(Ok(LoginEnd::Failed {
+                            zone_entry: true, detail: "fixture zone-entry failure".into(),
+                        }));
+                    }
+                    std::fs::write(dir.join("loading"), b"").unwrap();
+                    load_collision(&dir, zone)
+                },
+            );
+            panic!("the FIFO map read should stay blocked");
+        }
+
+        for (queued, code, status) in [(false, 7, "never_ready"), (true, 4, "login_failed")] {
+            let dir = tempfile::tempdir().unwrap();
+            assert!(Command::new("mkfifo").arg(dir.path().join("blocked.map"))
+                .status().unwrap().success());
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "runtime::tests::watchdog_exits_while_map_read_is_blocked", "--nocapture", "--quiet"])
+                .env(MAP_DIR, dir.path()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            if queued {
+                child.env(QUEUE_FAILURE, "1");
+            }
+            let mut child = child.spawn().unwrap();
+            let limit = Instant::now() + Duration::from_secs(4);
+            loop {
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                if Instant::now() >= limit {
+                    child.kill().unwrap();
+                    let output = child.wait_with_output().unwrap();
+                    panic!("watchdog did not exit while the map read was blocked: {output:?}");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            let output = child.wait_with_output().unwrap();
+            assert!(dir.path().join("loading").exists(), "host did not start reading the map: {output:?}");
+            assert_eq!(output.status.code(), Some(code), "{output:?}");
+            let stdout = std::str::from_utf8(&output.stdout).unwrap();
+            let mut records = stdout.lines().filter_map(|line| line.strip_prefix("EQOXIDE_EXIT "));
+            let record: Value = serde_json::from_str(records.next().expect("watchdog exit record")).unwrap();
+            assert!(records.next().is_none());
+            assert_eq!(record["status"], status);
+            assert!(record["clock_ms"].as_u64().unwrap() >= 250);
+            if queued {
+                assert_eq!(record["reason"], "zone_entry");
+            }
+        }
+    }
+
     pub(super) fn host() -> Host {
         host_with_wiring(&Wiring::new("/unused".into()))
     }

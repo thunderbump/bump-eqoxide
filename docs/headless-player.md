@@ -47,7 +47,7 @@ The example is the selected ordinary human monk combination on staging, not a ge
 
 The listener binds to loopback before login. Set `api_port` to 0 to let the OS choose the port.
 World selection requires exactly one advertised entry matching both name and host. Login is
-attempted once. The optional `ready_timeout_ms` starts at bind and defaults to 120000.
+attempted once. The optional `ready_timeout_ms` must be positive. It starts at bind and defaults to 120000.
 
 Read the process's stdout for the launcher protocol. Each record is one line. Logs go to stderr,
 with filtering controlled by `RUST_LOG`.
@@ -62,6 +62,7 @@ SIGINT, SIGTERM and SIGHUP request normal logout. SIGTERM is the fast logout for
 fixtures. Before the first Ready, a signal ends startup with `signal_logout` and
 `observed: "before_ready"`. A second signal during logout forces exit. The logout deadline is
 8 seconds. If it expires, `logout_incomplete` carries `reason: "camp"` or `reason: "signal"`.
+The watchdog can report the exit and stop the process while the host is blocked in map I/O.
 
 `camp` starts the ordinary approximately 30-second camp before logout. Its command ID appears
 in the `camped` exit record. `camp_timer_completed_logout_sent` means the client handed the logout

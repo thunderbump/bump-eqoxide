@@ -469,7 +469,8 @@ async fn gameplay_loop(
             }
             let mut logout_sent = false;
             perform_clean_shutdown(s, rx, &mut logout_sent).await;
-            return GameplayEnd::Logout { loss: None };
+            let loss = session_loss(&net_health, headless.is_some());
+            return GameplayEnd::Logout { loss };
         }
         if let Some(loss) = loss {
             tracing::warn!("EQ: session lost ({})", loss.reason());
@@ -3470,8 +3471,12 @@ mod wedge_timeline_tests {
 mod shutdown_completion_tests {
     use super::*;
 
-    async fn gameplay_end(net_health: eqoxide_ipc::NetHealthShared, shutting_down: bool) -> GameplayEnd {
-        let (stream, rx) = crate::transport::test_stream_with_health(0, 0, net_health.clone()).await;
+    async fn gameplay_end(
+        net_health: eqoxide_ipc::NetHealthShared,
+        shutting_down: bool,
+        disconnect_during_flush: bool,
+    ) -> GameplayEnd {
+        let (stream, rx, peer, address) = crate::transport::test_stream_with_peer(net_health.clone()).await;
         let slots = crate::action_loop::ActionLoopSlots {
             world: Default::default(),
             quest: Default::default(),
@@ -3500,22 +3505,43 @@ mod shutdown_completion_tests {
         };
         let (zone_failures, _events) = tokio::sync::mpsc::unbounded_channel();
         let headless = HeadlessLifecycle::new(zone_failures);
-        tokio::time::timeout(Duration::from_secs(2), run_gameplay(
+        let gameplay = run_gameplay(
             stream, rx, GameState::new(), "Synthetic".into(), ActionLoop::new(slots),
             credentials, lifecycle, Some(&headless),
-        )).await.expect("host must observe the network outcome")
+        );
+        let reply = async {
+            if disconnect_during_flush {
+                let mut datagram = [0; 512];
+                // Wait for the client's logout before ending the session.
+                peer.recv_from(&mut datagram).await.unwrap();
+                peer.send_to(&[0, OP_SESSION_DISC], address).await.unwrap();
+            }
+        };
+        let (end, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(gameplay, reply)
+        }).await.expect("host must observe the network outcome");
+        end
     }
 
     #[tokio::test]
     async fn clean_logout_returns_to_the_host_without_reconnecting() {
-        assert_eq!(gameplay_end(Default::default(), true).await, GameplayEnd::Logout { loss: None });
+        assert_eq!(gameplay_end(Default::default(), true, false).await, GameplayEnd::Logout { loss: None });
+    }
+
+    #[tokio::test]
+    async fn logout_reports_a_disconnect_seen_during_the_flush() {
+        let cause = eqoxide_ipc::SessionDropCause::ServerDisconnect;
+        assert_eq!(
+            gameplay_end(Default::default(), true, true).await,
+            GameplayEnd::Logout { loss: Some(SessionLoss::Transport(cause)) },
+        );
     }
 
     #[tokio::test]
     async fn fifteen_seconds_of_silence_ends_a_running_session() {
         let health: eqoxide_ipc::NetHealthShared = Default::default();
         health.lock().unwrap().last_datagram = Instant::now() - Duration::from_secs(15);
-        assert_eq!(gameplay_end(health, false).await, GameplayEnd::SessionLost(SessionLoss::LinkSilence));
+        assert_eq!(gameplay_end(health, false, false).await, GameplayEnd::SessionLost(SessionLoss::LinkSilence));
     }
 
     #[tokio::test]
@@ -3526,7 +3552,7 @@ mod shutdown_completion_tests {
             panic!("poison transport health");
         });
         let trace = crate::packet_telemetry::SessionTrace::new(Instant::now());
-        let end = crate::transport::with_packet_trace(trace.clone(), gameplay_end(health, false)).await;
+        let end = crate::transport::with_packet_trace(trace.clone(), gameplay_end(health, false, false)).await;
         assert_eq!(end, GameplayEnd::Panicked { logout_sent: true });
         let packets = trace.page(0, 10, Some(crate::packet_telemetry::opcode_name(OP_LOGOUT)), None).packets;
         assert_eq!(packets.len(), 1);

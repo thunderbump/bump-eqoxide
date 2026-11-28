@@ -82,7 +82,8 @@ impl Profile {
         Ok(profile)
     }
     fn validate(&self) -> Result<(), String> {
-        if self.control_token.len() < 32
+        if self.ready_timeout_ms == 0
+            || self.control_token.len() < 32
             || self.control_token.len() > 256
             || !self.control_token.bytes().all(|c| c.is_ascii_graphic())
             || self.expected_world.name.is_empty()

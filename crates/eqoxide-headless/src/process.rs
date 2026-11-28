@@ -1,13 +1,16 @@
 //! Launcher-facing process records and A6 exit precedence.
 use eqoxide_net::{
-    gameplay::{GameplayEnd, LogoutInitiator, LogoutStart, SessionLoss},
+    gameplay::{GameplayEnd, HeadlessLifecycle, LogoutInitiator, LogoutStart, SessionLoss},
     login::LoginEnd,
 };
 use serde::Serialize;
 use std::{
-    io::Write,
-    sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
+    io::{self, Write},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex, MutexGuard,
+    },
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -43,7 +46,7 @@ impl Status {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Exit {
     pub status: Status,
     reason: Option<&'static str>,
@@ -62,12 +65,7 @@ impl Exit {
         self
     }
 
-    pub(crate) fn at(mut self, started: Instant) -> Self {
-        self.clock_ms = started.elapsed().as_millis() as u64;
-        self
-    }
-
-    pub fn print(&self) {
+    fn print(&self) {
         stdout_line(format_args!("EQOXIDE_EXIT {}", serde_json::to_string(self).unwrap()));
     }
 
@@ -88,8 +86,7 @@ impl Exit {
     pub(crate) fn from_network(end: LoginEnd, ready_once: bool, logout: Option<&LogoutStart>) -> Self {
         use GameplayEnd::*;
         match end {
-            LoginEnd::Failed { zone_entry, detail } => {
-                tracing::error!("{detail}");
+            LoginEnd::Failed { zone_entry, .. } => {
                 Self::new(Status::LoginFailed, zone_entry.then_some("zone_entry"))
             }
             LoginEnd::Gameplay(Panicked { logout_sent }) => {
@@ -123,7 +120,209 @@ impl Exit {
     }
 }
 
-pub(crate) fn stdout_line(line: std::fmt::Arguments<'_>) {
+pub(crate) const LOGOUT_DEADLINE: Duration = Duration::from_secs(8);
+
+/// Owns the launcher clock and output across the host, network owner, and watchdog.
+#[derive(Clone, Default)]
+pub struct Process(Arc<Mutex<ProcessState>>);
+
+#[derive(Default)]
+struct ProcessState {
+    bound: Option<Bound>,
+    network_exit: Option<Exit>,
+    network_event: Option<String>,
+    host_exit: Option<Exit>,
+    signal_seen: bool,
+}
+
+struct Bound {
+    started: Instant,
+    ready_timeout: Duration,
+    api_port: u16,
+    lifecycle: Arc<HeadlessLifecycle>,
+}
+
+impl Process {
+    fn state(&self) -> MutexGuard<'_, ProcessState> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Wait for the independent runtime to register signals before loading the profile.
+    pub fn start_watchdog(&self) -> io::Result<()> {
+        let (registered, registration) = mpsc::sync_channel(0);
+        let process = self.clone();
+        std::thread::Builder::new().name("headless-watchdog".into()).spawn(move || {
+            let setup = tokio::runtime::Builder::new_current_thread().enable_all().build()
+                .and_then(|runtime| {
+                    let signals = runtime.block_on(async { Signals::new() })?;
+                    Ok((runtime, signals))
+                });
+            match setup {
+                Ok((runtime, signals)) => {
+                    if registered.send(Ok(())).is_ok() {
+                        runtime.block_on(process.watch(signals));
+                    }
+                }
+                Err(error) => { let _ = registered.send(Err(error)); }
+            }
+        })?;
+        registration.recv().map_err(io::Error::other)?
+    }
+
+    async fn watch(&self, mut signals: Signals) {
+        // Camp initiation is published by the network owner. Check its deadline without
+        // depending on the host loop, which can block in synchronous map I/O.
+        let mut interval = tokio::time::interval(Duration::from_millis(10));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let signal = tokio::select! {
+                biased;
+                _ = signals.recv() => true,
+                _ = interval.tick() => false,
+            };
+            let mut state = self.state();
+            if let Some(exit) = state.watchdog_exit(Instant::now(), signal) {
+                state.finish(exit);
+            }
+        }
+    }
+
+    pub(crate) fn bound(
+        &self,
+        started: Instant,
+        ready_timeout: Duration,
+        api_port: u16,
+        lifecycle: Arc<HeadlessLifecycle>,
+    ) {
+        let mut state = self.state();
+        state.bound = Some(Bound { started, ready_timeout, api_port, lifecycle });
+        stdout_line(format_args!("API_PORT={api_port}"));
+    }
+
+    pub(crate) fn announce_ready(&self, session: &str, epoch: u64) {
+        let state = self.state();
+        let Some(bound) = &state.bound else { return };
+        if state.network_exit.is_some() || state.deadline(Instant::now()).is_some() {
+            return;
+        }
+        Readiness::new(bound.api_port, session, &bound.lifecycle.ready_once)
+            .publish(true, epoch, &mut io::stdout().lock());
+    }
+
+    pub(crate) fn network_ended(&self, result: Result<LoginEnd, Exit>) {
+        let mut state = self.state();
+        if state.network_exit.is_some() {
+            return;
+        }
+        state.network_exit = Some(match result {
+            Ok(end) => {
+                state.network_event = Some(end.event_reason().to_owned());
+                let logout = state.bound.as_ref().and_then(|bound| bound.lifecycle.logout());
+                Exit::from_network(end, state.is_ready(), logout.as_ref())
+            }
+            Err(exit) => exit,
+        });
+    }
+
+    /// Re-read after a frame, since an exit can be queued while the host is blocked.
+    pub(crate) fn poll_exit(&self, now: Instant, exit: &mut Option<Exit>) -> Option<String> {
+        let state = self.state();
+        state.consider_recorded(exit);
+        if let Some(deadline) = state.deadline(now) {
+            Exit::consider(exit, deadline);
+        }
+        state.network_event.clone()
+    }
+
+    pub(crate) fn host_ending(&self, exit: &Exit) {
+        Exit::consider(&mut self.state().host_exit, exit.clone());
+    }
+
+    pub fn finish(&self, exit: Exit) -> ! {
+        self.state().finish(exit)
+    }
+}
+
+impl ProcessState {
+    fn is_ready(&self) -> bool {
+        self.bound.as_ref().is_some_and(|bound| bound.lifecycle.ready_once.load(Ordering::Acquire))
+    }
+
+    fn deadline(&self, now: Instant) -> Option<Exit> {
+        let bound = self.bound.as_ref()?;
+        if !self.is_ready() && now.saturating_duration_since(bound.started) >= bound.ready_timeout {
+            return Some(Exit::new(Status::NeverReady, None));
+        }
+        let logout = bound.lifecycle.logout()?;
+        (now.saturating_duration_since(logout.at) >= LOGOUT_DEADLINE)
+            .then(|| Exit::logout_incomplete(&logout))
+    }
+
+    fn consider_recorded(&self, exit: &mut Option<Exit>) {
+        for recorded in [&self.host_exit, &self.network_exit].into_iter().flatten() {
+            Exit::consider(exit, recorded.clone());
+        }
+    }
+
+    fn watchdog_exit(&mut self, now: Instant, signal: bool) -> Option<Exit> {
+        let mut exit = self.deadline(now);
+        if signal {
+            if !self.is_ready() {
+                Exit::consider(&mut exit, Exit::new(Status::SignalLogout, None).observed("before_ready"));
+            } else if self.signal_seen {
+                Exit::consider(&mut exit, Exit::new(Status::SignalForced, None));
+            } else if let Some(bound) = &self.bound {
+                bound.lifecycle.signal_logout(now);
+            }
+            self.signal_seen = true;
+        }
+        // A network failure recorded while the host is busy must still win over a timeout
+        // or signal when A6 gives it precedence.
+        exit.as_ref()?;
+        self.consider_recorded(&mut exit);
+        exit
+    }
+
+    fn finish(&self, candidate: Exit) -> ! {
+        let mut exit = Some(candidate);
+        self.consider_recorded(&mut exit);
+        let mut exit = exit.unwrap();
+        if let Some(bound) = &self.bound {
+            exit.clock_ms = bound.started.elapsed().as_millis() as u64;
+        }
+        // The caller holds the shared output lock until process exit. This is the print-once
+        // guard for both normal cleanup and the watchdog, and keeps EXIT last on stdout.
+        exit.print();
+        std::process::exit(exit.status.code());
+    }
+}
+
+struct Signals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+    hangup: tokio::signal::unix::Signal,
+}
+
+impl Signals {
+    fn new() -> io::Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
+        })
+    }
+
+    async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {}
+            _ = self.terminate.recv() => {}
+            _ = self.hangup.recv() => {}
+        }
+    }
+}
+
+fn stdout_line(line: std::fmt::Arguments<'_>) {
     write_line(&mut std::io::stdout().lock(), line);
 }
 
@@ -156,6 +355,66 @@ impl<'a> Readiness<'a> {
 mod tests {
     use super::*;
     use eqoxide_ipc::SessionDropCause;
+
+    fn test_bound(process: &Process, started: Instant, ready: bool) -> Arc<HeadlessLifecycle> {
+        let (zone_failures, _) = tokio::sync::mpsc::unbounded_channel();
+        let lifecycle = Arc::new(HeadlessLifecycle::new(zone_failures));
+        lifecycle.ready_once.store(ready, Ordering::Release);
+        process.state().bound = Some(Bound {
+            started, ready_timeout: Duration::from_millis(250), api_port: 1,
+            lifecycle: lifecycle.clone(),
+        });
+        lifecycle
+    }
+
+    #[test]
+    fn post_frame_poll_gives_a_queued_zone_entry_failure_precedence_over_timeout() {
+        let process = Process::default();
+        let started = Instant::now();
+        test_bound(&process, started, false);
+        let mut exit = None;
+        assert!(process.poll_exit(started, &mut exit).is_none());
+        assert!(exit.is_none());
+
+        process.network_ended(Ok(LoginEnd::Failed { zone_entry: true, detail: "fixture".into() }));
+        assert_eq!(
+            process.poll_exit(started + Duration::from_millis(350), &mut exit).as_deref(),
+            Some("fixture"),
+        );
+        assert_eq!(exit.unwrap(), Exit::new(Status::LoginFailed, Some("zone_entry")));
+    }
+
+    #[test]
+    fn watchdog_checks_the_deadline_from_the_first_signal() {
+        let process = Process::default();
+        let started = Instant::now();
+        let lifecycle = test_bound(&process, started, true);
+        let mut state = process.state();
+
+        assert!(state.watchdog_exit(started, true).is_none());
+        assert_eq!(lifecycle.logout().unwrap().at, started);
+        assert!(state.watchdog_exit(started + LOGOUT_DEADLINE - Duration::from_millis(1), false).is_none());
+        assert_eq!(
+            state.watchdog_exit(started + LOGOUT_DEADLINE, false).unwrap(),
+            Exit::new(Status::LogoutIncomplete, Some("signal")),
+        );
+    }
+
+    #[test]
+    fn watchdog_forces_the_second_signal_unless_network_panic_is_decided() {
+        for decided in [false, true] {
+            let process = Process::default();
+            let now = Instant::now();
+            test_bound(&process, now, true);
+            assert!(process.state().watchdog_exit(now, true).is_none());
+            if decided {
+                process.network_ended(Ok(LoginEnd::Gameplay(GameplayEnd::Panicked { logout_sent: true })));
+            }
+
+            let exit = process.state().watchdog_exit(now, true).unwrap();
+            assert_eq!(exit.status, if decided { Status::NetworkPanic } else { Status::SignalForced });
+        }
+    }
 
     #[test]
     fn exit_codes_and_names_match_a6() {
