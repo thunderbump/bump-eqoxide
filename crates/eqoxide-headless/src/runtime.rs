@@ -1627,6 +1627,58 @@ fn load_collision(dir: &std::path::Path, zone: &str) -> Result<(Arc<Collision>, 
     ))
 }
 
+/// How long one zone's geometry load may run before the session fails with `map_load_timeout`
+/// (central-6ly1.11 F10). It starts when the host starts the load; see "Timers" in
+/// docs/headless-player.md.
+pub(crate) const MAP_LOAD_DEADLINE: Duration = Duration::from_secs(60);
+
+/// `MAP_LOAD_DEADLINE`, which a test may shorten for the `run_host` on its own thread. The knob
+/// is compiled only into test builds, so the shipped binary always uses the constant.
+fn map_load_deadline() -> Duration {
+    #[cfg(test)]
+    if let Some(deadline) = tests::MAP_LOAD_DEADLINE_FOR_TEST.with(std::cell::Cell::get) {
+        return deadline;
+    }
+    MAP_LOAD_DEADLINE
+}
+
+type LoadResult = Result<(Arc<Collision>, Value), String>;
+/// Starts a zone's geometry load and returns where its one result will arrive.
+type StartLoad<'a> = dyn FnMut(&str) -> std::sync::mpsc::Receiver<LoadResult> + 'a;
+
+/// Runs `load` on its own detached thread, so a slow or blocked map read never holds the host
+/// loop (F10). Nothing joins the thread: the process exits through `ProcessState::finish` and
+/// `std::process::exit` whether it is still blocked or not, and a result nobody waits for any
+/// more is dropped.
+fn off_loop_loader(
+    load: impl Fn(&str) -> LoadResult + Send + Sync + 'static,
+) -> impl FnMut(&str) -> std::sync::mpsc::Receiver<LoadResult> + Send {
+    let load = Arc::new(load);
+    move |zone| {
+        let (result, receiver) = std::sync::mpsc::sync_channel(1);
+        let (load, zone) = (load.clone(), zone.to_owned());
+        let send = result.clone();
+        let spawned = std::thread::Builder::new().name("headless-map-load".into()).spawn(move || {
+            let loaded = std::panic::catch_unwind(AssertUnwindSafe(|| load(&zone)))
+                .unwrap_or_else(|_| Err("map load panicked".into()));
+            let _ = send.send(loaded);
+        });
+        if let Err(error) = spawned {
+            let _ = result.send(Err(format!("cannot start map load: {error}")));
+        }
+        receiver
+    }
+}
+
+/// A zone geometry load running off the host loop.
+struct MapLoad {
+    /// The zone and epoch it was started for: only a result for the current ones is installed.
+    zone: String,
+    epoch: u64,
+    started: Instant,
+    result: std::sync::mpsc::Receiver<LoadResult>,
+}
+
 /// Run-loop state that outlives one tick.
 struct Frame {
     col: Option<Arc<Collision>>,
@@ -1634,6 +1686,7 @@ struct Frame {
     geometry: Value,
     publish_at: Instant,
     published_ready_once: bool,
+    loading: Option<MapLoad>,
 }
 impl Frame {
     fn new(now: Instant) -> Self {
@@ -1643,7 +1696,13 @@ impl Frame {
             geometry: json!({"status":"unavailable","reason":"waiting_for_real_zone_entry"}),
             publish_at: now,
             published_ready_once: false,
+            loading: None,
         }
+    }
+
+    /// The running load has passed `deadline` since it started.
+    fn load_overdue(&self, now: Instant, deadline: Duration) -> bool {
+        self.loading.as_ref().is_some_and(|load| now.saturating_duration_since(load.started) >= deadline)
     }
 }
 /// The network link's ages, read once per tick.
@@ -1670,9 +1729,9 @@ impl Host {
         dt: f32,
         started: Instant,
         shared_collision: &SharedCollision,
-        load: &mut dyn FnMut(&str) -> Result<(Arc<Collision>, Value), String>,
+        load: &mut StartLoad<'_>,
     ) -> Result<bool, String> {
-        let Frame { col, loaded_zone, geometry, publish_at, published_ready_once } = frame;
+        let Frame { col, loaded_zone, geometry, publish_at, published_ready_once, loading } = frame;
         // Read once, so the admission decision and readiness agree within the frame.
         let shutdown = shutdown();
         if terminal.is_some() || shutdown {
@@ -1692,6 +1751,9 @@ impl Host {
             self.zone_in = ZoneIn::default();
             *col = None;
             loaded_zone.clear();
+            // The departed zone's load, if still running, is abandoned: its result can never be
+            // installed (the receiver is gone, and the install also checks the epoch).
+            *loading = None;
             *shared_collision.write().unwrap() = None;
             let mut view = self.controller_slots.controller_view.lock().unwrap();
             view.initialized = false;
@@ -1707,6 +1769,11 @@ impl Host {
             self.abandon_attack_offs();
             self.control.begin_shutdown();
         }
+        // A session that is ending installs no geometry, and its load deadline no longer runs:
+        // the logout deadline or the network outcome ends it instead.
+        if terminal.is_some() || shutdown {
+            *loading = None;
+        }
         // Native sends the destination's self spawn before OP_NewZone, so the position can be
         // known while `zone_name` still names the zone being left. Wait for the new zone itself.
         if terminal.is_none()
@@ -1717,18 +1784,47 @@ impl Host {
             && !gs.world.zone_name.is_empty()
             && *loaded_zone != gs.world.zone_name
         {
+            // The load runs off the loop (F10). Until it is installed there is no collision, so
+            // the session is not ready: admission refuses body commands `not_ready`, this fence
+            // settles any admitted before it, and the halt ends a running motion.
             self.control.set_ready(false);
             self.halt("loading_geometry", None);
             *loaded_zone = gs.world.zone_name.clone();
-            match load(loaded_zone) {
-                Ok((collision, metadata)) => {
-                    *shared_collision.write().unwrap() = Some(collision.clone());
-                    *col = Some(collision);
-                    *geometry = metadata;
+            *col = None;
+            *shared_collision.write().unwrap() = None;
+            *geometry = json!({"status":"unavailable","reason":"loading_geometry"});
+            // A load still running for another zone name is replaced, and its result dropped.
+            *loading = Some(MapLoad {
+                zone: loaded_zone.clone(),
+                epoch: self.epoch,
+                started: now,
+                result: load(loaded_zone),
+            });
+        }
+        // Poll in the same frame that started it, so a load that is already done installs at once.
+        let finished = loading.as_ref().and_then(|load| match load.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("map load ended without a result".into())),
+        });
+        if let Some(result) = finished {
+            let load = loading.take().expect("polled above");
+            // The epoch guard: a result is installed only for the zone and epoch it was started
+            // for, so a late load of a departed zone can never become this zone's collision.
+            if load.epoch == self.epoch && load.epoch == gs.zone_epoch && load.zone == *loaded_zone {
+                match result {
+                    Ok((collision, metadata)) => {
+                        *shared_collision.write().unwrap() = Some(collision.clone());
+                        *col = Some(collision);
+                        *geometry = metadata;
+                    }
+                    Err(reason) => {
+                        *geometry = json!({"status":"unavailable","reason":reason});
+                    }
                 }
-                Err(reason) => {
-                    *geometry = json!({"status":"unavailable","reason":reason});
-                }
+            } else {
+                // Not this zone's: discard it and let the next frame start the current zone's load.
+                loaded_zone.clear();
             }
         }
         if self.body.is_none()
@@ -1743,8 +1839,8 @@ impl Host {
                 self.heading = gs.player_heading;
             }
         }
-        // Read after the fences and the synchronous geometry load, as the network owner may have
-        // refreshed its health during the load.
+        // Read after the fences and the geometry install, so readiness and the published ages
+        // describe the same moment.
         let Link { tick_age, inbound_age, link_age, dropped } = link();
         let ready = terminal.is_none()
             && !shutdown
@@ -1840,6 +1936,7 @@ async fn run_bound(
         }
     );
     let wiring = Wiring::new(profile.maps_dir.clone());
+    let maps_dir = profile.maps_dir.clone();
     // 65 536 terminal receipts kept in full, 1 048 576 identities, a 32 768-event buffer (design
     // A3, A4). The control owns the host clock so every `at_ms`, `clock_ms` and packet `at_ms`
     // share one origin.
@@ -1931,7 +2028,7 @@ async fn run_bound(
         process,
         &session,
         || api.is_finished(),
-        |zone| load_collision(&profile.maps_dir, zone),
+        off_loop_loader(move |zone| load_collision(&maps_dir, zone)),
     ).await;
     drop(cancel_network);
     api.abort();
@@ -1949,9 +2046,10 @@ async fn run_host(
     process: &Process,
     session: &str,
     api_ended: impl Fn() -> bool + Send,
-    mut load: impl FnMut(&str) -> Result<(Arc<Collision>, Value), String> + Send,
+    mut load: impl FnMut(&str) -> std::sync::mpsc::Receiver<LoadResult> + Send,
 ) -> Exit {
     let control = host.control.clone();
+    let load_deadline = map_load_deadline();
     let started = control.started();
     let mut interval = tokio::time::interval(Duration::from_millis(20));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2034,8 +2132,20 @@ async fn run_host(
                 false
             }
         };
-        // The frame can block in map loading. Re-read the network outcome before a timeout
-        // wins, and finish against its latest snapshot if it arrived during the frame.
+        // A geometry load that has not returned by its deadline fails the zone as a failed zone
+        // entry does: `login_failed` before the first Ready, `zone_failed` and `session_lost`
+        // after it. Its thread may stay blocked; nothing waits for it.
+        if frame.load_overdue(now, load_deadline) {
+            frame.loading = None;
+            if ready_once {
+                control.publish_event(json!({"kind":"zone_failed","zone_epoch":host.epoch,"reason":"map_load_timeout"}));
+            }
+            let status = if ready_once { ExitStatus::SessionLost } else { ExitStatus::LoginFailed };
+            Exit::consider(&mut exit, Exit::new(status, Some("map_load_timeout")));
+        }
+        // A frame can still take long (a slow publish, a stalled lock). Re-read the network
+        // outcome before a timeout wins, and finish against its latest snapshot if it arrived
+        // during the frame.
         let latest_terminal = process.poll_exit(Instant::now(), &mut exit);
         if latest_terminal.is_none()
             && lifecycle.panic_started().is_some_and(|at| at.elapsed() < LOGOUT_DEADLINE)
@@ -2097,10 +2207,10 @@ mod tests {
             &process,
             "fixture",
             || false,
-            |_| {
+            inline_loader(|_| {
                 process.network_ended(Ok(LoginEnd::Gameplay(GameplayEnd::Panicked { logout_sent: true })));
                 panic!("test frame panic after the network reports its outcome");
-            },
+            }),
         ).await;
 
         assert_eq!(exit.status, ExitStatus::NetworkPanic);
@@ -2137,13 +2247,13 @@ mod tests {
         let lifecycle = HeadlessLifecycle::new(events);
         run_host(
             &mut host, &wiring.snapshot, &wiring.health, &wiring.collision, &lifecycle,
-            failures, &process, "fixture", || false, |_| {
+            failures, &process, "fixture", || false, inline_loader(|_| {
                 let mut final_state = GameState::new();
                 final_state.zone_epoch = 2;
                 wiring.snapshot.store(Arc::new(final_state));
                 process.network_ended(Ok(LoginEnd::Gameplay(GameplayEnd::Panicked { logout_sent: true })));
                 Err("fixture geometry load".into())
-            },
+            }),
         ).await;
         assert!(host.control.is_closed());
         let receipt = host.control.command("off").unwrap();
@@ -2167,7 +2277,7 @@ mod tests {
                 wiring.snapshot.store(Arc::new(new));
                 true
             },
-            |_| unreachable!("HTTP exit before loading geometry"),
+            inline_loader(|_| unreachable!("HTTP exit before loading geometry")),
         ).await;
         assert_eq!(exit.status, ExitStatus::InternalError);
         let receipt = host.control.command("off").unwrap();
@@ -2186,7 +2296,7 @@ mod tests {
         let exit = run_host(
             &mut host, &wiring.snapshot, &wiring.health, &wiring.collision,
             &HeadlessLifecycle::new(events), failures, &Process::default(), "fixture",
-            || false, |_| unreachable!("no geometry load"),
+            || false, inline_loader(|_| unreachable!("no geometry load")),
         ).await;
         assert_eq!(exit.status, ExitStatus::InternalError);
         assert!(host.control.is_closed());
@@ -2209,7 +2319,7 @@ mod tests {
         lifecycle.signal_logout(now - LOGOUT_DEADLINE);
         let exit = run_host(
             &mut host, &wiring.snapshot, &wiring.health, &wiring.collision,
-            &lifecycle, failures, &process, "fixture", || false, |_| unreachable!("logout deadline"),
+            &lifecycle, failures, &process, "fixture", || false, inline_loader(|_| unreachable!("logout deadline")),
         ).await;
         assert_eq!(exit.status, ExitStatus::LogoutIncomplete);
         let receipt = host.control.command("off").unwrap();
@@ -2253,7 +2363,9 @@ mod tests {
                 &gs, &mut frame, &terminal, &|| false,
                 &|| Link { tick_age: 0, inbound_age: 0, link_age: 0, dropped: false },
                 started, 0.02, started, &Arc::new(std::sync::RwLock::new(None)),
-                &mut |zone| {
+                // Load on the frame's own thread: this test pins the watchdog as the backstop for
+                // any blocked host, which F10 no longer makes the map read.
+                &mut inline_loader(|zone| {
                     if std::env::var_os(QUEUE_FAILURE).is_some() {
                         process.network_ended(Ok(LoginEnd::Failed {
                             zone_entry: true, detail: "fixture zone-entry failure".into(),
@@ -2261,7 +2373,7 @@ mod tests {
                     }
                     std::fs::write(dir.join("loading"), b"").unwrap();
                     load_collision(&dir, zone)
-                },
+                }),
             );
             panic!("the FIFO map read should stay blocked");
         }
@@ -2307,6 +2419,24 @@ mod tests {
 
     pub(super) fn host() -> Host {
         host_with_wiring(&Wiring::new("/unused".into()))
+    }
+
+    thread_local! {
+        /// Replaces `MAP_LOAD_DEADLINE` for a `run_host` started on this thread.
+        pub(crate) static MAP_LOAD_DEADLINE_FOR_TEST: std::cell::Cell<Option<Duration>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// A loader that runs `load` inside the frame that starts it, as every load ran before F10, so
+    /// its result is installed in that same frame.
+    pub(super) fn inline_loader(
+        mut load: impl FnMut(&str) -> LoadResult,
+    ) -> impl FnMut(&str) -> std::sync::mpsc::Receiver<LoadResult> {
+        move |zone| {
+            let (result, receiver) = std::sync::mpsc::sync_channel(1);
+            let _ = result.send(load(zone));
+            receiver
+        }
     }
 
     pub(super) fn host_with_wiring(wiring: &Wiring) -> Host {
@@ -3008,3 +3138,7 @@ mod goto_tests;
 #[cfg(test)]
 #[path = "runtime_census_tests.rs"]
 mod census_tests;
+
+#[cfg(test)]
+#[path = "runtime_map_load_tests.rs"]
+mod map_load_tests;

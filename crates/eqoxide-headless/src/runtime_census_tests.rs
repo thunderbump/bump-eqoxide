@@ -20,7 +20,7 @@
 //!
 //! Print the census with `cargo test -p eqoxide-headless census -- --nocapture`.
 
-use super::{tests::{floor, host_with_wiring}, Frame, GameplayLifecycle, Host, Link, Status, Wiring};
+use super::{tests::{floor, host_with_wiring, inline_loader}, Frame, GameplayLifecycle, Host, Link, Status, Wiring};
 use axum::{body::Body, http::{Request, StatusCode}};
 use eqoxide_core::game_state::{make_entity, GameState};
 use eqoxide_net::{
@@ -145,7 +145,7 @@ impl Census {
             .frame(
                 &snapshot, &mut self.frame, &self.terminal, &observe_shutdown, &link, now, TICK.as_secs_f32(),
                 self.started, &self.collision,
-                &mut |_| Ok((Arc::new(map()), json!({"status":"loaded"}))),
+                &mut inline_loader(|_| Ok((Arc::new(map()), json!({"status":"loaded"})))),
             )
             .unwrap();
         assert_eq!(shutdown_reads.get(), 1);

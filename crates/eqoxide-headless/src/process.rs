@@ -176,7 +176,8 @@ impl Process {
 
     async fn watch(&self, mut signals: Signals) {
         // Camp initiation is published by the network owner. Check its deadline without
-        // depending on the host loop, which can block in synchronous map I/O.
+        // depending on the host loop, which can still stall. Zone geometry no longer loads on it
+        // (central-6ly1.11 F10), but this stays the backstop for any other stall.
         let mut interval = tokio::time::interval(Duration::from_millis(10));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
