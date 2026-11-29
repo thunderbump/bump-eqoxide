@@ -1017,10 +1017,13 @@ no API worker, so a two-minute wait does not slow other routes.
   predicate with a state leaf says so in `notes`. Put anything a script must not miss in a
   command or event leaf.
 - *Command leaves read the receipt.* A terminal status and a completion are written once and
-  cannot be missed. A `status` list that names a non-terminal status (`accepted`, `claimed`,
-  `sent`) is matched against the current status only, like a state leaf. A terminal status
-  outside the list makes the leaf `impossible`; so does a `completed` whose `result` differs, and
-  `completed` on a terminal receipt that owes no completion.
+  cannot be missed. A `status` list that names a non-terminal status (`accepted` or `sent`) is
+  level-triggered: it is matched against the current status only, and a `timeout` for it says so
+  in `notes`. A terminal status outside the list makes the leaf `impossible` at once, so a wait
+  for `sent` on a command that went from `accepted` to `refused` does not time out. To learn
+  whether a command was sent, wait for `terminal` and read the receipt's evidence. A `completed`
+  whose `result` differs is also `impossible`, as is `completed` on a terminal receipt that owes
+  no completion.
 - *An unknown command ID keeps waiting:* the command may be submitted after the wait starts. If
   the wait times out, `unknown_commands` lists every ID the journal never knew, and `notes` names
   them. An evicted receipt is not unknown: its tombstone keeps the final status, so `status` and
@@ -1067,7 +1070,10 @@ summary per distinct command ID (at most 16 waits × 28 leaves = 448), and at mo
 `Arc`s; command IDs are hashed before the lock is taken. The committed
 stress test holds 16 maximal waits against a 70 KB state and 1000 events/s and bounds cheap
 request latency, host-tick lateness and work, and `publish_state` at 5 ms each, and one journal
-take at 1 ms.
+take at 1 ms. That 5 ms is the bound under the test's setup (a debug build in the pinned
+container) with `scripts/check-headless-crates` allowing three attempts, not a hard real-time
+guarantee. The script runs the same load with no waits beside it and prints both, and says so
+when a pass needed a retry.
 
 ### Packet trace
 

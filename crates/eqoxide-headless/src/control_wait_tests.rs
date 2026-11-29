@@ -182,6 +182,31 @@ async fn a_terminal_command_with_another_status_is_impossible() {
 }
 
 #[tokio::test]
+async fn a_non_terminal_status_is_level_triggered_and_says_so() {
+    let control = control(64);
+    // Still `accepted`: a wait for `sent` times out with the status note.
+    admit(&control, "pending");
+    let (_, body) = wait(&control, json!({"command":"pending","status":["sent"]}), 50).await;
+    assert_eq!(body["result"], "timeout");
+    assert_eq!(body["notes"][0], STATUS_NOTE);
+    // accepted -> refused: a wait for `sent` is impossible at once, not a timeout.
+    admit(&control, "refused");
+    let task = {
+        let control = control.clone();
+        tokio::spawn(async move { wait(&control, json!({"command":"refused","status":["sent"]}), 5_000).await })
+    };
+    registered(&control, 1).await;
+    let settled = std::time::Instant::now();
+    control.publish_outcome("refused", CommandStatus::Refused, Some("not_ready".into()), None).unwrap();
+    assert_eq!(task.await.unwrap().1["result"], "impossible");
+    assert!(settled.elapsed() < Duration::from_millis(500));
+    // A terminal-only status list carries no status note.
+    let (_, body) = wait(&control, json!({"command":"pending","status":["confirmed"]}), 50).await;
+    assert_eq!(body["result"], "timeout");
+    assert!(body.get("notes").is_none(), "{body}");
+}
+
+#[tokio::test]
 async fn completion_results_satisfy_or_are_impossible() {
     let control = control(64);
     admit(&control, "walk");
@@ -399,7 +424,7 @@ fn large_state(tick: u64) -> Value {
 /// 20 ms, 1000 events/s over a full 32 768-event ring. Cheap request latency over TCP, host tick
 /// lateness and `publish_state` must each stay at or under 5 ms, and the longest journal take
 /// by the wait worker at or under 1 ms.
-async fn stress(workers: usize) {
+async fn stress(workers: usize, waits_on: bool) {
     use std::io::{Read, Write};
     let control = control(32_768);
     let state = large_state(0);
@@ -419,11 +444,13 @@ async fn stress(workers: usize) {
     let last = bodies.pop().unwrap().replace(r#""after":"session:0","#, "");
     assert!(!last.contains("after"));
     let mut waits = tokio::task::JoinSet::new();
-    for body in bodies {
+    for body in bodies.into_iter().filter(|_| waits_on) {
         let router = control.router();
         waits.spawn(async move { router.oneshot(request(body)).await.unwrap() });
     }
-    registered(&control, WAIT_LIMIT - 1).await;
+    if waits_on {
+        registered(&control, WAIT_LIMIT - 1).await;
+    }
 
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
@@ -437,7 +464,10 @@ async fn stress(workers: usize) {
     let (chunk_go, client_go, host_go) = (go.clone(), go.clone(), go);
     // The sixteenth wait: an 8 KiB body (padded with JSON whitespace) sent in 32-byte chunks
     // beside the measured requests.
-    let chunked = std::thread::spawn(move || {
+    let chunked = std::thread::spawn(move || -> Option<std::net::TcpStream> {
+        if !waits_on {
+            return None;
+        }
         let body = format!("{}{last}", " ".repeat(WAIT_BODY_LIMIT - 16 - last.len()));
         assert!(body.len() > WAIT_BODY_LIMIT - 32 && body.len() <= WAIT_BODY_LIMIT);
         await_go(&chunk_go);
@@ -451,7 +481,7 @@ async fn stress(workers: usize) {
         }
         stream.write_all(b"0\r\n\r\n").unwrap();
         // Held open until the test ends; the wait stays pending.
-        stream
+        Some(stream)
     });
     let (measured, measurements) = oneshot::channel();
     let client = std::thread::spawn(move || {
@@ -497,10 +527,12 @@ async fn stress(workers: usize) {
         }
     });
     let (late, publish, work) = host.await.unwrap();
-    let mut chunked = chunked.join().unwrap();
-    chunked.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let chunked = chunked.join().unwrap();
     let mut early = Vec::new();
-    let _ = chunked.read_to_end(&mut early);
+    if let Some(mut stream) = chunked.as_ref() {
+        stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let _ = stream.read_to_end(&mut early);
+    }
     assert!(early.is_empty(), "the chunked wait answered early: {}", String::from_utf8_lossy(&early[..early.len().min(400)]));
     let active = WAIT_LIMIT - control.shared.wait.permits.available_permits();
     let mut ended = Vec::new();
@@ -517,10 +549,15 @@ async fn stress(workers: usize) {
     server.abort();
     let max = |samples: &[Duration]| *samples.iter().max().unwrap();
     let take = Duration::from_nanos(control.longest_wait_take_ns());
+    let label = if waits_on { "WAIT_STRESS 16 maximal waits" } else { "WAIT_STRESS_CONTROL no waits" };
     println!(
-        "{workers} API workers, 16 maximal waits, {size} B state, 1000 events/s: TCP max {:?} ({} samples), host late max {:?}, host tick work max {:?}, publish_state max {:?}, longest wait take {:?}",
+        "{label}, {workers} API workers, {size} B state, 1000 events/s: TCP max {:?} ({} samples), host late max {:?}, host tick work max {:?}, publish_state max {:?}, longest wait take {:?}",
         max(&latency), latency.len(), max(&late), max(&work), max(&publish), take
     );
+    if !waits_on {
+        // The control prints its figures beside the wait run; it gates nothing.
+        return;
+    }
     let bound = Duration::from_millis(5);
     assert_eq!(active, WAIT_LIMIT, "all sixteen waits, the chunked one included, stay pending under load; ended: {ended:?}");
     assert!(latency.len() >= 30);
@@ -534,11 +571,24 @@ async fn stress(workers: usize) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[ignore = "timed fixture, run serially by scripts/check-headless-crates"]
 async fn wait_stress_on_one_api_worker() {
-    stress(1).await;
+    stress(1, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "timed fixture, run serially by scripts/check-headless-crates"]
 async fn wait_stress_on_two_api_workers() {
-    stress(2).await;
+    stress(2, true).await;
+}
+
+/// The same harness with no waits, printed beside the wait figures by the check script.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "timed fixture, run serially by scripts/check-headless-crates"]
+async fn wait_stress_control_on_one_api_worker() {
+    stress(1, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "timed fixture, run serially by scripts/check-headless-crates"]
+async fn wait_stress_control_on_two_api_workers() {
+    stress(2, false).await;
 }

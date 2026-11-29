@@ -53,17 +53,28 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # The suite, then the wait stress fixtures (docs/headless-player.md, "Waiting for a predicate")
-# alone and serially. A stress test passes if one of three attempts stays within its bounds: the
-# same harness with no waits also exceeds 5 ms in about one run in eight on a shared machine,
-# while a wait-path regression fails every attempt.
+# alone and serially. Each runs the zero-wait control first, so both sets of figures print side
+# by side. A stress test passes if one of three attempts stays within its bounds: the control also
+# exceeds 5 ms in about one run in eight on a shared machine, while a wait-path regression fails
+# every attempt. A pass that needed a retry prints WAIT_STRESS_WARNING. Do not raise the bound or
+# the attempt count without coordination (central-6ly1.14 ruling).
 checks='
 set -euo pipefail
 cargo test "$@" -p eqoxide-protocol -p eqoxide-net -p eqoxide-http -p eqoxide-zone-geometry \
   -p eqoxide-physics -p eqoxide-headless -- --test-threads=2
-for name in wait_stress_on_one_api_worker wait_stress_on_two_api_workers; do
+stress() {
+  cargo test "$@" -p eqoxide-headless --lib "control::control_wait::tests::$name" \
+    -- --ignored --exact --test-threads=1 --nocapture
+}
+for workers in one_api_worker two_api_workers; do
+  name=wait_stress_control_on_$workers stress "$@"
+  name=wait_stress_on_$workers
   for attempt in 1 2 3; do
-    if cargo test "$@" -p eqoxide-headless --lib "control::control_wait::tests::$name" \
-      -- --ignored --exact --test-threads=1 --nocapture; then
+    echo "WAIT_STRESS_ATTEMPT $name $attempt"
+    if stress "$@"; then
+      if [ "$attempt" -gt 1 ]; then
+        echo "WAIT_STRESS_WARNING $name passed only on attempt $attempt of 3"
+      fi
       continue 2
     fi
     echo "WAIT_STRESS_ATTEMPT_FAILED $name $attempt"

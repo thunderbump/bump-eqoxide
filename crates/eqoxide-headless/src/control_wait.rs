@@ -48,6 +48,9 @@ pub(super) const EVENT_TAKE: usize = 256;
 
 const STATE_NOTE: &str =
     "state leaves are level-triggered; a state that came and went between evaluations is not seen";
+/// Added to a `timeout` for a predicate whose `status` list names a non-terminal status.
+const STATUS_NOTE: &str = "a status list naming accepted or sent is matched against the current status only; \
+     a status that came and went between evaluations is not seen";
 
 /// Top-level keys of `/v2/player/state` that the journal adds beside the host's state.
 const METADATA: [&str; 7] = [
@@ -307,6 +310,15 @@ impl Node {
         match self {
             Self::All(children) | Self::Any(children) => children.iter().any(Self::has_state),
             Self::State(..) => true,
+            _ => false,
+        }
+    }
+
+    /// A `status` list naming a non-terminal status: matched against the current status only.
+    fn has_level_status(&self) -> bool {
+        match self {
+            Self::All(children) | Self::Any(children) => children.iter().any(Self::has_level_status),
+            Self::Command(_, CommandTest::Status(statuses)) => statuses.iter().any(|s| !s.terminal()),
             _ => false,
         }
     }
@@ -723,6 +735,7 @@ struct Waiter {
     reply: Option<oneshot::Sender<Result<Vec<u8>, ApiError>>>,
     _permit: OwnedSemaphorePermit,
     has_state: bool,
+    has_level_status: bool,
 }
 
 /// The worker keeps the last state it saw from before a given time, for deadline evaluation.
@@ -817,6 +830,9 @@ fn finish(shared: &Shared, waiter: &mut Waiter, snapshot: &Snapshot, state: &Val
         let mut notes = Vec::new();
         if waiter.has_state {
             notes.push(json!(STATE_NOTE));
+        }
+        if waiter.has_level_status {
+            notes.push(json!(STATUS_NOTE));
         }
         let unknown = unknown_commands(&waiter.node, snapshot);
         if !unknown.is_empty() {
@@ -958,6 +974,7 @@ fn accept(shared: &Weak<Shared>, waiters: &mut Vec<Waiter>, mut job: Job) {
     match parse_job(&strong, &job) {
         Ok(node) => waiters.push(Waiter {
             has_state: node.has_state(),
+            has_level_status: node.has_level_status(),
             node,
             deadline: job.deadline,
             deadline_ms: job.deadline_ms,
