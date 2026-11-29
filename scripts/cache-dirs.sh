@@ -9,8 +9,8 @@
 #   remove_target 1 when cache_dir is a private cache whose target/ is deleted on exit;
 #                 the shared default cache keeps its target/ so builds stay incremental.
 #                 EQOXIDE_KEEP_TARGET=1 keeps a private cache's target/ as well.
-# A private cache is also locked for the whole run, so two runs sharing one cannot delete
-# each other's build output.
+# Every private cache (with or without EQOXIDE_KEEP_TARGET) is locked for the whole run, so two
+# runs sharing one cannot delete each other's build output.
 umask 077
 eqoxide_cache_root=${XDG_CACHE_HOME:-$HOME/.cache}/bump-eqoxide  # paths below are under $XDG_CACHE_HOME when set
 
@@ -40,11 +40,19 @@ eqoxide_dedicated_dir() {
 default_cache_dir=$(eqoxide_dedicated_dir "$eqoxide_cache_root/checks")
 cache_dir=$(eqoxide_dedicated_dir "${EQOXIDE_CHECK_CACHE:-$default_cache_dir}")
 cargo_home=$(eqoxide_dedicated_dir "${EQOXIDE_CARGO_HOME:-$default_cache_dir/cargo}")
+if [[ "$cache_dir" == "$cargo_home" ]]; then
+  echo "The build cache and the crate cache must be different directories: $cache_dir" >&2
+  exit 2
+fi
 remove_target=0
 if [[ "$cache_dir" != "$default_cache_dir" && "${EQOXIDE_KEEP_TARGET:-0}" != 1 ]]; then
   remove_target=1
 fi
-if ((remove_target)); then
+# Every private cache is locked for the whole run, including EQOXIDE_KEEP_TARGET=1 runs, so a
+# run that deletes target/ never overlaps another run using it. The shared default cache is not
+# locked: it never deletes target/, and Cargo's own locks serialise builds there.
+eqoxide_lock_fd=
+if [[ "$cache_dir" != "$default_cache_dir" ]]; then
   exec {eqoxide_lock_fd}>"$cache_dir/.lock"
   if ! flock -n "$eqoxide_lock_fd"; then
     echo "Waiting for another run using $cache_dir to finish." >&2
@@ -52,25 +60,54 @@ if ((remove_target)); then
   fi
 fi
 
-# eqoxide_remove_target_if_stopped <cidfile> <path>...
-# Deletes the given build paths only once the container recorded in <cidfile> provably no
-# longer exists (Docker reachable and reports no such container). Otherwise keeps them.
-eqoxide_remove_target_if_stopped() {
-  local cidfile=$1 cid remaining
-  shift
-  ((remove_target)) || return 0
-  if [[ -s "$cidfile" ]]; then
-    cid=$(<"$cidfile")
-    # --rm removal finishes shortly after the container exits, so allow it a few seconds.
+# eqoxide_unlocked <command...>: run a command without inheriting the lock, so a long-lived
+# helper it spawns (such as a Docker credential helper) cannot keep the cache locked.
+eqoxide_unlocked() {
+  if [[ -n "$eqoxide_lock_fd" ]]; then "$@" {eqoxide_lock_fd}>&-; else "$@"; fi
+}
+
+# Containers that use cache_dir are recorded in <cache>/.containers/<name> before launch and the
+# record is removed only once Docker confirms that container no longer exists. A record left by
+# an earlier run (for example when Docker was unreachable) keeps target/ until it is resolved.
+eqoxide_containers_dir=$cache_dir/.containers
+mkdir -p -- "$eqoxide_containers_dir"
+
+# eqoxide_new_container <purpose>: sets container_name to a unique name and records it.
+eqoxide_new_container() {
+  container_name="bump-eqoxide-$1-$(id -u)-$$-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
+  : >"$eqoxide_containers_dir/$container_name"
+}
+
+# eqoxide_stop_container: stops this run's container if it still exists (best effort).
+eqoxide_stop_container() {
+  [[ -n "${container_name:-}" ]] || return 0
+  eqoxide_unlocked docker stop --time 10 "$container_name" >/dev/null 2>&1 || true
+}
+
+# eqoxide_resolve_containers: drops records whose containers are gone (allowing a few seconds for
+# --rm removal); returns 1 if any recorded container may still exist or Docker is unreachable.
+eqoxide_resolve_containers() {
+  local record name remaining unresolved=0
+  for record in "$eqoxide_containers_dir"/*; do
+    [[ -e "$record" ]] || continue
+    name=${record##*/}
     for _ in {1..15}; do
-      remaining=$(docker ps -aq --no-trunc --filter "id=$cid" 2>/dev/null) || remaining=unreachable
+      remaining=$(eqoxide_unlocked docker ps -aq --filter "name=^/${name}\$" 2>/dev/null) || remaining=unreachable
       [[ -z "$remaining" ]] && break
       sleep 1
     done
-    if [[ -n "$remaining" ]]; then
-      echo "Build container may still exist; keeping ${*}." >&2
-      return 1
-    fi
+    if [[ -z "$remaining" ]]; then rm -f -- "$record"; else unresolved=1; fi
+  done
+  return "$unresolved"
+}
+
+# eqoxide_cleanup <path>...: on exit, resolve container records and, for a private cache whose
+# target/ is not kept, delete the given build paths once no recorded container can be using them.
+eqoxide_cleanup() {
+  if ! eqoxide_resolve_containers; then
+    ((remove_target)) && echo "A build container may still exist; keeping ${*}." >&2
+    return 1
   fi
+  ((remove_target)) || return 0
   rm -rf -- "$@"
 }

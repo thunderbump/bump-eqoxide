@@ -27,24 +27,20 @@ repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 source "$repo_dir/scripts/cache-dirs.sh"
 image=rust@sha256:2c3a22f0a5533ea2dd5a16627bc841228151faa2d4de2644ac9987e4a2f1f2fa
 
-# Docker writes the container id here; cleanup deletes target/ only once that container is gone.
-cidfile=$cache_dir/.build-headless.cid
-rm -f -- "$cidfile"
+eqoxide_new_container build
 finish() {
   local result=$?
   trap - EXIT INT TERM
-  if [[ -s "$cidfile" ]]; then
-    docker stop --time 10 "$(<"$cidfile")" >/dev/null 2>&1 || true
-  fi
-  eqoxide_remove_target_if_stopped "$cidfile" "$cache_dir/target" || result=2
-  rm -f -- "$cidfile"
+  eqoxide_stop_container
+  rm -f -- "$cache_dir/bin/.eqoxide-headless.$$"
+  eqoxide_cleanup "$cache_dir/target" || result=2
   exit "$result"
 }
 trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-docker run --rm --cidfile "$cidfile" --user "$(id -u):$(id -g)" \
+eqoxide_unlocked docker run --rm --name "$container_name" --user "$(id -u):$(id -g)" \
   --mount "type=bind,src=$repo_dir,dst=/source,readonly" \
   --mount "type=bind,src=$cache_dir,dst=/work" --mount "type=bind,src=$cargo_home,dst=/cargo" \
   --workdir /source \

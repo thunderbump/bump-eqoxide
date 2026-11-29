@@ -37,23 +37,14 @@ fi
 source "$repo_dir/scripts/cache-dirs.sh"
 mkdir -p -- "$cache_dir/tmp" "$cache_dir/runs"
 run_dir=$(mktemp -d "$cache_dir/runs/checks-XXXXXXXX")
-container_name="bump-eqoxide-check-$(id -u)-$$"
+eqoxide_new_container check
 
-# The CID is written by Docker in this private run directory, never guessed by name.
 finish() {
   result=$?
   trap - EXIT INT TERM
-  if [[ -s "$run_dir/container.cid" ]]; then
-    container_id=$(<"$run_dir/container.cid")
-    if [[ "$container_id" =~ ^[0-9a-f]{64}$ ]] && docker inspect "$container_id" >/dev/null 2>&1; then
-      if ! docker stop --time 10 "$container_id" >/dev/null 2>&1; then
-        echo 'Owned check container could not be stopped.' >&2
-        result=2
-      fi
-    fi
-  fi
+  eqoxide_stop_container
   # Private caches keep only their run logs; build output is several GB per run.
-  eqoxide_remove_target_if_stopped "$run_dir/container.cid" "$cache_dir/target" "$cache_dir/tmp" || true
+  eqoxide_cleanup "$cache_dir/target" "$cache_dir/tmp" || result=2
   printf 'CHECK_SCOPE=headless-crate-tests\nCHECK_EXIT=%s\nCHECK_LOG=%s\n' "$result" "$run_dir/output.log"
   exit "$result"
 }
@@ -63,8 +54,8 @@ trap 'exit 143' TERM
 
 printf 'Source: %s\nRust image: %s\nNetwork: %s\n' \
   "$(git -C "$repo_dir" rev-parse HEAD)" "$image" "$network"
-timeout --signal=TERM --kill-after=30s 900s \
-  docker run --rm --name "$container_name" --cidfile "$run_dir/container.cid" \
+eqoxide_unlocked timeout --signal=TERM --kill-after=30s 900s \
+  docker run --rm --name "$container_name" \
   --label bump.eqoxide.purpose=headless-crate-checks \
   --user "$(id -u):$(id -g)" --network "$network" --cpus 2 --memory 6g \
   --pids-limit 256 --cap-drop ALL --security-opt no-new-privileges --read-only \
