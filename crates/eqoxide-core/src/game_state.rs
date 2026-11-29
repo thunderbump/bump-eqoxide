@@ -1194,6 +1194,9 @@ pub enum PositionSendReason {
     Rest,
     /// The re-stream of a server correction the client adopted.
     Correction,
+    /// A headless `face` command's heading-only update: the current position, zero delta and
+    /// animation 0 with the new heading, sent outside the 280 ms rest spacing (central-6ly1.4).
+    Heading,
 }
 
 impl PositionSendReason {
@@ -1203,6 +1206,7 @@ impl PositionSendReason {
             Self::Keepalive => "keepalive",
             Self::Rest => "rest",
             Self::Correction => "correction",
+            Self::Heading => "heading",
         }
     }
 }
@@ -2785,6 +2789,24 @@ pub fn make_entity(id: u32, name: &str, x: f32, y: f32, z: f32, is_npc: bool) ->
         equipment: [0; 9], equipment_tint: [[0; 3]; 9], gender: 0, helm: 0, showhelm: 0,
         face: 0, hairstyle: 0, haircolor: 0,
         pose: Pose::Standing, gait: None, is_boat: false, flymode: 0, npc_tint_index: 0, class_id: None,
+    }
+}
+
+#[cfg(test)]
+mod position_send_reason_tests {
+    use super::PositionSendReason;
+
+    /// central-6ly1.4: the trace and state name a `face` command's heading-only update `heading`,
+    /// distinct from a rest, so a script and the census can tell them apart.
+    ///
+    /// MUTATION CHECK: name `Heading` "rest" → RED.
+    #[test]
+    fn every_reason_has_its_own_name() {
+        let names: Vec<_> = [
+            PositionSendReason::Moving, PositionSendReason::Keepalive, PositionSendReason::Rest,
+            PositionSendReason::Correction, PositionSendReason::Heading,
+        ].iter().map(|reason| reason.as_str()).collect();
+        assert_eq!(names, ["moving", "keepalive", "rest", "correction", "heading"]);
     }
 }
 

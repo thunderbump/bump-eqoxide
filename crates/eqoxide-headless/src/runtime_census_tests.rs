@@ -64,6 +64,8 @@ struct Census {
     /// The run loop's terminal network outcome, passed to every frame once set.
     terminal: Option<String>,
     shutdown: bool,
+    /// The zone geometry every load returns: the flat floor, unless a session needs more.
+    map: fn() -> eqoxide_zone_geometry::collision::Collision,
     _peer: UdpSocket,
 }
 
@@ -99,6 +101,7 @@ impl Census {
             resume,
             terminal: None,
             shutdown: false,
+            map: floor,
             _peer: peer,
         }
     }
@@ -131,6 +134,7 @@ impl Census {
         self.host.drain_completions();
         let link = || Link { tick_age: 0, inbound_age: 0, link_age: 0, dropped: false };
         let shutdown = self.shutdown;
+        let map = self.map;
         let shutdown_reads = std::cell::Cell::new(0);
         let observe_shutdown = || {
             shutdown_reads.set(shutdown_reads.get() + 1);
@@ -141,7 +145,7 @@ impl Census {
             .frame(
                 &snapshot, &mut self.frame, &self.terminal, &observe_shutdown, &link, now, TICK.as_secs_f32(),
                 self.started, &self.collision,
-                &mut |_| Ok((Arc::new(floor()), json!({"status":"loaded"}))),
+                &mut |_| Ok((Arc::new(map()), json!({"status":"loaded"}))),
             )
             .unwrap();
         assert_eq!(shutdown_reads.get(), 1);
@@ -243,14 +247,23 @@ impl Census {
                         let seq = row["fields"]["sequence"].as_u64().unwrap() as u16;
                         let reason = *self.reasons.get(&seq)
                             .unwrap_or_else(|| panic!("no recorded reason for position update {row}"));
-                        // The trace row carries the same reason the sender recorded.
-                        assert_eq!(row["fields"]["reason"], reason.as_str(), "{row}");
+                        // The trace row carries the same reason the sender recorded, except a
+                        // goto's requested rest, whose row says `rest_requested`.
+                        let requested = row["fields"]["reason"] == "rest_requested";
+                        if requested {
+                            assert_eq!(reason, Reason::Rest, "{row}");
+                        } else {
+                            assert_eq!(row["fields"]["reason"], reason.as_str(), "{row}");
+                        }
                         match (reason, command) {
+                            (Reason::Rest, Some(id)) if requested => format!("OP_CLIENT_UPDATE rest_requested ({id})"),
                             (Reason::Moving, _) => MOVING.into(),
                             (Reason::Keepalive, _) => KEEPALIVE.into(),
                             (Reason::Rest, Some(id)) => format!("OP_CLIENT_UPDATE rest ({id})"),
                             (Reason::Rest, None) => UNATTRIBUTED_REST.into(),
                             (Reason::Correction, _) => "OP_CLIENT_UPDATE correction".into(),
+                            (Reason::Heading, Some(id)) => format!("OP_CLIENT_UPDATE heading ({id})"),
+                            (Reason::Heading, None) => "OP_CLIENT_UPDATE heading".into(),
                         }
                     }
                     "OP_AUTO_ATTACK" => {
@@ -520,4 +533,344 @@ async fn an_off_sent_before_a_zone_and_session_end_stays_sent() {
     s.tick().await;
     let receipt = s.host.control.command("off").unwrap();
     assert_eq!(receipt.status, Status::AppliedLocal, "{receipt:?}");
+}
+
+/// The floor, with a wall across it at east −50 (central-6ly1.4's blocked goto). The floor ends at
+/// the wall, so the controller finds nothing to hop onto.
+fn walled_floor() -> eqoxide_zone_geometry::collision::Collision {
+    use eqoxide_zone_geometry::collision::{Collision, ServerTriangle};
+    let quad = |a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]| [ServerTriangle([a, b, c]), ServerTriangle([a, c, d])];
+    let mut triangles = Vec::new();
+    triangles.extend(quad([-50.0, -100.0, 0.0], [100.0, -100.0, 0.0], [100.0, 100.0, 0.0], [-50.0, 100.0, 0.0]));
+    triangles.extend(quad([-50.0, -100.0, 0.0], [-50.0, 100.0, 0.0], [-50.0, 100.0, 30.0], [-50.0, -100.0, 30.0]));
+    Collision::from_server_triangles(triangles, 32.0).unwrap()
+}
+
+impl Census {
+    /// Tick until `id` has a completion, at most `limit` ticks, then two more so the phase holds
+    /// everything the end sent.
+    async fn until_completed(&mut self, id: &str, limit: usize) -> Value {
+        for _ in 0..limit {
+            if let Some(done) = self.host.control.command(id).and_then(|r| r.completion) {
+                println!("completion {id}: {done}");
+                self.ticks(2).await;
+                return done;
+            }
+            self.tick().await;
+        }
+        panic!("{id} did not complete in {limit} ticks: {:?}", self.host.control.command(id));
+    }
+
+    /// The one owned rest row of `id`.
+    fn rest_row(&self, id: &str) -> Value {
+        let rows: Vec<Value> = self.trace.page(0, 2000, Some("OP_CLIENT_UPDATE"), Some(id)).packets.iter()
+            .map(|p| serde_json::to_value(p).unwrap())
+            .filter(|row| row["fields"]["reason"] == "rest").collect();
+        assert_eq!(rows.len(), 1, "{id}: {rows:?}");
+        rows[0].clone()
+    }
+
+    /// The trace row a completion's `rest_update` or `update` names: it must be the owned
+    /// `OP_CLIENT_UPDATE` with that wire sequence and the given reason.
+    fn assert_names_row(&self, id: &str, update: &Value, reason: &str) {
+        let n = update["n"].as_u64().unwrap_or_else(|| panic!("{id}: no n in {update}"));
+        let rows = self.trace.page(n - 1, 1, None, None).packets;
+        let row = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(row["n"], n, "{row}");
+        assert_eq!(row["opcode_name"], "OP_CLIENT_UPDATE", "{row}");
+        assert_eq!(row["command_id"], id, "{row}");
+        assert_eq!(row["fields"]["reason"], reason, "{row}");
+        assert_eq!(row["fields"]["sequence"], update["seq"], "the seq is that row's wire sequence: {row}");
+    }
+}
+
+#[tokio::test]
+async fn census_goto_face_jump_when_drains_resume_at_new_zone() {
+    goto_face_jump_session(Resume::AtNewZone).await;
+}
+
+#[tokio::test]
+async fn census_goto_face_jump_when_drains_resume_after_geometry() {
+    goto_face_jump_session(Resume::AfterGeometry).await;
+}
+
+/// central-6ly1.4's wire, phase by phase. A goto sends moving updates on the way and exactly one
+/// rest at its end, owned by it and named by its completion; already within tolerance it sends
+/// nothing; a face sends one heading update; a jump sends moving updates and one rest, on
+/// landing; a stop or goto end in mid-air sends its rest on landing.
+async fn goto_face_jump_session(resume: Resume) {
+    println!("census ordering: {resume:?}");
+    let mut s = Census::new(resume).await;
+    s.map = walled_floor;
+    s.enter_zone("qeynos2").await;
+    s.ticks(5).await;
+    assert_eq!(exact(&s.phase("goto zone entry")), expect(&[]));
+
+    s.put("goto-arrived", json!({"kind":"goto","x":10.0,"y":0.0,"timeout_ms":5000})).await;
+    let done = s.until_completed("goto-arrived", 100).await;
+    assert_eq!(done["result"], "arrived", "{done}");
+    s.assert_names_row("goto-arrived", &done["rest_update"], "rest");
+    let arrived = s.phase("goto arrived");
+    assert!(count(&arrived, MOVING) >= 1, "{arrived:?}");
+    assert_eq!(exact(&arrived), expect(&[("OP_CLIENT_UPDATE rest (goto-arrived)", 1)]));
+
+    s.put("goto-blocked", json!({"kind":"goto","x":-80.0,"y":0.0,"timeout_ms":20000})).await;
+    let done = s.until_completed("goto-blocked", 400).await;
+    assert_eq!(done["result"], "blocked", "{done}");
+    s.assert_names_row("goto-blocked", &done["rest_update"], "rest_requested");
+    // Two rests at the same position: the stop flush's when the body came to rest at the wall,
+    // during the goto, and the one the goto's end asks for (trace reason `rest_requested`), which
+    // its completion names (never a row from before the end).
+    assert_eq!(exact(&s.phase("goto blocked")), expect(&[("OP_CLIENT_UPDATE rest (goto-blocked)", 1),
+        ("OP_CLIENT_UPDATE rest_requested (goto-blocked)", 1)]));
+
+    s.put("goto-timeout", json!({"kind":"goto","x":80.0,"y":0.0,"timeout_ms":300})).await;
+    let done = s.until_completed("goto-timeout", 100).await;
+    assert_eq!(done["result"], "timeout", "{done}");
+    s.assert_names_row("goto-timeout", &done["rest_update"], "rest");
+    assert_eq!(exact(&s.phase("goto timeout")), expect(&[("OP_CLIENT_UPDATE rest (goto-timeout)", 1)]));
+
+    let here = s.host.body.as_ref().unwrap().pos;
+    s.put("goto-z", json!({"kind":"goto","x":here[0] + 6.0,"y":here[1],"z":40.0,"timeout_ms":5000})).await;
+    let done = s.until_completed("goto-z", 100).await;
+    assert_eq!(done["result"], "arrived_z_mismatch", "{done}");
+    s.assert_names_row("goto-z", &done["rest_update"], "rest");
+    assert_eq!(exact(&s.phase("goto arrived_z_mismatch")), expect(&[("OP_CLIENT_UPDATE rest (goto-z)", 1)]));
+
+    s.ticks(10).await;
+    let here = s.host.body.as_ref().unwrap().pos;
+    s.put("goto-here", json!({"kind":"goto","x":here[0] + 0.5,"y":here[1],"timeout_ms":5000})).await;
+    let done = s.until_completed("goto-here", 5).await;
+    assert_eq!((&done["result"], &done["rest_update"], done["elapsed_ms"].as_u64()),
+        (&json!("arrived"), &Value::Null, Some(0)), "{done}");
+    s.ticks(10).await;
+    assert_eq!(exact(&s.phase("goto already within tolerance")), expect(&[]),
+        "nothing moved, so no rest update is sent");
+
+    s.put("face", json!({"kind":"face","heading":90.0})).await;
+    let done = s.until_completed("face", 10).await;
+    assert_eq!(done["result"], "heading_sent", "{done}");
+    s.assert_names_row("face", &done["update"], "heading");
+    assert_eq!(exact(&s.phase("face")), expect(&[("OP_CLIENT_UPDATE heading (face)", 1)]));
+
+    s.put("jump", json!({"kind":"jump"})).await;
+    s.ticks(60).await;
+    assert_eq!(s.host.control.command("jump").unwrap().status, Status::AppliedLocal);
+    // No rest in mid-air: the apex step barely moves, but the body is airborne, so the only rest
+    // is the landing's. It is not owned: a jump is not a motion command.
+    let jumped = s.phase("jump");
+    assert!(count(&jumped, MOVING) >= 1, "the arc is streamed as moving: {jumped:?}");
+    assert_eq!(exact(&jumped), expect(&[(UNATTRIBUTED_REST, 1)]));
+
+    // A stop in mid-air: the move's rest waits for the landing.
+    s.put("air-walk", json!({"kind":"move_for","east":-1.0,"north":0.0,"duration_ms":2000})).await;
+    s.ticks(10).await;
+    s.put("air-jump", json!({"kind":"jump"})).await;
+    s.ticks(6).await;
+    assert!(s.host.body.as_ref().unwrap().airborne_start_z().is_some(), "premise: in the air");
+    s.put("air-stop", json!({"kind":"stop"})).await;
+    let done = s.until_completed("air-walk", 10).await;
+    assert_eq!(done["result"], "stopped", "{done}");
+    s.ticks(40).await;
+    let rest = s.rest_row("air-walk");
+    assert!(rest["fields"]["position"][2].as_f64().unwrap() < 3.2, "sent on the ground: {rest}");
+    let stopped = s.phase("stop while airborne");
+    assert!(count(&stopped, MOVING) >= 1, "{stopped:?}");
+    assert_eq!(exact(&stopped), expect(&[("OP_CLIENT_UPDATE rest (air-walk)", 1)]));
+
+    // A goto that ends in mid-air names the landing's rest.
+    s.put("air-jump2", json!({"kind":"jump"})).await;
+    s.ticks(3).await;
+    let here = s.host.body.as_ref().unwrap().pos;
+    s.put("air-goto", json!({"kind":"goto","x":here[0] - 40.0,"y":here[1],"timeout_ms":100})).await;
+    let done = s.until_completed("air-goto", 100).await;
+    assert_eq!(done["result"], "timeout", "{done}");
+    s.assert_names_row("air-goto", &done["rest_update"], "rest");
+    let n = done["rest_update"]["n"].as_u64().unwrap();
+    let row = serde_json::to_value(&s.trace.page(n - 1, 1, None, None).packets[0]).unwrap();
+    assert!(row["fields"]["position"][2].as_f64().unwrap() < 3.2, "the landing's rest: {row}");
+    assert_eq!(exact(&s.phase("goto ends while airborne")), expect(&[("OP_CLIENT_UPDATE rest (air-goto)", 1)]));
+
+    // A stop and a new goto in the same tick: the new motion supersedes the stop's rest, which
+    // never goes out; the first goto says so.
+    s.put("walk-a", json!({"kind":"goto","x":40.0,"y":0.0,"timeout_ms":10_000})).await;
+    s.ticks(15).await;
+    s.put("stop-a", json!({"kind":"stop"})).await;
+    s.put("walk-b", json!({"kind":"goto","x":40.0,"y":10.0,"timeout_ms":10_000})).await;
+    let done = s.until_completed("walk-a", 5).await;
+    assert_eq!((&done["result"], &done["by"], &done["rest_update"], &done["rest_update_missing"], &done["superseded_by"]),
+        (&json!("stopped"), &json!("stop-a"), &Value::Null, &json!("superseded"), &json!("walk-b")), "{done}");
+    let done = s.until_completed("walk-b", 300).await;
+    assert_eq!(done["result"], "arrived", "{done}");
+    s.assert_names_row("walk-b", &done["rest_update"], "rest");
+    assert_eq!(exact(&s.phase("stop then goto in one tick")), expect(&[("OP_CLIENT_UPDATE rest (walk-b)", 1)]));
+
+    // GPT round 2: goto A is moving, then a 20 ms goto B supersedes it. B's stop is owned by B
+    // and named by B's completion; only A is told no stop is owed.
+    s.put("long-a", json!({"kind":"goto","x":0.0,"y":-40.0,"timeout_ms":10_000})).await;
+    s.ticks(20).await;
+    s.put("short-b", json!({"kind":"goto","x":0.0,"y":-80.0,"timeout_ms":20})).await;
+    let done = s.until_completed("short-b", 100).await;
+    assert_eq!(done["result"], "timeout", "{done}");
+    s.assert_names_row("short-b", &done["rest_update"], "rest");
+    assert_eq!(s.host.control.command("long-a").unwrap().completion.unwrap()["result"], "superseded");
+    assert_eq!(exact(&s.phase("goto superseded by a short goto")), expect(&[("OP_CLIENT_UPDATE rest (short-b)", 1)]));
+
+    // Death during a goto while the session stays ready: the goto's stop goes out and is named.
+    s.put("doomed", json!({"kind":"goto","x":0.0,"y":40.0,"timeout_ms":10_000})).await;
+    s.ticks(15).await;
+    s.gs.player_dead_since = Some(Instant::now());
+    s.gs.cur_hp = 0;
+    let done = s.until_completed("doomed", 60).await;
+    assert_eq!((&done["result"], &done["reason"]), (&json!("interrupted"), &json!("dead")), "{done}");
+    s.assert_names_row("doomed", &done["rest_update"], "rest");
+    assert_eq!(exact(&s.phase("goto death")), expect(&[("OP_CLIENT_UPDATE rest (doomed)", 1)]));
+}
+
+/// Dry floor at z 0 to east 20, then a pool: floor −40 with water up to −1.
+fn pool() -> eqoxide_zone_geometry::collision::Collision {
+    use eqoxide_zone_geometry::collision::{Collision, ServerTriangle};
+    let quad = |a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]| [ServerTriangle([a, b, c]), ServerTriangle([a, c, d])];
+    let mut triangles = Vec::new();
+    triangles.extend(quad([-100.0, -100.0, 0.0], [20.0, -100.0, 0.0], [20.0, 100.0, 0.0], [-100.0, 100.0, 0.0]));
+    triangles.extend(quad([20.0, -100.0, -40.0], [100.0, -100.0, -40.0], [100.0, 100.0, -40.0], [20.0, 100.0, -40.0]));
+    let mut col = Collision::from_server_triangles(triangles, 32.0).unwrap();
+    col.set_water(Some(Arc::new(eqoxide_core::region_map::RegionMap::water_slab(-40.0, -1.0))));
+    col
+}
+
+/// Opus finding 4: a goto that ends while swimming still sends its rest (a swimmer is not
+/// airborne) and names it.
+#[tokio::test]
+async fn census_goto_ending_in_water_names_its_rest() {
+    let mut s = Census::new(Resume::AfterGeometry).await;
+    s.map = pool;
+    s.enter_zone("qeynos2").await;
+    s.ticks(5).await;
+    s.put("swim", json!({"kind":"goto","x":40.0,"y":0.0,"timeout_ms":10_000})).await;
+    let done = s.until_completed("swim", 300).await;
+    assert_eq!(done["result"], "arrived", "{done}");
+    let body = s.host.body.as_ref().unwrap();
+    assert!(body.in_water && body.airborne_start_z().is_none(), "ended swimming: {:?}", body.pos);
+    s.assert_names_row("swim", &done["rest_update"], "rest");
+    let swam = s.phase("goto in water");
+    assert_eq!(exact(&swam), expect(&[("OP_CLIENT_UPDATE rest (swim)", 1)]), "{swam:?}");
+}
+
+/// PR #18 round 2: `say "/camp"` must leave the legacy sequences exactly as at 76e27a0. This test
+/// uses only operations that exist there and is run against it to compare.
+#[tokio::test]
+async fn census_legacy_move_for_then_say_camp() {
+    let mut s = Census::new(Resume::AfterGeometry).await;
+    s.enter_zone("qeynos2").await;
+    s.ticks(5).await;
+    s.put("walk", json!({"kind":"move_for","east":1.0,"north":0.0,"duration_ms":1000})).await;
+    s.ticks(10).await;
+    s.put("toggle", json!({"kind":"say","text":"/camp"})).await;
+    s.ticks(60).await;
+    let counts = s.phase("legacy move_for then say camp");
+    println!("census legacy move_for end x: {:.1}", s.host.body.as_ref().unwrap().pos[0]);
+    assert_eq!(exact(&counts), expect(&[("OP_CAMP", 1), ("OP_CLIENT_UPDATE rest (walk)", 1), ("OP_SPAWN_APPEARANCE", 1)]));
+}
+
+#[tokio::test]
+async fn census_legacy_attack_lease_then_say_camp() {
+    let mut s = Census::new(Resume::AfterGeometry).await;
+    s.enter_zone("qeynos2").await;
+    s.ticks(5).await;
+    s.put("attack", json!({"kind":"attack","lease_ms":300})).await;
+    s.ticks(3).await;
+    s.put("toggle", json!({"kind":"say","text":"/camp"})).await;
+    s.ticks(30).await;
+    let counts = s.phase("legacy attack lease then say camp");
+    assert_eq!(exact(&counts), expect(&[("OP_AUTO_ATTACK off", 1), ("OP_AUTO_ATTACK on (attack)", 1), ("OP_CAMP", 1),
+        ("OP_SPAWN_APPEARANCE", 1)]));
+}
+
+impl Census {
+    /// Run one real host step just after the network owner has taken its view snapshot and
+    /// released the lock: the interleaving that makes the snapshot one step older than the view
+    /// (PR #18 round 3).
+    fn host_step_inside_a_network_tick(&mut self) {
+        self.clock += TICK;
+        let now = self.clock;
+        let snapshot = self.gs.clone();
+        let map = (self.map)();
+        let host = &mut self.host;
+        self.action_loop.stream_position_interleaved(&mut self.stream, &mut self.gs,
+            || host.step(&snapshot, Some(&map), true, now, TICK.as_secs_f32()));
+    }
+
+    fn owned_rows(&self, id: &str) -> Vec<Value> {
+        self.trace.page(0, 1000, Some("OP_CLIENT_UPDATE"), Some(id)).packets.iter()
+            .map(|p| serde_json::to_value(p).unwrap()).collect()
+    }
+}
+
+/// PR #18 round 3, class 3: a move expires, a short goto starts in the same host frame, and the
+/// network snapshot holds the move's rest step when the goto's end publishes its request. The
+/// move's rest goes out as the move's, as before; the goto names only a rest built from a step at
+/// or after its own end.
+///
+/// MUTATION CHECK: drop the `step_seq <= view.step_seq` check → RED.
+#[tokio::test]
+async fn census_interleaved_request_never_takes_an_older_steps_rest() {
+    let mut s = Census::new(Resume::AfterGeometry).await;
+    s.enter_zone("qeynos2").await;
+    s.put("walk", json!({"kind":"move_for","east":1.0,"north":0.0,"duration_ms":400})).await;
+    s.tick().await;
+    let until = s.host.motion.as_ref().unwrap().until;
+    while s.clock + TICK < until {
+        s.tick().await;
+    }
+    s.put("short", json!({"kind":"goto","x":0.0,"y":60.0,"timeout_ms":20})).await;
+    s.tick().await;
+    assert!(s.host.motion.is_none() && s.host.goto.is_some(), "premise: the move expired, the goto runs");
+    let before = s.controller.controller_view.lock().unwrap().pos;
+    s.host_step_inside_a_network_tick();
+    let end = s.controller.controller_view.lock().unwrap().pos;
+    assert_ne!(before, end, "premise: the goto stepped after the snapshot");
+    s.ticks(10).await;
+    let done = s.host.control.command("short").unwrap().completion.expect("completed");
+    let n = done["rest_update"]["n"].as_u64().expect("named a rest");
+    let row = serde_json::to_value(&s.trace.page(n - 1, 1, None, None).packets[0]).unwrap();
+    let x = row["fields"]["position"][0].as_f64().unwrap() as f32;
+    let y = row["fields"]["position"][1].as_f64().unwrap() as f32;
+    assert!((x - end[0]).abs() < 0.01 && (y - end[1]).abs() < 0.01,
+        "the goto's rest is at its own end {end:?}, not the move's {before:?}: {row}");
+    let walk_rests: Vec<_> = s.owned_rows("walk").into_iter()
+        .filter(|row| row["fields"]["reason"] == "rest").collect();
+    assert_eq!(walk_rests.len(), 1, "the move keeps its own stop");
+}
+
+/// PR #18 round 3, class 4: a jump and a short goto claimed together while grounded; the network
+/// snapshot is the grounded step, and the goto times out in the air. No rest goes out while the
+/// body is airborne, and the goto's completion waits for the landing.
+///
+/// MUTATION CHECK: drop the `step_seq <= view.step_seq` check → RED.
+#[tokio::test]
+async fn census_interleaved_request_never_sends_from_a_grounded_snapshot_in_the_air() {
+    let mut s = Census::new(Resume::AfterGeometry).await;
+    s.enter_zone("qeynos2").await;
+    s.put("hop", json!({"kind":"jump"})).await;
+    s.put("short", json!({"kind":"goto","x":60.0,"y":0.0,"timeout_ms":20})).await;
+    s.tick().await;
+    assert!(s.host.jump && s.host.goto.is_some(), "premise: both claimed, not yet stepped");
+    s.host_step_inside_a_network_tick();
+    assert!(s.controller.controller_view.lock().unwrap().airborne && s.host.goto.is_none(),
+        "premise: the goto ended in the air");
+    assert!(s.owned_rows("short").is_empty(), "nothing sent for it from the grounded snapshot");
+    let mut sent_in_air = false;
+    for _ in 0..60 {
+        s.tick().await;
+        let airborne = s.controller.controller_view.lock().unwrap().airborne;
+        if airborne && s.owned_rows("short").iter().any(|row| row["fields"]["animation"] == 0) {
+            sent_in_air = true;
+        }
+    }
+    assert!(!sent_in_air, "no rest while airborne");
+    let done = s.host.control.command("short").unwrap().completion.expect("completed after landing");
+    let n = done["rest_update"]["n"].as_u64().expect("named its landing rest");
+    let row = serde_json::to_value(&s.trace.page(n - 1, 1, None, None).packets[0]).unwrap();
+    assert!(row["fields"]["position"][2].as_f64().unwrap() < 3.2, "sent on the ground: {row}");
 }

@@ -1159,3 +1159,145 @@ fn inventory_fence_during_send_waits_for_transport_and_retains_the_cause() {
     assert_eq!(control.state()["transactions_blocked_by"], json!({"command":"first","reason":"not_ready"}));
     assert_eq!(admit_kind(&control, "after-send", buy).1.reason.as_deref(), Some("busy_inventory"));
 }
+
+/// Admit `id` as a `move_for` and publish its `applied_local`, owing a completion.
+fn owing(control: &Control, id: &str) {
+    control.admit(id.into(), movement()).unwrap();
+    control.drain_actions();
+    control.publish_outcome_owing(id, CommandStatus::AppliedLocal, Some(json!({"kind":"controller_intent"}))).unwrap();
+}
+
+/// Design A2.6 / A3: a receipt that owes a completion counts toward the 64-receipt limit like a
+/// live one. The 65th ordinary command gets 503 `live_command_limit`, consuming no identity;
+/// safety commands are still admitted; one completion frees a place.
+///
+/// MUTATION CHECK: count only `live` in the limit → RED.
+#[test]
+fn receipts_owing_a_completion_count_toward_the_live_limit() {
+    let control = control(10, 10_000);
+    for n in 0..64 {
+        owing(&control, &format!("walk-{n}"));
+    }
+    assert_eq!(control.command("walk-0").unwrap().status, CommandStatus::AppliedLocal, "terminal");
+    let before = control.identities_for_test();
+    let blocked = control.admit("walk-64".into(), movement()).unwrap_err();
+    assert_eq!((blocked.0, blocked.1.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "live_command_limit"));
+    assert_eq!(control.identities_for_test(), before, "a 503 consumes no identity");
+    assert_eq!(control.admit("stop".into(), request(json!({"kind":"stop"}))).unwrap().0,
+        StatusCode::ACCEPTED, "a safety command is still admitted");
+    // The stop is live itself; settle it, then complete one walk: one place frees.
+    control.drain_actions();
+    control.publish_outcome("stop", CommandStatus::AppliedLocal, None, Some(json!({"kind":"controller_stopped"}))).unwrap();
+    assert!(control.admit("walk-64".into(), movement()).is_err(), "still 64 owing");
+    control.complete("walk-0", json!({"result":"stopped","by":"stop"})).unwrap();
+    assert_eq!(control.admit("walk-64".into(), movement()).unwrap().0, StatusCode::ACCEPTED);
+}
+
+/// Design A2.6: an owing receipt is never evicted; once completed it joins the eviction queue.
+///
+/// MUTATION CHECK: push an owing receipt into `retained` at retirement → RED.
+#[test]
+fn a_receipt_owing_a_completion_is_not_evicted() {
+    let control = control(1, 1000);
+    owing(&control, "walk");
+    for n in 0..3 {
+        let id = format!("other-{n}");
+        control.admit(id.clone(), movement()).unwrap();
+        control.drain_actions();
+        control.publish_outcome(&id, CommandStatus::AppliedLocal, None, Some(json!({"kind":"controller_intent"}))).unwrap();
+    }
+    let receipt = control.command("walk").expect("kept while owing, beyond the capacity of 1");
+    assert_eq!(receipt.completion_pending, Some(true));
+    control.complete("walk", json!({"result":"expired"})).unwrap();
+    assert_eq!(control.command("walk").unwrap().completion_pending, Some(false), "the newest retained");
+    control.admit("later".into(), movement()).unwrap();
+    control.drain_actions();
+    control.publish_outcome("later", CommandStatus::AppliedLocal, None, Some(json!({"kind":"controller_intent"}))).unwrap();
+    assert!(control.command("walk").is_none(), "evictable once completed");
+}
+
+/// Design A2.6: the completion is written once, gets `at_ms`, flips `completion_pending`, and is
+/// published as `command_completed` with the ID; the event wrapper carries the cursor. A receipt
+/// that owes nothing, a refused one included, takes no completion.
+///
+/// MUTATION CHECK: allow a second `complete` → RED.
+#[test]
+fn a_completion_is_written_once_and_published() {
+    let control = control(10, 1000);
+    owing(&control, "walk");
+    let receipt = serde_json::to_value(control.command("walk").unwrap()).unwrap();
+    assert_eq!(receipt["completion_pending"], true);
+    assert!(receipt.get("completion").is_none());
+    let written = control.complete("walk", json!({"result":"expired"})).unwrap();
+    assert!(written["at_ms"].is_u64());
+    assert!(control.complete("walk", json!({"result":"stopped"})).is_err(), "never rewritten");
+    let receipt = control.command("walk").unwrap();
+    assert_eq!((receipt.completion_pending, receipt.completion.as_ref()), (Some(false), Some(&written)));
+    let batch = control.event_batch(0).unwrap();
+    let completed: Vec<_> = batch.events.iter().filter(|e| e.event["kind"] == "command_completed").collect();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].event, json!({"kind":"command_completed","command_id":"walk","completion":written}));
+    assert!(completed[0].cursor.starts_with("session-1:"));
+
+    control.admit("plain".into(), movement()).unwrap();
+    control.drain_actions();
+    control.publish_outcome("plain", CommandStatus::AppliedLocal, None, Some(json!({"kind":"controller_intent"}))).unwrap();
+    assert!(control.complete("plain", json!({"result":"expired"})).is_err(), "owes none");
+    assert!(serde_json::to_value(control.command("plain").unwrap()).unwrap().get("completion_pending").is_none());
+    let (status, refused, _) = control.admit("refused".into(),
+        request(json!({"kind":"goto","x":0,"y":0,"timeout_ms":0}))).unwrap();
+    assert_eq!((status, refused.reason.as_deref()), (StatusCode::CONFLICT, Some("invalid_operation")));
+    assert_eq!(refused.completion_pending, None, "a refused operation owes none");
+    assert!(control.complete("refused", json!({"result":"expired"})).is_err());
+    assert!(control.publish_outcome_owing("refused", CommandStatus::Refused, None).is_err());
+}
+
+/// central-6ly1.4: unknown `goto` and `face` fields are an invalid operation with a receipt;
+/// `jump` is a unit operation, so its extra fields are a malformed body, as for `stop`.
+#[test]
+fn unknown_goto_and_face_fields_refuse_and_jump_extras_are_malformed() {
+    let control = control(10, 1000);
+    let (status, receipt, _) = control.admit("g".into(),
+        request(json!({"kind":"goto","x":0,"y":0,"timeout_ms":10,"pathfind":true}))).unwrap();
+    assert_eq!((status, receipt.reason.as_deref()), (StatusCode::CONFLICT, Some("invalid_operation")));
+    assert!(receipt.detail.unwrap().contains("pathfind"));
+    let (status, receipt, _) = control.admit("f".into(),
+        request(json!({"kind":"face","heading":1,"track":true}))).unwrap();
+    assert_eq!((status, receipt.reason.as_deref()), (StatusCode::CONFLICT, Some("invalid_operation")));
+    let error = control.admit("j".into(), request(json!({"kind":"jump","high":true}))).unwrap_err();
+    assert_eq!((error.0, error.1.as_str()), (StatusCode::UNPROCESSABLE_ENTITY, "invalid_command_payload"));
+    let (status, _, _) = control.admit("j2".into(), request(json!({"kind":"jump"}))).unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED);
+    // A replay of the refused goto with the same unknown field is the same receipt.
+    let (status, again, _) = control.admit("g".into(),
+        request(json!({"kind":"goto","x":0,"y":0,"timeout_ms":10,"pathfind":true}))).unwrap();
+    assert_eq!((status, again.reason.as_deref()), (StatusCode::OK, Some("invalid_operation")));
+}
+
+/// Design A2.3: a stop cancels an unclaimed goto as it does an unclaimed move.
+///
+/// MUTATION CHECK: drop `Operation::Goto` from the stop's fence → RED.
+#[test]
+fn stop_cancels_an_unclaimed_goto() {
+    let control = control(10, 1000);
+    control.admit("go".into(), request(json!({"kind":"goto","x":5,"y":0,"timeout_ms":100}))).unwrap();
+    control.admit("stop".into(), request(json!({"kind":"stop"}))).unwrap();
+    let receipt = control.command("go").unwrap();
+    assert_eq!((receipt.status, receipt.reason.as_deref()),
+        (CommandStatus::Refused, Some("superseded_by_safety_command")));
+    assert_eq!(receipt.completion_pending, None);
+}
+
+/// PR #18 round 1, finding 7 (backstop): the session's end completes any receipt still owing,
+/// whatever the host kept track of.
+///
+/// MUTATION CHECK: drop the owing loop from `end_session` → RED.
+#[test]
+fn the_session_end_completes_every_owing_receipt() {
+    let control = control(10, 1000);
+    owing(&control, "walk");
+    control.end_session("not_ready");
+    let receipt = control.command("walk").unwrap();
+    assert_eq!(receipt.completion_pending, Some(false));
+    assert_eq!(receipt.completion.unwrap()["reason"], "not_ready");
+}

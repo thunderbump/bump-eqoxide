@@ -3459,6 +3459,18 @@ impl ActionLoop {
     /// server corrections (>12u jumps the server pushed) and forwards them to the controller, and
     /// sends OP_ClientUpdate at ≤280 ms while moving with a forced 1300 ms keepalive when idle.
     fn stream_position(&mut self, stream: &mut EqStream, gs: &mut GameState) {
+        self.stream_position_after_snapshot(stream, gs, || {});
+    }
+
+    /// `stream_position` with `after_snapshot` run just after the view snapshot is taken and its
+    /// lock released: a test schedules a host step there to reproduce the race between the
+    /// snapshot and a later view write (PR #18 round 3).
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn stream_position_interleaved(&mut self, stream: &mut EqStream, gs: &mut GameState, after_snapshot: impl FnOnce()) {
+        self.stream_position_after_snapshot(stream, gs, after_snapshot);
+    }
+
+    fn stream_position_after_snapshot(&mut self, stream: &mut EqStream, gs: &mut GameState, after_snapshot: impl FnOnce()) {
         let (view, commands) = {
             let mut view = self.controller.controller_view.lock().unwrap();
             // Don't stream/mirror until the render controller has spawned (else we'd push origin).
@@ -3466,6 +3478,7 @@ impl ActionLoop {
             let commands = std::mem::take(&mut view.position_commands);
             (view.clone(), commands)
         };
+        after_snapshot();
         // #724 review B1: mirror the controller's "I have stopped the body and cannot resume" state
         // alongside its position, on the same tick and under the same init gate, so `player.hold` on
         // `GET /v1/observe` is exactly as fresh as the `pos` beside it. Level-triggered — the view is
@@ -3693,15 +3706,82 @@ impl ActionLoop {
         let rest_owed = self.last_sent_moving
             || self.stepped_since_send
             || (rest_drift && since >= POS_SEND_MOVING_MS);
-        if at_rest && rest_owed {
-            // `from == to`: zero delta and animation 0, the native "standing here" update.
+        // central-6ly1.4: a `face` command's heading-only update. It bypasses the rest spacing, but
+        // not a motion's own stop flush: while the last update said moving, or the body moved
+        // since, the rest goes first, so the heading never stands in for another command's stop.
+        // Any other rest owed (a drift, or the heading change itself) is the same zero-delta update
+        // at the same position, so the heading update replaces it. It is taken under the view lock
+        // only while no correction waits for adoption, so the host, which withdraws it under the
+        // same lock, sees it either still queued or taken for this send.
+        let rest_pending = self.last_sent_moving || self.stepped_since_send;
+        let heading = if unadopted || view.airborne || rest_pending {
+            None
+        } else {
+            let mut live = self.controller.controller_view.lock().unwrap();
+            live.heading_request.as_mut().filter(|request| !request.taken).map(|request| {
+                request.taken = true;
+                request.clone()
+            })
+        };
+        // A finished goto's stop, when the stop flush owes none: one rest now, owned by it.
+        let rest_now = at_rest && rest_owed && !view.airborne;
+        // A goto's rest request, honoured only from a snapshot of the step that published it or
+        // a later one (PR #18 round 3). The snapshot above can be older than the live request: a
+        // host step may have run since. Then the request waits for the next tick, so a rest built
+        // from an older step (another command's stop, or the grounded take-off before a jump) is
+        // never sent for it or relabelled as its own.
+        let request = self.controller.controller_view.lock().unwrap().rest_request.clone()
+            .filter(|request| request.step_seq <= view.step_seq);
+        let take_request = |this: &Self, request: &eqoxide_ipc::RestRequest| {
+            let mut live = this.controller.controller_view.lock().unwrap();
+            if live.rest_request.as_ref() == Some(request) {
+                live.rest_request = None;
+            }
+        };
+        let forced_rest = if heading.is_some() || rest_now || unadopted || view.airborne || rest_pending {
+            None
+        } else {
+            request.clone()
+        };
+        if let Some(request) = heading {
+            // The current position, zero delta, animation 0: only the heading changes.
+            use eqoxide_core::game_state::PositionSendReason::Heading;
+            let mut commands = eqoxide_ipc::PositionCommands::None;
+            commands.include(Some(&request.command));
+            self.send_position_update(stream, gs, pos, pos, request.heading, Heading, commands);
+            self.last_pos_send = Instant::now();
+            self.last_sent_pos = pos;
+        } else if rest_now {
+            // `from == to`: zero delta and animation 0, the native "standing here" update. Never in
+            // mid-air (central-6ly1.4): while the controller's airborne tracking is set (a jump, a
+            // hop or a fall; not swimming, climbing or levitating), the rest stays owed and goes out
+            // on the first resting step after landing.
             use eqoxide_core::game_state::PositionSendReason::Rest;
             let mut commands = std::mem::take(&mut self.position_commands);
             commands.include(view.active_motion_command.as_ref());
             if self.last_sent_moving {
                 commands.merge(self.last_position_commands.clone());
             }
+            // This rest is the stop of the goto whose end asked for one, if one asked. That goto
+            // owns it, even when the window also holds a motion it superseded: the superseded
+            // motion was told at once that no stop is owed to it (central-6ly1.4, PR #18 round 2).
+            if let Some(requested) = &request {
+                take_request(self, requested);
+                commands = eqoxide_ipc::PositionCommands::One(requested.command.clone());
+            }
             self.send_position_update(stream, gs, pos, pos, view.heading, Rest, commands);
+            self.last_pos_send = Instant::now();
+            self.last_sent_pos = pos;
+        } else if let Some(requested) = forced_rest {
+            take_request(self, &requested);
+            let command = requested.command;
+            // It closes the window like any rest, so the window's attribution ends here too. The
+            // wire bytes are a rest's; only the trace row's reason, `rest_requested`, tells it apart
+            // from the stop flush's.
+            use eqoxide_core::game_state::PositionSendReason::Rest;
+            let mut commands = std::mem::take(&mut self.position_commands);
+            commands.include(Some(&command));
+            self.send_position_update_traced(stream, gs, pos, pos, view.heading, Rest, "rest_requested", commands);
             self.last_pos_send = Instant::now();
             self.last_sent_pos = pos;
         } else if (moved && since >= POS_SEND_MOVING_MS) || since >= POS_SEND_KEEPALIVE_MS {
@@ -3765,6 +3845,23 @@ impl ActionLoop {
         reason: eqoxide_core::game_state::PositionSendReason,
         commands: eqoxide_ipc::PositionCommands,
     ) {
+        self.send_position_update_traced(stream, gs, from, to, heading, reason, reason.as_str(), commands);
+    }
+
+    /// As `send_position_update`, with the reason the trace row records given separately. The
+    /// wire bytes and `last_position_send` are the same; only the trace's `fields.reason` differs.
+    #[allow(clippy::too_many_arguments)]
+    fn send_position_update_traced(
+        &mut self,
+        stream:  &mut EqStream,
+        gs:      &GameState,
+        from: [f32; 3],
+        to: [f32; 3],
+        heading: f32,
+        reason: eqoxide_core::game_state::PositionSendReason,
+        trace_reason: &'static str,
+        commands: eqoxide_ipc::PositionCommands,
+    ) {
         let dx = to[0] - from[0]; // east  delta (server_x)
         let dy = to[1] - from[1]; // north delta (server_y)
         let dz = to[2] - from[2];
@@ -3812,7 +3909,7 @@ impl ActionLoop {
         // next update ~50ms later supersedes this one, and aborting the loop on a transient
         // WouldBlock would be worse than the drop.
         if let Err(e) = stream.send_app_packet_unreliable_with_reason(
-            OP_CLIENT_UPDATE, &buf, commands.command_id(), Some(reason.as_str()),
+            OP_CLIENT_UPDATE, &buf, commands.command_id(), Some(trace_reason),
         ) {
             tracing::debug!("NET: position update seq {} did not reach the wire ({:?}) — no \
                              retransmit; the next update supersedes it (#612)",
@@ -5023,6 +5120,200 @@ mod tests {
         nav.stream_position(&mut stream, &mut gs);
         assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Rest);
         assert_eq!(trace.page(0, 10, Some("OP_CLIENT_UPDATE"), Some("move")).packets.len(), 2);
+    }
+
+    /// A `face` heading request queued on the view (central-6ly1.4).
+    fn request_heading(nav: &ActionLoop, command: &str, heading: f32) {
+        let mut view = nav.controller.controller_view.lock().unwrap();
+        view.heading = heading;
+        view.heading_request = Some(eqoxide_ipc::HeadingRequest { command: command.into(), heading, taken: false });
+    }
+
+    /// central-6ly1.4: a heading request goes out on the next tick, inside the 280 ms spacing and
+    /// with no physics step, as one zero-delta, animation-0 update at the current position, owned
+    /// by the face command, and is taken off the view.
+    ///
+    /// MUTATION CHECK: delete the heading branch → RED.
+    #[tokio::test]
+    async fn a_heading_request_is_sent_at_once_and_owned() {
+        use crate::{packet_telemetry::SessionTrace, transport::with_packet_trace};
+        use eqoxide_core::game_state::PositionSendReason;
+        let trace = SessionTrace::new(Instant::now());
+        let (mut stream, peer, mut nav, mut gs) =
+            with_packet_trace(trace.clone(), rest_fixture([3.0, 4.0, 0.0])).await;
+        nav.last_pos_send = Instant::now(); // the rest spacing would hold anything else back
+        request_heading(&nav, "face", 90.0);
+        nav.stream_position(&mut stream, &mut gs);
+        let sent = last_send(&nav).expect("sent at once");
+        assert_eq!((sent.reason, sent.heading, sent.delta, sent.animation, sent.pos),
+            (PositionSendReason::Heading, 90.0, [0.0; 3], 0, [3.0, 4.0, 0.0]));
+        assert!(nav.controller.controller_view.lock().unwrap().heading_request.as_ref().is_some_and(|r| r.taken),
+            "marked taken, left for the host to settle");
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().seq, sent.seq, "a taken request is never sent twice");
+        let rows = trace.page(0, 10, Some("OP_CLIENT_UPDATE"), Some("face")).packets;
+        assert_eq!(rows.len(), 1, "owned by the face");
+        assert_eq!(drain_client_updates(&peer).await.len(), 1);
+        // Nothing more is owed: the heading change was the update.
+        publish_step(&nav, [3.0, 4.0, 0.0]);
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().seq, sent.seq, "no rest follows it");
+    }
+
+    /// central-6ly1.4: while a server correction waits for adoption, the heading request waits.
+    ///
+    /// MUTATION CHECK: drop `unadopted` from the heading guard → RED.
+    #[tokio::test]
+    async fn a_heading_request_waits_for_an_unadopted_correction() {
+        let (mut stream, peer, mut nav, mut gs) = rest_fixture([0.0; 3]).await;
+        {
+            let mut view = nav.controller.controller_view.lock().unwrap();
+            view.correction_issued = 1;
+        }
+        request_heading(&nav, "face", 90.0);
+        nav.stream_position(&mut stream, &mut gs);
+        assert!(drain_client_updates(&peer).await.is_empty(), "held while the correction is unadopted");
+        assert!(nav.controller.controller_view.lock().unwrap().heading_request.is_some(), "still queued");
+        nav.controller.controller_view.lock().unwrap().correction_adopted = 1;
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, eqoxide_core::game_state::PositionSendReason::Heading);
+    }
+
+    /// central-6ly1.4: a motion's stop flush goes before a heading request, so the heading never
+    /// stands in for another command's rest.
+    ///
+    /// MUTATION CHECK: drop `last_sent_moving || stepped_since_send` from the heading guard → RED.
+    #[tokio::test]
+    async fn a_heading_request_waits_behind_a_motion_stop_flush() {
+        use crate::{packet_telemetry::SessionTrace, transport::with_packet_trace};
+        use eqoxide_core::game_state::PositionSendReason;
+        let trace = SessionTrace::new(Instant::now());
+        let (mut stream, _peer, mut nav, mut gs) =
+            with_packet_trace(trace.clone(), rest_fixture([0.0; 3])).await;
+        nav.last_pos_send = Instant::now() - Duration::from_millis(300);
+        nav.controller.controller_view.lock().unwrap().active_motion_command = Some("move".into());
+        publish_step(&nav, [9.0, 0.0, 0.0]);
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Moving);
+        nav.controller.controller_view.lock().unwrap().active_motion_command = None;
+        request_heading(&nav, "face", 90.0);
+        nav.stream_position(&mut stream, &mut gs); // between steps: the rest is still owed
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Moving, "the heading waits");
+        publish_step(&nav, [9.0, 0.0, 0.0]);
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Rest, "the stop flush first");
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Heading, "then the heading");
+        assert_eq!(trace.page(0, 10, Some("OP_CLIENT_UPDATE"), Some("move")).packets.len(), 2);
+    }
+
+    /// central-6ly1.4 (PR #18 round 1): no rest update in mid-air. While the view says airborne,
+    /// a resting step sends no rest; moving updates go on at their throttle; the first resting step
+    /// after the landing sends the owed rest. A heading request waits too.
+    ///
+    /// MUTATION CHECKS: drop `!view.airborne` from the rest branch → RED; drop `view.airborne` from
+    /// the heading guard → RED.
+    #[tokio::test]
+    async fn no_rest_or_heading_update_is_sent_while_airborne() {
+        use eqoxide_core::game_state::PositionSendReason;
+        let (mut stream, _peer, mut nav, mut gs) = rest_fixture([0.0; 3]).await;
+        nav.last_pos_send = Instant::now() - Duration::from_millis(300);
+        nav.controller.controller_view.lock().unwrap().airborne = true;
+        publish_step(&nav, [0.0, 0.0, 3.0]);
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Moving, "the arc streams");
+        publish_step(&nav, [0.0, 0.0, 3.0]); // the apex: a resting step
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Moving, "no rest at the apex");
+        request_heading(&nav, "face", 90.0);
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Moving, "the heading waits");
+        nav.controller.controller_view.lock().unwrap().airborne = false;
+        publish_step(&nav, [0.0, 0.0, 0.0]); // the landing step moves
+        nav.stream_position(&mut stream, &mut gs);
+        publish_step(&nav, [0.0, 0.0, 0.0]); // and the next one rests
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Rest, "the rest on landing");
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Heading, "then the heading");
+
+        // Airborne with nothing owed (a body dropped from rest): the heading still waits.
+        let (mut stream, _peer, mut nav, mut gs) = rest_fixture([0.0; 3]).await;
+        nav.controller.controller_view.lock().unwrap().airborne = true;
+        request_heading(&nav, "face", 90.0);
+        nav.stream_position(&mut stream, &mut gs);
+        assert!(last_send(&nav).is_none(), "no zero-delta heading update in mid-air");
+    }
+
+    /// PR #18 round 1: a finished goto whose stop the flush does not owe asks for one rest. It is
+    /// sent once, owned by the goto, and not in mid-air; a rest the flush sends anyway clears it.
+    ///
+    /// MUTATION CHECKS: drop the forced-rest branch → RED; send it while airborne → RED.
+    #[tokio::test]
+    async fn a_rest_request_sends_one_owned_rest_when_none_is_owed() {
+        use crate::{packet_telemetry::SessionTrace, transport::with_packet_trace};
+        use eqoxide_core::game_state::PositionSendReason;
+        let trace = SessionTrace::new(Instant::now());
+        let (mut stream, _peer, mut nav, mut gs) =
+            with_packet_trace(trace.clone(), rest_fixture([0.0; 3])).await;
+        nav.last_pos_send = Instant::now();
+        {
+            let mut view = nav.controller.controller_view.lock().unwrap();
+            view.rest_request = Some(eqoxide_ipc::RestRequest { command: "goto".into(), step_seq: 0 });
+            view.airborne = true;
+        }
+        nav.stream_position(&mut stream, &mut gs);
+        assert!(last_send(&nav).is_none(), "not in mid-air");
+        nav.controller.controller_view.lock().unwrap().airborne = false;
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Rest);
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(trace.page(0, 10, Some("OP_CLIENT_UPDATE"), Some("goto")).packets.len(), 1, "once");
+        assert!(nav.controller.controller_view.lock().unwrap().rest_request.is_none());
+    }
+
+    /// PR #18 round 2 (GPT ownership merge): the window holds a superseded goto A and the short
+    /// goto B that ended; B asked for its rest. The stop flush's rest is owned by B, so B's
+    /// completion can name it.
+    ///
+    /// MUTATION CHECK: drop the requested-owner override in the rest branch → RED.
+    #[tokio::test]
+    async fn the_requested_rest_is_owned_by_the_goto_that_asked() {
+        use crate::{packet_telemetry::SessionTrace, transport::with_packet_trace};
+        let trace = SessionTrace::new(Instant::now());
+        let (mut stream, _peer, mut nav, mut gs) =
+            with_packet_trace(trace.clone(), rest_fixture([0.0; 3])).await;
+        nav.last_pos_send = Instant::now() - Duration::from_millis(300);
+        nav.controller.controller_view.lock().unwrap().active_motion_command = Some("a".into());
+        publish_step(&nav, [9.0, 0.0, 0.0]);
+        nav.stream_position(&mut stream, &mut gs); // A's moving update
+        {
+            let mut view = nav.controller.controller_view.lock().unwrap();
+            view.active_motion_command = None;
+            view.position_commands.include(Some(&"b".into()));
+            view.rest_request = Some(eqoxide_ipc::RestRequest { command: "b".into(), step_seq: 0 });
+        }
+        publish_step(&nav, [9.5, 0.0, 0.0]); // B's one step
+        nav.stream_position(&mut stream, &mut gs);
+        publish_step(&nav, [9.5, 0.0, 0.0]); // at rest
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, eqoxide_core::game_state::PositionSendReason::Rest);
+        assert_eq!(trace.page(0, 10, Some("OP_CLIENT_UPDATE"), Some("b")).packets.len(), 1, "owned by B");
+        assert!(nav.controller.controller_view.lock().unwrap().rest_request.is_none());
+    }
+
+    /// central-6ly1.4: zone entry drops a departed zone's heading request.
+    ///
+    /// MUTATION CHECK: drop the clear from `begin_zone_in` → RED.
+    #[test]
+    fn zone_entry_drops_a_heading_request() {
+        let nav = new_loop();
+        request_heading(&nav, "face", 90.0);
+        nav.controller.controller_view.lock().unwrap().rest_request = Some(eqoxide_ipc::RestRequest { command: "goto".into(), step_seq: 0 });
+        let mut gs = GameState::new();
+        nav.controller.begin_zone_in(&mut gs);
+        assert!(nav.controller.controller_view.lock().unwrap().heading_request.is_none());
+        assert!(nav.controller.controller_view.lock().unwrap().rest_request.is_none(), "nor a rest request");
     }
 
     /// One CPU physics step published at `pos`.
