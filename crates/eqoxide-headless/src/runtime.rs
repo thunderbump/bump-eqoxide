@@ -1709,6 +1709,22 @@ struct MapLoad {
     epoch: u64,
     started: Instant,
     result: std::sync::mpsc::Receiver<Loaded>,
+    /// Its result arrived after the deadline: it stays pending so the timeout still fires.
+    expired: bool,
+}
+
+/// The zone the network owner's latest snapshot is in, read when the host decides an install or
+/// readiness (not the snapshot the frame started from).
+#[derive(Clone, Debug, PartialEq)]
+struct ZoneNow {
+    epoch: u64,
+    name: String,
+    entry_failed: bool,
+}
+impl ZoneNow {
+    fn of(gs: &GameState) -> Self {
+        Self { epoch: gs.zone_epoch, name: gs.world.zone_name.clone(), entry_failed: gs.world.zone_in_failed }
+    }
 }
 
 /// Run-loop state that outlives one tick.
@@ -1719,6 +1735,8 @@ struct Frame {
     publish_at: Instant,
     published_ready_once: bool,
     loading: Option<MapLoad>,
+    /// The zone name `col` was loaded for. Ready only while it is the current zone's.
+    col_zone: String,
     /// Loads given up for a zone change, a rename or a failed zone entry. Each is kept until its
     /// thread delivers, to count the ones still blocked; none is ever installed.
     abandoned: Vec<std::sync::mpsc::Receiver<Loaded>>,
@@ -1733,6 +1751,7 @@ impl Frame {
             publish_at: now,
             published_ready_once: false,
             loading: None,
+            col_zone: String::new(),
             abandoned: Vec::new(),
             load_deadline: MAP_LOAD_DEADLINE,
         }
@@ -1740,15 +1759,33 @@ impl Frame {
 
     /// The running load has passed its deadline, or too many abandoned loads are still blocked.
     /// Either fails the zone with `map_load_timeout`.
-    fn load_timed_out(&mut self, now: Instant) -> bool {
-        self.abandoned.retain(|load| matches!(load.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    fn load_timed_out(&self, now: Instant) -> bool {
         self.abandoned.len() >= MAP_LOAD_OUTSTANDING_LIMIT
             || self.loading.as_ref().is_some_and(|load| load.overdue(now, self.load_deadline))
+    }
+
+    /// Drop abandoned loads that have delivered. A crash among them is an internal error, as a
+    /// crash in the load the host still waits for is (and as any load crash was before F10).
+    fn prune_abandoned(&mut self) -> Result<(), String> {
+        let mut crash = None;
+        self.abandoned.retain(|load| match load.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Ok(Loaded::Done(_)) => false,
+            Ok(Loaded::Crashed(reason)) => {
+                crash.get_or_insert(reason);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                crash.get_or_insert("map load ended without a result".into());
+                false
+            }
+        });
+        crash.map_or(Ok(()), Err)
     }
 }
 impl MapLoad {
     fn overdue(&self, now: Instant, deadline: Duration) -> bool {
-        now.saturating_duration_since(self.started) >= deadline
+        self.expired || now.saturating_duration_since(self.started) >= deadline
     }
 }
 fn abandon(loading: &mut Option<MapLoad>, abandoned: &mut Vec<std::sync::mpsc::Receiver<Loaded>>) {
@@ -1781,10 +1818,12 @@ impl Host {
         started: Instant,
         shared_collision: &SharedCollision,
         load: &mut StartLoad<'_>,
-        latest: &dyn Fn() -> Arc<GameState>,
+        latest: &dyn Fn() -> ZoneNow,
     ) -> Result<bool, String> {
+        frame.prune_abandoned()?;
         let Frame {
-            col, loaded_zone, geometry, publish_at, published_ready_once, loading, abandoned, load_deadline,
+            col, loaded_zone, geometry, publish_at, published_ready_once, loading, col_zone, abandoned,
+            load_deadline,
         } = frame;
         // Read once, so the admission decision and readiness agree within the frame.
         let shutdown = shutdown();
@@ -1804,6 +1843,7 @@ impl Host {
             self.published_position = None;
             self.zone_in = ZoneIn::default();
             *col = None;
+            col_zone.clear();
             loaded_zone.clear();
             // The departed zone's load, if still running, is abandoned: its result is never
             // installed (and the install checks the epoch against the latest snapshot as well).
@@ -1864,6 +1904,7 @@ impl Host {
                 epoch: self.epoch,
                 started: now,
                 result: load(loaded_zone),
+                expired: false,
             });
         }
         // Poll in the same frame that started it, so a load that is already done installs at once.
@@ -1877,36 +1918,46 @@ impl Host {
                 }
             });
         if let Some(outcome) = finished {
-            let load = loading.take().expect("polled above");
             let result = match outcome {
                 Loaded::Done(result) => result,
                 // A panic or a failed thread start is an internal error at once, as before F10.
                 Loaded::Crashed(reason) => return Err(reason),
             };
-            // Decide against the snapshot as it is now, not the one this frame started from: the
-            // network owner may have begun another zone, or failed this one, since.
-            let current = latest();
-            let current_zone = load.epoch == self.epoch
-                && load.epoch == gs.zone_epoch
-                && load.epoch == current.zone_epoch
-                && !load.zone.is_empty()
-                && load.zone == *loaded_zone
-                && load.zone == current.world.zone_name
-                && !current.world.zone_in_failed;
-            if current_zone {
-                match result {
-                    Ok((collision, metadata)) => {
-                        *shared_collision.write().unwrap() = Some(collision.clone());
-                        *col = Some(collision);
-                        *geometry = metadata;
-                    }
-                    Err(reason) => {
-                        *geometry = json!({"status":"unavailable","reason":reason});
-                    }
-                }
+            // The deadline again, at the time of the receive: a result that arrived after it is
+            // dropped, and the load stays pending and expired, so the timeout still fires.
+            let received = Instant::now();
+            let pending = loading.as_mut().expect("polled above");
+            if pending.overdue(received, *load_deadline) {
+                pending.expired = true;
             } else {
-                // Not the current zone's: discard it and let a later frame start the right load.
-                loaded_zone.clear();
+                let load = loading.take().expect("polled above");
+                // Decide under the collision write lock, against the snapshot as it is now, not the
+                // one this frame started from: the network owner may have begun another zone,
+                // renamed this one or failed its entry since.
+                // While a load is pending its epoch is the host's and its zone is `loaded_zone`
+                // (every fence, rename and failed entry abandons it), and a load starts only for a
+                // named zone, so these three checks are the ones that can fail.
+                let mut shared = shared_collision.write().unwrap();
+                let current = latest();
+                let current_zone = load.epoch == current.epoch
+                    && load.zone == current.name
+                    && !current.entry_failed;
+                if current_zone {
+                    match result {
+                        Ok((collision, metadata)) => {
+                            *shared = Some(collision.clone());
+                            *col = Some(collision);
+                            *col_zone = load.zone;
+                            *geometry = metadata;
+                        }
+                        Err(reason) => {
+                            *geometry = json!({"status":"unavailable","reason":reason});
+                        }
+                    }
+                } else {
+                    // Not the current zone's: discard it and let a later frame start the right load.
+                    loaded_zone.clear();
+                }
             }
         }
         if self.body.is_none()
@@ -1924,9 +1975,18 @@ impl Host {
         // Read after the fences and the geometry install, so readiness and the published ages
         // describe the same moment.
         let Link { tick_age, inbound_age, link_age, dropped } = link();
+        // The collision must be the current zone's by the latest snapshot (and so by this frame's,
+        // which `host_ready` checks for a failed entry):
+        // a reload in the epoch keeps the previous zone's collision until the swap, and the network
+        // owner may begin a zone change just after an install. Either way the host is not ready, so
+        // no command is admitted and the body does not step until the swap or the next fence.
+        let col_current = col.is_some() && {
+            let current = latest();
+            current.epoch == self.epoch && current.name == *col_zone && !current.entry_failed
+        };
         let ready = terminal.is_none()
             && !shutdown
-            && host_ready(gs, self, col.is_some(), tick_age, link_age, dropped);
+            && host_ready(gs, self, col_current, tick_age, link_age, dropped);
         let dead = player_dead(gs);
         self.control.set_dead(dead);
         if !ready { self.control.set_ready(false); }
@@ -2117,6 +2177,37 @@ async fn run_bound(
     exit
 }
 
+/// A geometry load past its deadline, or too many abandoned loads still blocked, fails the zone as
+/// a failed zone entry does: `login_failed` before the first Ready, `zone_failed` and
+/// `session_lost` after it. Only if nothing else is ending the session: an exit already decided
+/// this iteration is never overwritten, and `Process::host_timeout` refuses under its locks when
+/// a network outcome is recorded or a logout has begun. The load's thread may stay blocked;
+/// nothing waits for it.
+#[allow(clippy::too_many_arguments)]
+fn decide_map_timeout(
+    exit: &mut Option<Exit>,
+    frame: &mut Frame,
+    now: Instant,
+    ready_once: bool,
+    epoch: u64,
+    process: &Process,
+    lifecycle: &HeadlessLifecycle,
+    control: &Control,
+) {
+    if exit.is_some() || !frame.load_timed_out(now) {
+        return;
+    }
+    let status = if ready_once { ExitStatus::SessionLost } else { ExitStatus::LoginFailed };
+    let timeout = Exit::new(status, Some("map_load_timeout"));
+    if process.host_timeout(&timeout, lifecycle) {
+        frame.loading = None;
+        if ready_once {
+            control.publish_event(json!({"kind":"zone_failed","zone_epoch":epoch,"reason":"map_load_timeout"}));
+        }
+        *exit = Some(timeout);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_host(
     host: &mut Host,
@@ -2200,7 +2291,7 @@ async fn run_host(
                 }
                 host.frame(
                     &gs, &mut frame, &terminal, &in_shutdown, &link, now, dt, started,
-                    collision, &mut load, &|| snapshot.load_full(),
+                    collision, &mut load, &|| ZoneNow::of(&snapshot.load()),
                 )
             }))
         };
@@ -2225,23 +2316,9 @@ async fn run_host(
             control.close_admission();
             continue;
         }
-        // A geometry load past its deadline, or too many abandoned loads still blocked, fails the
-        // zone as a failed zone entry does: `login_failed` before the first Ready, `zone_failed`
-        // and `session_lost` after it. Only if nothing else is ending the session: an exit already
-        // decided, a recorded network outcome or a begun logout wins, and the last two are checked
-        // again under the process lock as the timeout is recorded. The load's thread may stay
-        // blocked; nothing waits for it.
-        if exit.is_none() && latest_terminal.is_none() && frame.load_timed_out(now) {
-            let status = if ready_once { ExitStatus::SessionLost } else { ExitStatus::LoginFailed };
-            let timeout = Exit::new(status, Some("map_load_timeout"));
-            if process.host_timeout(&timeout, lifecycle) {
-                frame.loading = None;
-                if ready_once {
-                    control.publish_event(json!({"kind":"zone_failed","zone_epoch":host.epoch,"reason":"map_load_timeout"}));
-                }
-                exit = Some(timeout);
-            }
-        }
+        // The map-load timeout, now that the network outcome has been re-polled (`poll_exit`
+        // also fills `exit` whenever it returns a terminal outcome).
+        decide_map_timeout(&mut exit, &mut frame, Instant::now(), ready_once, host.epoch, process, lifecycle, &control);
         if let Some(exit) = exit {
             process.host_ending(&exit);
             if terminal.is_none() {
@@ -2463,7 +2540,7 @@ mod tests {
                     std::fs::write(dir.join("loading"), b"").unwrap();
                     load_collision(&dir, zone)
                 }),
-                &|| Arc::new(gs.clone()),
+                &|| ZoneNow::of(&gs),
             );
             panic!("the FIFO map read should stay blocked");
         }

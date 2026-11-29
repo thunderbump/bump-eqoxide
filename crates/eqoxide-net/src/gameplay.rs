@@ -176,7 +176,9 @@ pub struct LogoutStart {
 /// Shutdown shared by the headless host and the owner of the zone stream.
 pub struct HeadlessLifecycle {
     pub ready_once: AtomicBool,
-    logout: Mutex<Option<LogoutStart>>,
+    /// The logout that has begun, and whether the host has ended the session instead. One lock,
+    /// so a logout and a host-decided end cannot both win.
+    logout: Mutex<LogoutState>,
     panic_started: Mutex<Option<Instant>>,
     pub zone_failures: tokio::sync::mpsc::UnboundedSender<u64>,
 }
@@ -185,14 +187,26 @@ impl HeadlessLifecycle {
     pub fn new(zone_failures: tokio::sync::mpsc::UnboundedSender<u64>) -> Self {
         Self {
             ready_once: AtomicBool::new(false),
-            logout: Mutex::new(None),
+            logout: Mutex::new(LogoutState::default()),
             panic_started: Mutex::new(None),
             zone_failures,
         }
     }
 
     pub fn logout(&self) -> Option<LogoutStart> {
-        self.logout.lock().unwrap().clone()
+        self.logout.lock().unwrap().start.clone()
+    }
+
+    /// The host ends the session itself (a map-load timeout), unless a logout has already begun.
+    /// Checked and recorded under the logout lock: a logout either began first, and this returns
+    /// false, or never begins, because every later `begin_logout` is refused.
+    pub fn refuse_logouts(&self) -> bool {
+        let mut logout = self.logout.lock().unwrap();
+        if logout.start.is_some() {
+            return false;
+        }
+        logout.refused = true;
+        true
     }
 
     /// Publish the start of emergency logout before attempting any transport work.
@@ -204,21 +218,34 @@ impl HeadlessLifecycle {
         *self.panic_started.lock().unwrap()
     }
 
-    pub fn signal_logout(&self, at: Instant) {
+    /// Begin a signal's logout. False if the host has already ended the session instead.
+    pub fn signal_logout(&self, at: Instant) -> bool {
         self.begin_logout(LogoutStart {
             initiator: LogoutInitiator::Signal, at, command_id: None,
-        });
+        })
     }
 
-    fn begin_logout(&self, start: LogoutStart) {
-        self.logout.lock().unwrap().get_or_insert(start);
+    /// False, and no logout begins, once the host has ended the session (`refuse_logouts`).
+    fn begin_logout(&self, start: LogoutStart) -> bool {
+        let mut logout = self.logout.lock().unwrap();
+        if logout.refused {
+            return false;
+        }
+        logout.start.get_or_insert(start);
+        true
     }
 
     /// The logout a completed camp timer begins, for host tests that have no network owner.
     #[cfg(feature = "test-fixtures")]
-    pub fn camp_logout_for_test(&self, at: Instant, command_id: Option<Arc<str>>) {
-        self.begin_logout(LogoutStart { initiator: LogoutInitiator::Camp, at, command_id });
+    pub fn camp_logout_for_test(&self, at: Instant, command_id: Option<Arc<str>>) -> bool {
+        self.begin_logout(LogoutStart { initiator: LogoutInitiator::Camp, at, command_id })
     }
+}
+
+#[derive(Default)]
+struct LogoutState {
+    start: Option<LogoutStart>,
+    refused: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

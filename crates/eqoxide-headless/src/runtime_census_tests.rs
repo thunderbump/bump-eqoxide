@@ -146,7 +146,7 @@ impl Census {
                 &snapshot, &mut self.frame, &self.terminal, &observe_shutdown, &link, now, TICK.as_secs_f32(),
                 self.started, &self.collision,
                 &mut inline_loader(|_| Ok((Arc::new(map()), json!({"status":"loaded"})))),
-                &|| Arc::new(snapshot.clone()),
+                &|| super::ZoneNow::of(&snapshot),
             )
             .unwrap();
         assert_eq!(shutdown_reads.get(), 1);

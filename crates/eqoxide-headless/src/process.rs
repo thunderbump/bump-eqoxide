@@ -243,12 +243,17 @@ impl Process {
     }
 
     /// Record a host-decided timeout, unless the session is already ending another way: a
-    /// recorded network outcome, or a logout or emergency logout that has begun. Decided under
-    /// the process lock, which a signal's logout is also started under, so neither can slip in
-    /// between the check and the record. Returns whether the timeout was recorded.
+    /// recorded network outcome, an emergency logout, or a logout (signal or camp) that has begun.
+    /// Returns whether the timeout was recorded.
+    ///
+    /// The network outcome is checked under the process lock, which `network_ended` takes. The
+    /// logout is checked and refused under the lifecycle's logout lock, which every
+    /// `begin_logout` takes (`HeadlessLifecycle::refuse_logouts`). So a logout begins either
+    /// first, and the timeout does not record, or not at all: once the timeout has recorded, a
+    /// later signal or camp starts no logout, and a signal prints this exit at once.
     pub(crate) fn host_timeout(&self, exit: &Exit, lifecycle: &HeadlessLifecycle) -> bool {
         let mut state = self.state();
-        if state.network_exit.is_some() || lifecycle.logout().is_some() || lifecycle.panic_started().is_some() {
+        if state.network_exit.is_some() || lifecycle.panic_started().is_some() || !lifecycle.refuse_logouts() {
             return false;
         }
         Exit::consider(&mut state.host_exit, exit.clone());
@@ -310,7 +315,13 @@ impl ProcessState {
             } else if self.signal_seen {
                 Exit::consider(&mut exit, Exit::new(Status::SignalForced, None));
             } else if let Some(bound) = &self.bound {
-                bound.lifecycle.signal_logout(now);
+                if !bound.lifecycle.signal_logout(now) {
+                    // The host has already ended the session (a map-load timeout): no logout
+                    // starts, and its recorded exit prints now.
+                    if let Some(host) = &self.host_exit {
+                        Exit::consider(&mut exit, host.clone());
+                    }
+                }
             }
             self.signal_seen = true;
         }
@@ -532,6 +543,69 @@ mod tests {
 
             let exit = process.state().watchdog_exit(now, true).unwrap();
             assert_eq!(exit.status, if decided { Status::NetworkPanic } else { Status::SignalForced });
+        }
+    }
+
+    fn map_timeout(status: Status) -> Exit {
+        Exit::new(status, Some("map_load_timeout"))
+    }
+
+    /// `host_timeout` does not record while a network outcome is recorded or an emergency logout
+    /// runs, and records otherwise (review round 2, item 5).
+    #[test]
+    fn host_timeout_yields_to_a_recorded_network_outcome_or_emergency_logout() {
+        let process = Process::default();
+        let lifecycle = test_bound(&process, Instant::now(), true);
+        process.network_ended(Ok(LoginEnd::Gameplay(GameplayEnd::SessionLost(SessionLoss::GmKick))));
+        assert!(!process.host_timeout(&map_timeout(Status::SessionLost), &lifecycle));
+        assert!(process.state().host_exit.is_none());
+
+        let process = Process::default();
+        let lifecycle = test_bound(&process, Instant::now(), true);
+        lifecycle.begin_panic_cleanup(Instant::now());
+        assert!(!process.host_timeout(&map_timeout(Status::SessionLost), &lifecycle));
+        assert!(process.state().host_exit.is_none());
+
+        let process = Process::default();
+        let lifecycle = test_bound(&process, Instant::now(), true);
+        assert!(process.host_timeout(&map_timeout(Status::SessionLost), &lifecycle));
+        assert_eq!(process.state().host_exit, Some(map_timeout(Status::SessionLost)));
+    }
+
+    /// A logout that began first (a signal through the watchdog, or a camp through the network
+    /// owner's `begin_logout`) keeps the timeout from recording.
+    #[test]
+    fn a_begun_logout_keeps_the_host_timeout_from_recording() {
+        for camp in [false, true] {
+            let process = Process::default();
+            let now = Instant::now();
+            let lifecycle = test_bound(&process, now, true);
+            if camp {
+                assert!(lifecycle.camp_logout_for_test(now, Some("camp-1".into())));
+            } else {
+                assert!(process.state().watchdog_exit(now, true).is_none());
+            }
+            assert!(lifecycle.logout().is_some());
+            assert!(!process.host_timeout(&map_timeout(Status::SessionLost), &lifecycle), "camp={camp}");
+            assert!(process.state().host_exit.is_none());
+        }
+    }
+
+    /// Once the timeout has recorded, no logout begins: a camp's `begin_logout` is refused, and a
+    /// signal starts no logout and makes the watchdog report the recorded timeout at once.
+    #[test]
+    fn a_recorded_host_timeout_refuses_later_logouts() {
+        for camp in [false, true] {
+            let process = Process::default();
+            let now = Instant::now();
+            let lifecycle = test_bound(&process, now, true);
+            assert!(process.host_timeout(&map_timeout(Status::SessionLost), &lifecycle));
+            if camp {
+                assert!(!lifecycle.camp_logout_for_test(now, Some("camp-1".into())));
+            } else {
+                assert_eq!(process.state().watchdog_exit(now, true), Some(map_timeout(Status::SessionLost)));
+            }
+            assert!(lifecycle.logout().is_none(), "camp={camp}: a logout began after the timeout");
         }
     }
 
