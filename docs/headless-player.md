@@ -111,8 +111,9 @@ A command ID is never reusable in a session, including an ID refused at admissio
 - A 503 consumes no identity, so the same ID can be retried.
 - A refusal at admission returns 409 with the receipt and `"admitted": false`.
 - A body sent without `Content-Type: application/json` is 415 and consumes nothing.
-- A server's refusal of merchant open, buy, or loot has reason `server_refused`, with
-  the server's text in `detail`.
+- A server's refusal of merchant open, buy, or loot has reason `server_refused`. `detail` carries
+  the server's text when the reply has some. A buy refused by an empty `OP_ShopEndConfirm`, and a
+  move refused by a resync, have none, so their `detail` is absent.
 - An awaited command's receipt can be visible shortly before state shows the inventory or merchant
   revision it changed: the network owner resolves the request before it publishes the new state.
   Applying the outcome forces a state publication. Before the next transaction, wait until state
@@ -165,7 +166,7 @@ caller silence. A new `attack` while attack is on renews the lease: it sends not
 
 The evidence window ends, checked after every inbound packet, if the target changes or the bound spawn ID no longer names the spawn it named when the on was sent (it was deleted, died, or the ID was reused). A held swing goes with it. A legacy (v1 or UI) on sent while the attack still waits for its swing also ends the window, since the server may have acted on that on instead. The attack then ends `unknown` / `no_server_evidence_within_window`. Attack itself stays on until its lease or an off ends it: the window ends, not the attack.
 
-If attack ends first (lease expiry, sit, a halt, zone change), the attack ends `unknown` with `no_server_evidence_within_window`. An explicit `attack_off` before any swing ends it `unknown` / `superseded_by_safety_command`. A renewal is never confirmed, and `target` stays `sent` → `unknown` (`OP_TargetMouse` gets no reply): the confirming swing is the evidence that the target took.
+If attack ends first (lease expiry, sit, a halt), the attack ends `unknown` with `no_server_evidence_within_window`. A zone change ends it `unknown` with `no_server_evidence_within_window`, or with `zone_epoch_changed` when the host's zone fence settles the still-live attack first. An explicit `attack_off` before any swing ends it `unknown` / `superseded_by_safety_command`. A renewal is never confirmed, and `target` stays `sent` → `unknown` (`OP_TargetMouse` gets no reply): the confirming swing is the evidence that the target took.
 
 **Camp with attack on** sends `OP_Camp`, the sitting `OP_SpawnAppearance`, then one `OP_AutoAttack 0`. For an ordinary player, native's camp handler only starts the 29 s camp timer (eqemu:zone/client_packet.cpp@cd66dd0a6:4294), and neither it nor the sit clears `auto_attack`; only `OP_AutoAttack`, `OP_AutoFire` and a new `Client` do. For that player the order changes nothing on the server: attack stops a few milliseconds after the camp starts instead of before. Two cases differ, and neither applies to a test character today. A GM is disconnected at once, unless the GM fast-camp rule is on (4280–4290), so the off arrives after the session ended. An RoF2 player engaged with a parcel merchant is stood up and the camp refused (4272–4276); the off still goes out. There is no capture of the stock client's order for comparison, so the order is kept until one shows off before camp. Movement uses the shared 35 units/sec
 intent and real collision; a local result does not prove the server accepted the resulting position.
@@ -331,7 +332,7 @@ A pre-claim `refused` / `not_ready` never sets the flag.
 | `buy` | `zone_epoch_changed` | Depends on fence timing | If sent | No |
 | `buy` | `not_ready` | Depends on fence timing | If sent | No for a stall, shutdown or disconnect. |
 | `sell` | `attribution_ambiguous` | Yes | Yes | Yes, competing UI or v1 sell |
-| `sell` | `tracking_lost` | Yes, empty shop end | Yes | Yes, see parcel-prune exception below |
+| `sell` | `tracking_lost` | Yes, a shop end of any payload | Yes | Yes, see parcel-prune exception below |
 | `sell` | `no_server_evidence_within_window` | Yes | Yes | No |
 | `sell` | `dead` | Depends on fence timing | If sent | No |
 | `sell` | `zone_epoch_changed` | Depends on fence timing. A network epoch reap follows a send. | If sent | No |
