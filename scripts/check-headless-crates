@@ -11,7 +11,7 @@ Default: offline. --online permits Cargo to download missing locked dependencies
 Requires Docker and the pinned image below, already present locally.
 EQOXIDE_CHECK_CACHE selects a private target and run-log directory; its target/ is
 deleted on exit unless EQOXIDE_KEEP_TARGET=1. The default shared cache keeps target/.
-Downloaded crates live in one shared EQOXIDE_CARGO_HOME (default ~/.cache/bump-eqoxide/cargo-home).
+Downloaded crates live in one shared EQOXIDE_CARGO_HOME (default ~/.cache/bump-eqoxide/checks/cargo).
 This command does not launch a game server or graphical/headless client application.
 EOF
 }
@@ -34,7 +34,6 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
   exit 2
 fi
 
-umask 077
 source "$repo_dir/scripts/cache-dirs.sh"
 mkdir -p -- "$cache_dir/tmp" "$cache_dir/runs"
 run_dir=$(mktemp -d "$cache_dir/runs/checks-XXXXXXXX")
@@ -54,9 +53,7 @@ finish() {
     fi
   fi
   # Private caches keep only their run logs; build output is several GB per run.
-  if ((remove_target)); then
-    rm -rf -- "$cache_dir/target" "$cache_dir/tmp"
-  fi
+  eqoxide_remove_target_if_stopped "$run_dir/container.cid" "$cache_dir/target" "$cache_dir/tmp" || true
   printf 'CHECK_SCOPE=headless-crate-tests\nCHECK_EXIT=%s\nCHECK_LOG=%s\n' "$result" "$run_dir/output.log"
   exit "$result"
 }
@@ -76,7 +73,7 @@ timeout --signal=TERM --kill-after=30s 900s \
   --mount "type=bind,src=$cache_dir,dst=/work" --mount "type=bind,src=$cargo_home,dst=/cargo" \
   --workdir /source \
   -e TMPDIR=/work/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/work/target \
-  -e CARGO_BUILD_JOBS=2 -e CARGO_BUILD_RUSTC_WRAPPER= -e RUSTFLAGS= -e CARGO_ENCODED_RUSTFLAGS= \
+  -e CARGO_BUILD_JOBS=2 -e CARGO_BUILD_RUSTC_WRAPPER= -e RUSTFLAGS= -e CARGO_ENCODED_RUSTFLAGS= -e CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never \
   "$image" cargo test "${cargo_options[@]}" \
   -p eqoxide-protocol -p eqoxide-net -p eqoxide-http -p eqoxide-zone-geometry -p eqoxide-physics -p eqoxide-headless \
   -- --test-threads=2 2>&1 | tee "$run_dir/output.log"

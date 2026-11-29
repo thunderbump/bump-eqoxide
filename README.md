@@ -193,12 +193,14 @@ Rust container, defaults to offline operation, and leaves the source read-only. 
 only to download missing locked Cargo dependencies. These checks do not launch a player or
 qualify a live session.
 
-Both scripts share one crate download cache, `~/.cache/bump-eqoxide/cargo-home`
+Both scripts share one crate download cache, `~/.cache/bump-eqoxide/checks/cargo`
 (`EQOXIDE_CARGO_HOME`). By default they also share one incremental build directory,
 `~/.cache/bump-eqoxide/checks`. Set `EQOXIDE_CHECK_CACHE` to give a parallel review its own
 build and log directory: its several-GB `target/` is deleted when the script exits, leaving
 the run logs (and, for `build-headless`, `bin/eqoxide-headless`). Set `EQOXIDE_KEEP_TARGET=1`
-to keep it while iterating.
+to keep it while iterating. Runs that share one private cache wait for each other. Use the
+`HEADLESS_BINARY=` path that `build-headless` prints rather than a path inside `target/`.
+These paths are under `$XDG_CACHE_HOME` instead of `~/.cache` when it is set.
 
 The authoritative evaluation and session-test brief live in the
 [EQEmu operations worklog](http://localhost:8081/projects/bump-eqemu/worklog/).
