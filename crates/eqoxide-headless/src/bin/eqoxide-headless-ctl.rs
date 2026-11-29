@@ -3,6 +3,8 @@
 mod api;
 #[path = "ctl/local.rs"]
 mod local;
+#[path = "ctl/redact.rs"]
+mod redact;
 
 use std::{collections::BTreeMap, path::PathBuf, process::ExitCode};
 
@@ -21,6 +23,11 @@ struct Reply {
 impl Reply {
     fn ok(body: Value) -> Self {
         Self { code: 0, body }
+    }
+
+    fn with_detail(mut self, detail: &str) -> Self {
+        self.body["detail"] = json!(detail);
+        self
     }
 
     fn error(code: u8, message: &str) -> Self {
@@ -94,6 +101,7 @@ fn run(verb: &str, args: Vec<String>) -> Result<Reply> {
                 "create",
                 "dir",
                 "timeout-ms",
+                "allow-short-password",
             ],
             0..=0,
         ),
@@ -119,19 +127,25 @@ fn run(verb: &str, args: Vec<String>) -> Result<Reply> {
     }
     let dir = PathBuf::from(args.required("dir")?);
     let info = local::Run::open(dir)?;
-    let mut reply = if verb == "stop" {
-        local::stop(&info.dir)
-    } else if verb == "wait-exit" {
-        let timeout = args.timeout(45_000, u64::MAX)?;
-        local::wait_exit(&info.dir, std::time::Duration::from_millis(timeout))
-    } else {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| local_error("cannot initialize the HTTP client"))?;
-        runtime.block_on(api::run(&info, verb, args))
-    }
-    .unwrap_or_else(|reply| reply);
+    let run = || {
+        let reply = match verb {
+            "stop" => local::stop(&info.dir)?,
+            "wait-exit" => {
+                let timeout = args.timeout(45_000, u64::MAX)?;
+                local::wait_exit(&info.dir, std::time::Duration::from_millis(timeout))?
+            }
+            _ => {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| local_error("cannot initialize the HTTP client"))?;
+                return runtime.block_on(api::run(&info, verb, args));
+            }
+        };
+        info.credentials.retained_notice();
+        Ok(reply)
+    };
+    let mut reply = run().unwrap_or_else(|reply| reply);
     info.credentials.redact(&mut reply.body);
     Ok(reply)
 }
@@ -153,9 +167,13 @@ impl Arguments {
                 }
                 flags.insert(
                     flag.to_owned(),
-                    args.next()
-                        .filter(|v| !v.starts_with("--"))
-                        .ok_or_else(usage)?,
+                    if flag == "allow-short-password" {
+                        String::new()
+                    } else {
+                        args.next()
+                            .filter(|v| !v.starts_with("--"))
+                            .ok_or_else(usage)?
+                    },
                 );
             } else {
                 positional.push(arg);

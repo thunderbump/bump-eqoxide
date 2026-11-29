@@ -9,12 +9,12 @@ use tokio::{net::TcpStream, time::timeout};
 
 use super::{
     gone,
-    local::{self, Run},
+    local::{self, Credentials, Run},
     local_error, usage, Arguments, Reply, Result,
 };
 
-pub(super) async fn run(info: &Run, verb: &str, mut args: Arguments) -> Result<Reply> {
-    let ready = local::read_ready(&info.dir)?.ok_or_else(|| {
+pub(super) async fn run(info: &Run, verb: &str, args: Arguments) -> Result<Reply> {
+    let port = local::read_port(&info.dir)?.ok_or_else(|| {
         if local::running(&info.dir) {
             local_error("target process is not ready")
         } else {
@@ -22,8 +22,8 @@ pub(super) async fn run(info: &Run, verb: &str, mut args: Arguments) -> Result<R
         }
     })?;
     let api = Api {
-        port: ready.api_port,
-        token: &info.credentials.token,
+        port,
+        credentials: &info.credentials,
         dir: &info.dir,
     };
     match verb {
@@ -49,7 +49,7 @@ const IO_MARGIN: Duration = Duration::from_secs(5);
 
 struct Api<'a> {
     port: u16,
-    token: &'a str,
+    credentials: &'a Credentials,
     dir: &'a Path,
 }
 
@@ -96,7 +96,10 @@ impl Api<'_> {
             .method(method)
             .uri(format!("/v2/player/{path}"))
             .header("host", format!("127.0.0.1:{}", self.port))
-            .header("authorization", format!("Bearer {}", self.token))
+            .header(
+                "authorization",
+                format!("Bearer {}", self.credentials.token),
+            )
             .header("content-type", "application/json")
             .body(Full::new(Bytes::copy_from_slice(body)))
             .map_err(|_| ())?;
@@ -133,11 +136,15 @@ async fn command(api: &Api<'_>, mut args: Arguments) -> Result<Reply> {
         if !args.flags.is_empty() || !args.positional.is_empty() || !valid_id(&id) {
             return Err(usage());
         }
+        if api.credentials.contains_secret(&id) {
+            return Err(credential_in_command());
+        }
         let saved: Pending = local::read_json(&dir.join(format!("{id}.json")))?
             .ok_or_else(|| local_error("pending command record is missing"))?;
         if saved.id != id {
             return Err(local_error("pending command ID does not match its file"));
         }
+        pending_record(api.credentials, &saved)?;
         saved
     } else {
         let kind = args.positional.first().ok_or_else(usage)?;
@@ -178,7 +185,8 @@ async fn command(api: &Api<'_>, mut args: Arguments) -> Result<Reply> {
         body["zone_epoch"] = json!(zone_epoch);
         let body = body.to_string();
         let pending = Pending { id, body };
-        local::write_json(&dir.join(format!("{}.json", pending.id)), &pending)
+        let safe = pending_record(api.credentials, &pending)?;
+        local::write_json(&dir.join(format!("{}.json", pending.id)), &safe)
             .map_err(|_| local_error("cannot save pending command"))?;
         pending
     };
@@ -195,6 +203,22 @@ async fn command(api: &Api<'_>, mut args: Arguments) -> Result<Reply> {
         reply.body["resume"] = json!(["--resume", pending.id]);
         reply
     })
+}
+
+fn pending_record(credentials: &Credentials, pending: &Pending) -> Result<Value> {
+    let original = json!(pending);
+    let mut safe = original.clone();
+    credentials.redact(&mut safe);
+    // A scrubbed PUT body would change the command sent by --resume.
+    if original != safe {
+        return Err(credential_in_command());
+    }
+    Ok(safe)
+}
+
+fn credential_in_command() -> Reply {
+    Reply::error(4, "credential_in_command")
+        .with_detail("Cannot save or replay a command containing a credential.")
 }
 
 fn valid_id(id: &str) -> bool {

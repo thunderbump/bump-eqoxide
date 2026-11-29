@@ -20,11 +20,13 @@ use eqoxide_headless::{process::Status, profile::Profile};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{gone, local_error, usage, Arguments, Reply, Result};
+use super::{gone, local_error, redact, usage, Arguments, Reply, Result};
 
 const PROFILE: &str = "profile.json";
 const READY: &str = "ready.json";
 const EXIT: &str = "exit.json";
+const EXIT_CODE: &str = "exit-code.json";
+const API_PORT: &str = "api-port.json";
 const PROCESS: &str = "process.json";
 const POLL: Duration = Duration::from_millis(20);
 
@@ -41,61 +43,45 @@ pub(super) struct Credentials {
 }
 
 impl Credentials {
+    pub fn contains_secret(&self, text: &str) -> bool {
+        redact::contains(text, &self.token) || redact::contains(text, &self.account.password)
+    }
+
+    fn marker(&self) -> &'static str {
+        ["[redacted]", "[hidden]", ""]
+            .into_iter()
+            .find(|marker| !self.contains_secret(marker))
+            .unwrap()
+    }
+
     pub fn redact(&self, body: &mut Value) {
-        self.redact_fields(body, false);
+        redact::fields(
+            body,
+            &|text| self.contains_secret(text),
+            &self.account.username,
+            self.marker(),
+            false,
+        );
     }
 
-    fn redact_fields(&self, body: &mut Value, diagnostic: bool) {
-        match body {
-            Value::String(text) if text == &self.token || text == &self.account.password => {
-                *body = self.redaction();
-            }
-            Value::String(text) if diagnostic => {
-                for credential in [&self.token, &self.account.password, &self.account.username] {
-                    if !credential.is_empty() {
-                        *text = text.replace(credential, "[redacted]");
-                    }
-                }
-                if text.contains(&self.token) || text.contains(&self.account.password) {
-                    *body = self.redaction();
-                }
-            }
-            Value::Array(values) => values
-                .iter_mut()
-                .for_each(|value| self.redact_fields(value, diagnostic)),
-            Value::Object(fields) => {
-                for (key, value) in fields {
-                    let redact = match key.as_str() {
-                        "dir" | "path" | "id" | "command_id" | "cursor" | "event_cursor"
-                        | "gap_after" | "code" | "status" | "result" | "session" | "resume" => {
-                            false
-                        }
-                        "error" | "reason" | "observed" => !value.as_str().is_some_and(is_code),
-                        "detail" | "message" | "diagnostic" => true,
-                        _ => diagnostic,
-                    };
-                    self.redact_fields(value, redact);
-                }
-            }
-            _ => {}
+    fn notice(&self, text: &str) {
+        if !self.contains_secret(text) && text != self.account.username {
+            eprintln!("{text}");
+            return;
+        }
+        eprintln!("{}", self.marker());
+        // Keep the retention notice useful when its usual wording includes a secret.
+        if let Some(safe) = ["Files remain on disk.", "Data stays", "Kept"]
+            .into_iter()
+            .find(|text| !self.contains_secret(text) && *text != self.account.username)
+        {
+            eprintln!("{safe}");
         }
     }
 
-    fn redaction(&self) -> Value {
-        let marker = "[redacted]";
-        if marker.contains(&self.token) || marker.contains(&self.account.password) {
-            Value::Null
-        } else {
-            json!(marker)
-        }
+    pub fn retained_notice(&self) {
+        self.notice("The private run directory and its files were retained.");
     }
-}
-
-fn is_code(text: &str) -> bool {
-    !text.is_empty()
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
 pub(super) struct Run {
@@ -123,8 +109,8 @@ impl Run {
 }
 
 #[derive(Deserialize, Serialize)]
-pub(super) struct Ready {
-    pub api_port: u16,
+struct Ready {
+    api_port: u16,
     session: String,
     zone_epoch: u64,
 }
@@ -150,6 +136,38 @@ struct ExitRecord {
 }
 
 pub(super) fn launch(mut args: Arguments) -> Result<Reply> {
+    let account: Account = read_json(Path::new(&args.required("account")?))
+        .map_err(|_| usage())?
+        .ok_or_else(usage)?;
+    let credentials = Credentials {
+        token: random_hex::<32>()?,
+        account,
+    };
+    let allow_short_password = args.flags.remove("allow-short-password").is_some();
+    let mut reply =
+        launch_run(args, &credentials, allow_short_password).unwrap_or_else(|reply| reply);
+    credentials.redact(&mut reply.body);
+    Ok(reply)
+}
+
+fn launch_run(
+    mut args: Arguments,
+    credentials: &Credentials,
+    allow_short_password: bool,
+) -> Result<Reply> {
+    let password = &credentials.account.password;
+    if password.trim().is_empty() {
+        return Err(Reply::error(2, "password_blank")
+            .with_detail("The account password must contain a non-whitespace character."));
+    }
+    if password.chars().count() < 8 && !allow_short_password {
+        return Err(Reply::error(2, "password_too_short").with_detail(
+            "Use a password with at least 8 characters or pass --allow-short-password.",
+        ));
+    }
+    if credentials.account.username.is_empty() {
+        return Err(usage());
+    }
     let timeout_ms = args.timeout(180_000, u64::MAX)?;
     let login = args.required("login")?;
     let (host, port) = login
@@ -166,16 +184,6 @@ pub(super) fn launch(mut args: Arguments) -> Result<Reply> {
         .map(|raw| serde_json::from_str(&raw).map_err(|_| usage()))
         .transpose()?;
     let maps = std::path::absolute(args.required("maps")?).map_err(|_| usage())?;
-    let account: Account = read_json(Path::new(&args.required("account")?))
-        .map_err(|_| usage())?
-        .ok_or_else(usage)?;
-    if account.username.is_empty() || account.password.is_empty() {
-        return Err(usage());
-    }
-    let credentials = Credentials {
-        token: random_hex::<32>()?,
-        account,
-    };
     let profile = json!({
         "login": {
             "login_host":host,"login_port":parse_port(port)?,
@@ -195,10 +203,17 @@ pub(super) fn launch(mut args: Arguments) -> Result<Reply> {
 
     let mut supervisor =
         spawn_supervisor(&dir).map_err(|_| local_error("cannot start supervisor"))?;
-    let mut reply = await_ready(&dir, &mut supervisor, Duration::from_millis(timeout_ms))
-        .unwrap_or_else(|reply| reply);
+    let mut reply = await_ready(
+        &dir,
+        credentials,
+        &mut supervisor,
+        Duration::from_millis(timeout_ms),
+    )
+    .unwrap_or_else(|reply| reply);
     reply.body["dir"] = json!(dir);
-    credentials.redact(&mut reply.body);
+    if allow_short_password {
+        reply.body["allow_short_password"] = json!(true);
+    }
     Ok(reply)
 }
 
@@ -321,17 +336,22 @@ fn spawn_supervisor(dir: &Path) -> io::Result<Child> {
     command.spawn()
 }
 
-fn await_ready(dir: &Path, supervisor: &mut Child, timeout: Duration) -> Result<Reply> {
+fn await_ready(
+    dir: &Path,
+    credentials: &Credentials,
+    supervisor: &mut Child,
+    timeout: Duration,
+) -> Result<Reply> {
     let start = Instant::now();
     loop {
         if let Some(reply) = read_exit(dir)? {
+            credentials.retained_notice();
             return Ok(reply);
         }
-        if let Some(ready) = read_ready(dir)? {
-            eprintln!("The private run directory and its files will be retained after exit.");
-            return Ok(Reply::ok(json!({
-                "dir":dir,"api_port":ready.api_port,"session":ready.session,"zone_epoch":ready.zone_epoch
-            })));
+        if let Some(ready) = read_json(&dir.join(READY))? {
+            credentials
+                .notice("The private run directory and its files will be retained after exit.");
+            return Ok(Reply::ok(Value::Object(ready)));
         }
         if supervisor
             .try_wait()
@@ -339,8 +359,10 @@ fn await_ready(dir: &Path, supervisor: &mut Child, timeout: Duration) -> Result<
             .is_some()
         {
             // The record can appear between the first file check and reaping the supervisor.
-            return read_exit(dir)?
-                .ok_or_else(|| local_error("supervisor exited without an A6 exit record"));
+            let reply = read_exit(dir)?
+                .ok_or_else(|| local_error("supervisor exited without an A6 exit record"))?;
+            credentials.retained_notice();
+            return Ok(reply);
         }
         let remaining = timeout.saturating_sub(start.elapsed());
         if remaining.is_zero() {
@@ -353,28 +375,37 @@ fn await_ready(dir: &Path, supervisor: &mut Child, timeout: Duration) -> Result<
     }
 }
 
-pub(super) fn read_ready(dir: &Path) -> Result<Option<Ready>> {
-    read_json(&dir.join(READY))
+pub(super) fn read_port(dir: &Path) -> Result<Option<u16>> {
+    let Some(ready) = read_json::<Value>(&dir.join(READY))? else {
+        return Ok(None);
+    };
+    if let Ok(record) = serde_json::from_value::<Ready>(ready) {
+        Ok(Some(record.api_port))
+    } else {
+        let port = read_json(&dir.join(API_PORT))?
+            .ok_or_else(|| local_error("invalid private JSON file"))?;
+        Ok(Some(port))
+    }
 }
 
 fn read_exit(dir: &Path) -> Result<Option<Reply>> {
     read_json::<Value>(&dir.join(EXIT))?
         .map(|body| {
-            let record: ExitRecord = serde_json::from_value(body.clone())
-                .map_err(|_| local_error("invalid A6 exit record"))?;
-            eprintln!("The private run directory and its files were retained.");
-            Ok(Reply {
-                code: record.status.code() as u8,
-                body,
-            })
+            let code = match serde_json::from_value::<ExitRecord>(body.clone()) {
+                Ok(record) => record.status.code() as u8,
+                Err(_) => read_json(&dir.join(EXIT_CODE))?
+                    .ok_or_else(|| local_error("invalid A6 exit record"))?,
+            };
+            Ok(Reply { code, body })
         })
         .transpose()
 }
 
 pub(super) fn supervise(dir: PathBuf) -> u8 {
+    let Ok(run) = Run::open(dir) else { return 4 };
     let result = std::env::current_exe()
         .map(|exe| exe.with_file_name("eqoxide-headless"))
-        .and_then(|binary| supervise_child(&dir, &binary));
+        .and_then(|binary| supervise_child(&run, &binary));
     result.unwrap_or(4)
 }
 
@@ -386,8 +417,8 @@ fn create_client_log(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn supervise_child(dir: &Path, binary: &Path) -> io::Result<u8> {
-    check_dir(dir)?;
+fn supervise_child(run: &Run, binary: &Path) -> io::Result<u8> {
+    let dir = &run.dir;
     let log = create_client_log(&dir.join("client.stderr.log"))?;
     log.set_permissions(Permissions::from_mode(0o600))?;
     let mut child = Command::new(binary)
@@ -397,7 +428,7 @@ fn supervise_child(dir: &Path, binary: &Path) -> io::Result<u8> {
         .stdout(Stdio::piped())
         .stderr(log)
         .spawn()?;
-    let result = capture(dir, &mut child);
+    let result = capture(run, &mut child);
     if result.is_err() {
         // Never leave an unattached child behind if recording its identity or output failed.
         let _ = child.kill();
@@ -406,15 +437,16 @@ fn supervise_child(dir: &Path, binary: &Path) -> io::Result<u8> {
     result
 }
 
-fn capture(dir: &Path, child: &mut Child) -> io::Result<u8> {
+fn capture(run: &Run, child: &mut Child) -> io::Result<u8> {
+    let Run { dir, credentials } = run;
     let pid = child.id();
-    write_json(
-        &dir.join(PROCESS),
-        &Identity {
-            pid,
-            start_time: proc_start_time(pid)?,
-        },
-    )?;
+    let start_time = proc_start_time(pid)?;
+    let mut identity = json!(Identity { pid, start_time });
+    credentials.redact(&mut identity);
+    if serde_json::from_value::<Identity>(identity.clone()).is_err() {
+        identity = json!([pid, start_time]);
+    }
+    write_json(&dir.join(PROCESS), &identity)?;
     let stdout = child.stdout.take().unwrap();
     let mut bound = None;
     let mut ready_seen = false;
@@ -437,7 +469,12 @@ fn capture(dir: &Path, child: &mut Child) -> io::Result<u8> {
             if ready_seen || bound != Some(ready.api_port) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            write_json(&dir.join(READY), &ready)?;
+            let mut body = json!(ready);
+            credentials.redact(&mut body);
+            if serde_json::from_value::<Ready>(body.clone()).is_err() {
+                write_json(&dir.join(API_PORT), &ready.api_port)?;
+            }
+            write_json(&dir.join(READY), &body)?;
             ready_seen = true;
         } else if let Some(raw) = line.strip_prefix("EQOXIDE_EXIT ") {
             let record: ExitRecord = serde_json::from_str(raw)?;
@@ -450,6 +487,11 @@ fn capture(dir: &Path, child: &mut Child) -> io::Result<u8> {
     let (code, body) = exit.ok_or(io::ErrorKind::InvalidData)?;
     if actual != Some(code) {
         return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut body = body;
+    credentials.redact(&mut body);
+    if serde_json::from_value::<ExitRecord>(body.clone()).is_err() {
+        write_json(&dir.join(EXIT_CODE), &code)?;
     }
     write_json(&dir.join(EXIT), &body)?;
     Ok(code as u8)
@@ -604,8 +646,18 @@ pub(super) fn running(dir: &Path) -> bool {
 }
 
 fn recorded_pid(dir: &Path) -> Result<Option<OwnedFd>> {
-    let Some(identity) = read_json::<Identity>(&dir.join(PROCESS))? else {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ProcessRecord {
+        Fields(Identity),
+        Numbers(u32, u64),
+    }
+    let Some(identity) = read_json::<ProcessRecord>(&dir.join(PROCESS))? else {
         return Ok(None);
+    };
+    let identity = match identity {
+        ProcessRecord::Fields(identity) => identity,
+        ProcessRecord::Numbers(pid, start_time) => Identity { pid, start_time },
     };
     if identity.pid == 0 || identity.pid > i32::MAX as u32 {
         return Ok(None);
@@ -676,9 +728,9 @@ mod tests {
         assert_eq!(
             output,
             json!({
-                "reason":"camp","id":"[redacted]","dir":path,"cursor":"[redacted]",
+                "reason":"camp","id":"[redacted]","dir":"[redacted]","cursor":"[redacted]",
                 "resume":["--resume","[redacted]"],
-                "detail":{"message":"unexpected [redacted]","code":"invalid_operation"}
+                "detail":{"message":"[redacted]","code":"invalid_operation"}
             })
         );
     }

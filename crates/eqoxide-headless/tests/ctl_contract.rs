@@ -42,7 +42,11 @@ term() {
 }
 trap term TERM
 if [ "${FIXTURE_TIMEOUT:-}" != 1 ]; then
-    printf 'EQOXIDE_READY {"api_port":%s,"session":"%s","zone_epoch":7}\n' "${FIXTURE_READY_PORT:-$PORT}" "${FIXTURE_SESSION:-start-session}"
+    session=${FIXTURE_SESSION_JSON:-}
+    if [ -z "$session" ]; then
+        session=\""${FIXTURE_SESSION:-start-session}"\"
+    fi
+    printf 'EQOXIDE_READY {"api_port":%s,"session":%s,"zone_epoch":7}\n' "${FIXTURE_READY_PORT:-$PORT}" "$session"
 fi
 if [ -n "${FIXTURE_CAMP_DELAY:-}" ]; then
     sleep "$FIXTURE_CAMP_DELAY"
@@ -84,7 +88,19 @@ impl Fixture {
     }
 
     fn launch(&self, name: &str, extra: &[(&str, &str)]) -> Output {
-        Command::new(&self.ctl)
+        self.launch_args(name, extra, &[])
+    }
+
+    fn launch_args(&self, name: &str, extra: &[(&str, &str)], flags: &[&str]) -> Output {
+        self.launch_command(Command::new(&self.ctl), Some(name))
+            .envs(extra.iter().copied())
+            .args(flags)
+            .output()
+            .unwrap()
+    }
+
+    fn launch_command(&self, mut command: Command, name: Option<&str>) -> Command {
+        command
             .args(["launch", "--account"])
             .arg(self.dir("account.json"))
             .args([
@@ -100,13 +116,19 @@ impl Fixture {
                 "Fixture",
                 "--maps",
             ])
-            .arg(self.tmp.path())
-            .args(["--dir"])
-            .arg(self.dir(name))
-            .args(["--timeout-ms", "2000"])
-            .envs(extra.iter().copied())
-            .output()
-            .unwrap()
+            .arg(self.tmp.path());
+        if let Some(name) = name {
+            command.args(["--dir"]).arg(self.dir(name));
+        }
+        command.args(["--timeout-ms", "2000"]);
+        command
+    }
+
+    fn account(&self, password: &str) {
+        write_private(
+            &self.dir("account.json"),
+            &json!({"username":USERNAME,"password":password}),
+        );
     }
 
     fn invoke(&self, name: &str, verb: &str, args: &[&str]) -> Output {
@@ -311,8 +333,8 @@ fn a9_launch_redacts_echoed_credentials() {
     let secret = token(&fixture.dir("run"));
     no_secrets(&launch, &secret);
     no_secrets(&stop, &secret);
-    assert_eq!(output(&launch, 4)["reason"], "failure for [redacted]");
-    assert_eq!(output(&stop, 4)["reason"], "failure for [redacted]");
+    assert_eq!(output(&launch, 4)["reason"], "[redacted]");
+    assert_eq!(output(&stop, 4)["reason"], "[redacted]");
 }
 
 #[test]
@@ -429,11 +451,7 @@ async fn stub(State(stub): State<Stub>, request: Request<Body>) -> (StatusCode, 
     let uri = parts.uri.to_string();
     let profile = file(&stub.dir.join("profile.json"));
     let password = profile["login"]["password"].as_str().unwrap();
-    let session = if password == "1234" {
-        "fresh-1234"
-    } else {
-        "fresh-session"
-    };
+    let session = "fresh-session";
     if let Some(id) = parts.uri.path().strip_prefix("/v2/player/commands/") {
         assert_eq!(parts.method, Method::PUT);
         let pending = stub.dir.join("pending").join(format!("{id}.json"));
@@ -492,15 +510,7 @@ async fn stub(State(stub): State<Stub>, request: Request<Body>) -> (StatusCode, 
 }
 
 async fn api_fixture(drops: usize) -> (Fixture, Arc<Mutex<Calls>>) {
-    api_fixture_with_password(drops, PASSWORD).await
-}
-
-async fn api_fixture_with_password(drops: usize, password: &str) -> (Fixture, Arc<Mutex<Calls>>) {
     let fixture = Fixture::new();
-    write_private(
-        &fixture.dir("account.json"),
-        &json!({"username":USERNAME,"password":password}),
-    );
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -653,33 +663,60 @@ fn a9_keeps_child_stderr_in_a_private_log() {
 }
 
 #[test]
-fn a9_retains_the_full_directory_when_it_contains_the_password() {
+fn a9_redacts_the_whole_directory_when_it_contains_the_password() {
     let fixture = Fixture::new();
     let name = format!("run-{PASSWORD}");
     let launch = fixture.launch(&name, &[]);
     let stop = fixture.invoke(&name, "stop", &[]);
-    assert_eq!(output(&launch, 0)["dir"], json!(fixture.dir(&name)));
+    assert_eq!(output(&launch, 0)["dir"], "[redacted]");
+    assert_no_forms(&launch.stdout, PASSWORD, "launch dir");
     output(&stop, 0);
 }
 
-#[tokio::test]
-async fn a9_numeric_password_does_not_corrupt_machine_fields() {
-    let (fixture, _) = api_fixture_with_password(0, "1234").await;
-    let state = fixture.call("run", "state", &[]).await;
-    let command = fixture.call("run", "command", &["stop"]).await;
-    fixture.invoke("run", "stop", &[]);
-    let state = output(&state, 0);
-    assert_eq!(state["session"], "fresh-1234");
-    assert_eq!(state["event_cursor"], "fresh-1234:2");
-    assert_eq!(
-        state["detail"],
-        json!(["[redacted]", "[redacted]", "[redacted]", "reading region [redacted]",
-               {"message":"[redacted]"}])
+#[test]
+fn a9_launch_refuses_short_password_without_override() {
+    let fixture = Fixture::new();
+    for password in ["1234", "å猫éλöあç"] {
+        fixture.account(password);
+        let launch = fixture.launch("run", &[]);
+        assert_eq!(output(&launch, 2)["error"], "password_too_short");
+        assert!(!fixture.dir("run").exists());
+        assert_no_output_forms(&launch, password, "short refusal");
+    }
+}
+
+#[test]
+fn a9_launch_records_short_password_override_and_redacts_whole_values() {
+    let fixture = Fixture::new();
+    fixture.account("1234");
+    let launch = fixture.launch_args(
+        "run",
+        &[("FIXTURE_SESSION", "fresh-1234")],
+        &["--allow-short-password"],
     );
-    assert!(output(&command, 0)["id"]
-        .as_str()
-        .unwrap()
-        .starts_with("fresh-1234-"));
+    let stop = fixture.invoke("run", "stop", &[]);
+    let body = output(&launch, 0);
+    assert_eq!(body["allow_short_password"], true);
+    assert_eq!(body["session"], "[redacted]");
+    assert_eq!(
+        file(&fixture.dir("run/ready.json"))["session"],
+        "[redacted]"
+    );
+    assert_no_output_forms(&launch, "1234", "short override");
+    output(&stop, 0);
+}
+
+#[test]
+fn a9_launch_refuses_empty_and_whitespace_only_passwords_even_with_override() {
+    let fixture = Fixture::new();
+    for password in ["", " \t \n", "\u{2003}"] {
+        fixture.account(password);
+        for flags in [&[][..], &["--allow-short-password"][..]] {
+            let launch = fixture.launch_args("run", &[], flags);
+            assert_eq!(output(&launch, 2)["error"], "password_blank");
+            assert!(!fixture.dir("run").exists());
+        }
+    }
 }
 
 #[tokio::test]
@@ -840,18 +877,7 @@ async fn real_router_fixture() -> (
 
 #[tokio::test]
 async fn a9_scrubs_a_password_embedded_in_real_router_diagnostics() {
-    let (fixture, _control, server) = real_router_fixture().await;
-    let secret = token(&fixture.dir("run"));
-    let operation = json!({"heading":90,(PASSWORD):true}).to_string();
-    let result = fixture.call("run", "command", &["face", &operation]).await;
-    fixture.invoke("run", "stop", &[]);
-    server.abort();
-    let reply = output(&result, 4);
-    assert_eq!(reply["reason"], "invalid_operation");
-    assert!(reply["detail"]
-        .as_str()
-        .is_some_and(|text| text.contains("[redacted]")));
-    no_secrets(&result, &secret);
+    check_router_reflection(PASSWORD).await;
 }
 
 #[test]
@@ -958,6 +984,19 @@ async fn a9_wait_is_unavailable_without_accessing_the_api_or_run_directory() {
         let result = fixture.call(dir, "wait", &args).await;
         assert_eq!(output(&result, 8), expected);
     }
+    for args in [
+        &[][..],
+        &["--dir", "/nonexistent/x"][..],
+        &["--dir", "/proc/1/root", "--timeout-ms", "1"][..],
+        &["garbage", "--bogus"][..],
+    ] {
+        let result = Command::new(&fixture.ctl)
+            .arg("wait")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output(&result, 8), expected);
+    }
     assert!(calls.lock().unwrap().other.is_empty());
     output(&fixture.invoke("run", "stop", &[]), 0);
 }
@@ -986,5 +1025,537 @@ fn a9_redacts_code_shaped_and_token_shaped_passwords_in_exit_reasons() {
             assert!(!String::from_utf8_lossy(&reply.stdout).contains(password));
             assert!(!String::from_utf8_lossy(&reply.stderr).contains(password));
         }
+    }
+}
+
+fn json_escaped(secret: &str) -> String {
+    let json = serde_json::to_string(secret).unwrap();
+    json[1..json.len() - 1].to_owned()
+}
+
+fn percent_encoded(secret: &str) -> String {
+    secret.bytes().map(|byte| format!("%{byte:02x}")).collect()
+}
+
+fn secret_forms(secret: &str) -> [String; 4] {
+    [
+        secret.to_owned(),
+        json_escaped(secret),
+        percent_encoded(secret),
+        percent_encoded(secret).to_ascii_uppercase(),
+    ]
+}
+
+fn assert_no_forms(bytes: &[u8], secret: &str, context: &str) {
+    let text = std::str::from_utf8(bytes).unwrap();
+    for form in secret_forms(secret) {
+        assert!(
+            !text.contains(&form),
+            "a credential escaped through {context}"
+        );
+    }
+}
+
+fn assert_no_output_forms(result: &Output, secret: &str, context: &str) {
+    assert_no_forms(&result.stdout, secret, &format!("{context} stdout"));
+    assert_no_forms(&result.stderr, secret, &format!("{context} stderr"));
+}
+
+#[tokio::test]
+async fn a9_redacts_opus_api_probe_keys_values_cursors_sessions_and_codes() {
+    const PW: &str = "Secret Pass!";
+    const ESCAPED_PW: &str = "pa\"ss\\word";
+    const URL_PW: &str = "p w&x=123";
+    let cases = [
+        (PW, r#"{"error":"login_failed_{P}"}"#),
+        (PW, r#"{"error":"bad_token_{T}"}"#),
+        (PW, r#"{"status":"refused","reason":"x_{T}"}"#),
+        (PW, r#"{"session":"s","zone_epoch":1,"map":{"key-{T}":1}}"#),
+        (PW, r#"{"map":{"{T}":1}}"#),
+        (PW, r#"{"detail":{"{P}":1}}"#),
+        (PW, r#"{"text":"pw={P} ok"}"#),
+        (PW, r#"{"events":[{"kind":"chat","text":"tok {T}"}]}"#),
+        (PW, r#"{"event_cursor":"{T}:3"}"#),
+        (PW, r#"{"session":"s-{P}","zone_epoch":1}"#),
+        (
+            ESCAPED_PW,
+            r#"{"detail":"body {\"password\":\"pa\\\"ss\\\\word\"}"}"#,
+        ),
+        (URL_PW, r#"{"detail":"query p%20w%26x%3D123"}"#),
+        (URL_PW, r#"{"detail":"query p+w%26x%3d123"}"#),
+        (URL_PW, r#"{"detail":"query {P} end"}"#),
+        (URL_PW, r#"{"detail":{"code":"{P}"}}"#),
+        (PW, r#"{"detail":"\\u0053ecret Pass!"}"#),
+        (
+            PW,
+            r#"{"detail":{"code":"{T}","extra":"fixture_private_username suffix"}}"#,
+        ),
+    ];
+    // Give each account its own launcher and stub response.
+    for (index, (password, template)) in cases.into_iter().enumerate() {
+        let fixture = Fixture::new();
+        fixture.account(password);
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let launch = fixture.launch("run", &[("FIXTURE_PORT", &port)]);
+        let token = token(&fixture.dir("run"));
+        let data = template
+            .replace("{T}", &json_escaped(&token))
+            .replace("{P}", &json_escaped(password));
+        let body: Value = serde_json::from_str(&data).unwrap();
+        let app = Router::new().fallback(move || async move { Json(body) });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = fixture.call("run", "state", &[]).await;
+        let stop = fixture.invoke("run", "stop", &[]);
+        server.abort();
+        let context = format!("API probe {index}");
+        for result in [&launch, &state, &stop] {
+            output(result, 0);
+            assert_no_output_forms(result, password, &context);
+            assert_no_output_forms(result, &token, &context);
+        }
+        let sanitized = String::from_utf8(state.stdout).unwrap();
+        if template.contains("fixture_private_username suffix") {
+            assert!(sanitized.contains("fixture_private_username suffix"));
+        }
+        assert!(
+            sanitized.contains("[redacted]"),
+            "{context} was not scrubbed"
+        );
+        for encoding in ["p%20w%26x%3D123", "p+w%26x%3d123", "\\\\u0053ecret Pass!"] {
+            assert!(
+                !sanitized.contains(encoding),
+                "{context} leaked an encoded password"
+            );
+        }
+    }
+}
+
+#[test]
+fn a9_redacts_opus_launcher_probe_sessions_and_reason_on_disk() {
+    let fixture = Fixture::new();
+    let password = "hunter22";
+    fixture.account(password);
+    let reason = json!(format!("login_failed_{password}")).to_string();
+    let launch = fixture.launch(
+        "reject",
+        &[
+            ("FIXTURE_EXIT", "login_failed"),
+            ("FIXTURE_CODE", "4"),
+            ("FIXTURE_REASON", &reason),
+        ],
+    );
+    let stop = fixture.invoke("reject", "stop", &[]);
+    for result in [&launch, &stop] {
+        assert_eq!(output(result, 4)["reason"], "[redacted]");
+        assert_no_output_forms(result, password, "launcher exit reason");
+    }
+    assert_eq!(
+        file(&fixture.dir("reject/exit.json"))["reason"],
+        "[redacted]"
+    );
+    for (name, session) in [
+        ("embedded", format!("s-{password}")),
+        ("exact", password.into()),
+    ] {
+        let launch = fixture.launch(name, &[("FIXTURE_SESSION", &session)]);
+        let stop = fixture.invoke(name, "stop", &[]);
+        assert_eq!(output(&launch, 0)["session"], "[redacted]");
+        assert_no_output_forms(&launch, password, "launcher READY session");
+        assert_no_output_forms(&stop, password, "stop after READY");
+        assert_eq!(
+            file(&fixture.dir(&format!("{name}/ready.json")))["session"],
+            "[redacted]"
+        );
+    }
+}
+
+#[test]
+fn a9_redacted_a6_fields_preserve_the_exit_code_and_live_stop() {
+    // The first password matches a record key. The second matches the actual exit status.
+    for password in ["start_time", "signal_logout"] {
+        let fixture = Fixture::new();
+        fixture.account(password);
+        output(&fixture.launch("run", &[]), 0);
+        let stop = fixture.invoke("run", "stop", &[]);
+        output(&stop, 0);
+        let exit = fixture.invoke("run", "wait-exit", &[]);
+        output(&exit, 0);
+        for name in ["process.json", "ready.json", "exit.json"] {
+            assert_no_forms(
+                &fs::read(fixture.dir(&format!("run/{name}"))).unwrap(),
+                password,
+                name,
+            );
+        }
+        assert_no_output_forms(&stop, password, "stop with scrubbed A6 fields");
+        assert_no_output_forms(&exit, password, "wait-exit with scrubbed A6 fields");
+    }
+    let fixture = Fixture::new();
+    fixture.account("login_failed");
+    let launch = fixture.launch(
+        "run",
+        &[("FIXTURE_EXIT", "login_failed"), ("FIXTURE_CODE", "4")],
+    );
+    assert_eq!(output(&launch, 4)["status"], "[redacted]");
+    assert_eq!(file(&fixture.dir("run/exit-code.json")), 4);
+    output(&fixture.invoke("run", "wait-exit", &[]), 4);
+}
+
+async fn check_router_reflection(password: &str) {
+    use tower::ServiceExt;
+
+    let fixture = Fixture::new();
+    fixture.account(password);
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let launched = fixture.launch("run", &[("FIXTURE_PORT", &port)]);
+    output(&launched, 0);
+    let bearer = token(&fixture.dir("run"));
+    let control =
+        eqoxide_headless::control::Control::new("start-session".into(), bearer.clone(), 32, 128)
+            .unwrap();
+    control.publish_state(7, json!({"phase":"ready"})).unwrap();
+    control.set_ready(true);
+    let router = control.router();
+    // Seed the real router directly so the CLI never has to save a PUT with a secret in it.
+    let (left, right) = password
+        .split_once(", ")
+        .unwrap_or_else(|| password.split_at(password.len() / 2));
+    for (index, operation) in [
+        json!({"kind":"face","heading":90,(password):true}),
+        json!({"kind":"face","heading":90,(left):1,(right):2}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/v2/player/commands/seed-{index}"))
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"session":"start-session","zone_epoch":7,"operation":operation}).to_string(),
+            ))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let response = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let receipt: Value = serde_json::from_slice(&response).unwrap();
+        assert_eq!(receipt["reason"], "invalid_operation");
+        if index == 0 || password.contains(", ") {
+            assert!(receipt["detail"].as_str().unwrap().contains(password));
+        }
+    }
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let refused = fixture
+        .call(
+            "run",
+            "command",
+            &["face", &json!({"heading":90,(password):true}).to_string()],
+        )
+        .await;
+    assert_eq!(output(&refused, 4)["error"], "credential_in_command");
+    assert_eq!(fs::read_dir(fixture.dir("run/pending")).unwrap().count(), 0);
+    if password.contains(", ") {
+        // The router inserts the delimiter between the two fields. The command is safe
+        // to save and send, but its refusal detail contains the credential.
+        let split_operation = json!({"heading":90,(left):1,(right):2}).to_string();
+        let split_reply = fixture
+            .call("run", "command", &["face", &split_operation])
+            .await;
+        assert_eq!(output(&split_reply, 4)["detail"], "[redacted]");
+        assert_no_output_forms(&split_reply, password, "split diagnostic");
+    }
+    let events = fixture.call("run", "events", &[]).await;
+    let stop = fixture.invoke("run", "stop", &[]);
+    server.abort();
+    let events_body = output(&events, 0);
+    assert!(events_body["events"]
+        .to_string()
+        .contains(if password == "[redacted]" {
+            "[hidden]"
+        } else {
+            "[redacted]"
+        }));
+    output(&stop, 0);
+    for result in [&launched, &refused, &events, &stop] {
+        assert_no_output_forms(result, password, "real router probe");
+    }
+}
+
+#[tokio::test]
+async fn a9_scrubs_opus_real_router_probe_passwords() {
+    let fixture = Fixture::new();
+    for password in ["1", "a", "e", "null", "a\"b\\c d", "unknown", "q,w"] {
+        fixture.account(password);
+        let launch = fixture.launch("run", &[]);
+        assert_eq!(launch.status.code(), Some(2));
+        assert_no_output_forms(&launch, password, "short router probe refusal");
+        assert!(!fixture.dir("run").exists());
+    }
+    for password in ["[redacted]", "fixture_private", "aaaaaaaa, bbbbbbbb"] {
+        check_router_reflection(password).await;
+    }
+}
+
+#[tokio::test]
+async fn a9_seeded_credentials_never_reach_streams_or_retained_records() {
+    const SEED: u64 = 0x61b2_c3a6_14f0_2026;
+    let mut rng = SEED;
+    let mut next = || {
+        // Reproducible xorshift64. This is fixture data, not credential generation.
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    for case in 0..48 {
+        let context = format!("seed={SEED:#x} case={case}");
+        let mut secret = || {
+            let length = 8 + next() % 57;
+            (0..length)
+                .map(|_| (b' ' + (next() % 95) as u8) as char)
+                .collect::<String>()
+        };
+        let password = secret();
+        let token = secret();
+        let fixture = Fixture::new();
+        let dir = fixture.dir("run");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(dir.join("pending")).unwrap();
+        fs::set_permissions(dir.join("pending"), fs::Permissions::from_mode(0o700)).unwrap();
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        // Provide both seeded secrets via the private profile before the real supervisor
+        // starts the fake launcher. The public CLI then consumes its actual records.
+        write_private(
+            &dir.join("profile.json"),
+            &json!({
+                "login":{"login_host":"127.0.0.1","login_port":5999,"world_port":9000,
+                         "username":USERNAME,"password":password,"character_name":"Fixture"},
+                "control_token":token,"expected_world":{"name":"Fixture","host":"127.0.0.1"},
+                "api_port":0,"maps_dir":fixture.tmp.path()
+            }),
+        );
+        let mut embedded = Vec::new();
+        let mut encodings = Vec::new();
+        for secret in [&password, &token] {
+            for form in secret_forms(secret) {
+                let prefix = "zq".repeat((next() % 17) as usize);
+                let suffix = "rz".repeat((next() % 17) as usize);
+                let field = format!("{prefix}{form}{suffix}");
+                embedded.push(json!({(field.clone()):1,"value":field}));
+                encodings.push(form);
+            }
+        }
+        let ready = json!(format!(
+            "session-{}",
+            embedded[case % embedded.len()]["value"].as_str().unwrap()
+        ))
+        .to_string();
+        let reason = json!({"package":embedded}).to_string();
+        let mut supervisor = Command::new(&fixture.ctl)
+            .arg("__supervise")
+            .arg(&dir)
+            .envs([
+                ("FIXTURE_PORT", &port),
+                ("FIXTURE_SESSION_JSON", &ready),
+                ("FIXTURE_REASON", &reason),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let body = json!({"session":"fresh-session","zone_epoch":19,"payload":embedded});
+        let app = Router::new().fallback(move || async move { Json(body) });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let start = std::time::Instant::now();
+        while !dir.join("ready.json").exists() {
+            assert!(
+                supervisor.try_wait().unwrap().is_none(),
+                "supervisor exited, {context}"
+            );
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(3),
+                "no READY, {context}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let state = fixture.call("run", "state", &[]).await;
+        let command = fixture.call("run", "command", &["stop"]).await;
+        let stop = fixture.invoke("run", "stop", &[]);
+        assert!(supervisor.wait().unwrap().success(), "{context}");
+        server.abort();
+        let assert_clean = |bytes: &[u8], label: &str| {
+            let text = std::str::from_utf8(bytes).unwrap();
+            for encoding in &encodings {
+                for form in [encoding.clone(), json_escaped(encoding)] {
+                    assert!(!text.contains(&form), "credential in {label}, {context}");
+                }
+            }
+        };
+        for result in [&state, &command, &stop] {
+            assert_clean(&result.stdout, "stdout");
+            assert_clean(&result.stderr, "stderr");
+            assert_eq!(result.status.code(), Some(0), "{context}");
+        }
+        let state = output(&state, 0);
+        assert!(
+            state["payload"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| *entry == json!({"[redacted]":1,"value":"[redacted]"})),
+            "{context}"
+        );
+        assert_eq!(
+            file(&dir.join("ready.json"))["session"],
+            "[redacted]",
+            "{context}"
+        );
+        for name in ["ready.json", "exit.json", "process.json"] {
+            assert_clean(&fs::read(dir.join(name)).unwrap(), name);
+        }
+        let saved: Vec<_> = fs::read_dir(dir.join("pending")).unwrap().collect();
+        assert_eq!(saved.len(), 1, "{context}");
+        assert_clean(
+            &fs::read(saved.into_iter().next().unwrap().unwrap().path()).unwrap(),
+            "pending body",
+        );
+    }
+}
+
+#[tokio::test]
+async fn a9_refuses_to_replay_a_legacy_pending_record_containing_a_secret() {
+    let (fixture, calls) = api_fixture(0).await;
+    let dir = fixture.dir("run");
+    let id = "saved";
+    write_private(
+        &dir.join("pending/saved.json"),
+        &json!({
+            "id":id,"body":format!("{{\"operation\":{{\"kind\":\"face\",\"{PASSWORD}\":1}}}}")
+        }),
+    );
+    let reply = fixture.call("run", "command", &["--resume", id]).await;
+    let unsafe_id = fixture
+        .call("run", "command", &["--resume", PASSWORD])
+        .await;
+    let stop = fixture.invoke("run", "stop", &[]);
+    assert_eq!(output(&reply, 4)["error"], "credential_in_command");
+    assert_eq!(output(&unsafe_id, 4)["error"], "credential_in_command");
+    no_secrets(&unsafe_id, &token(&dir));
+    assert!(calls.lock().unwrap().puts.is_empty());
+    no_secrets(&reply, &token(&dir));
+    output(&stop, 0);
+}
+
+#[tokio::test]
+async fn a9_opus_permissive_umask_probe_includes_default_dir_and_pending_file() {
+    let fixture = Fixture::new();
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let app = Router::new().fallback(|| async {
+        Json(json!({"session":"fresh-session","zone_epoch":7,"status":"accepted"}))
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let permissive = || {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "umask 000; exec \"$@\"", "ctl"])
+            .arg(&fixture.ctl);
+        command
+    };
+    let launched = fixture
+        .launch_command(permissive(), None)
+        .env("TMPDIR", fixture.tmp.path())
+        .env("FIXTURE_PORT", &port)
+        .output()
+        .unwrap();
+    let dir = PathBuf::from(output(&launched, 0)["dir"].as_str().unwrap());
+    let mut command = tokio::process::Command::from(permissive());
+    let sent = command
+        .args(["command", "--dir"])
+        .arg(&dir)
+        .arg("stop")
+        .output()
+        .await
+        .unwrap();
+    output(&sent, 0);
+    let stop = permissive()
+        .args(["stop", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    output(&stop, 0);
+    server.abort();
+    let mut paths = vec![dir.clone()];
+    let mut count = 0;
+    while let Some(path) = paths.pop() {
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        let mode = if metadata.is_dir() {
+            paths.extend(
+                fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+            0o700
+        } else {
+            count += 1;
+            0o600
+        };
+        assert_eq!(
+            metadata.permissions().mode() & 0o7777,
+            mode,
+            "{}",
+            path.display()
+        );
+    }
+    assert_eq!(count, 6);
+}
+
+#[tokio::test]
+async fn a9_redacted_ready_port_key_keeps_local_api_access() {
+    let fixture = Fixture::new();
+    fixture.account("api_port");
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let launch = fixture.launch("run", &[("FIXTURE_PORT", &port.to_string())]);
+    let app = Router::new().fallback(|| async { Json(json!({"phase":"ready"})) });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let reply = fixture.call("run", "state", &[]).await;
+    let stop = fixture.invoke("run", "stop", &[]);
+    server.abort();
+    let ready = output(&launch, 0);
+    assert_eq!(ready["[redacted]"], port);
+    assert_no_output_forms(&launch, "api_port", "redacted READY port");
+    assert_eq!(file(&fixture.dir("run/api-port.json")), port);
+    assert_eq!(output(&reply, 0)["phase"], "ready");
+    output(&stop, 0);
+}
+
+#[test]
+fn a9_redacts_a_password_in_cli_stderr_notices() {
+    let fixture = Fixture::new();
+    let password = "run directory";
+    fixture.account(password);
+    let launch = fixture.launch("run", &[]);
+    let stop = fixture.invoke("run", "stop", &[]);
+    for result in [&launch, &stop] {
+        output(result, 0);
+        assert_eq!(result.stderr, b"[redacted]\nFiles remain on disk.\n");
+        assert_no_output_forms(result, password, "retention notice");
     }
 }

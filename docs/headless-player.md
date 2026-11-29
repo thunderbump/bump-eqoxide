@@ -104,6 +104,12 @@ record in `exit.json` and keeps client stderr in the private `client.stderr.log`
 The default launch deadline is 180000 ms. `--timeout-ms` overrides it. On timeout, the
 supervisor continues recording the run and the error includes its directory. If startup ends
 with an A6 exit record, launch prints the record with an added `dir` field.
+A password under eight characters is refused locally with exit code 2 and
+`password_too_short`. Pass `--allow-short-password` to launch anyway. The launch
+result includes `"allow_short_password":true` when that flag was supplied. Short
+passwords can redact unrelated machine fields. Scripts using the flag must check
+for `[redacted]` or the fallback markers below before parsing CLI output. Empty
+and whitespace-only passwords exit 2 with `password_blank`, even with the flag.
 
 Use `--dir DIR` on each of the following commands.
 
@@ -121,7 +127,9 @@ Use `--dir DIR` on each of the following commands.
 A new command reads the current session and zone epoch and adds a random 64-bit hex suffix to
 the session to make its ID. Pass both revision flags for `buy` and `sell`, and the inventory
 revision flag for `inventory_move`. Use the revisions from the state you used to choose the action.
-The CLI saves the exact PUT body in `pending/ID.json` before sending.
+The CLI saves the exact PUT body in `pending/ID.json` before sending. If the ID or
+saved body contains a secret, the CLI exits 4 with `credential_in_command` before
+saving or sending the PUT. The same check applies to `--resume`.
 Up to three transport retries reuse the same ID and body, as does `--resume ID`. An API response
 ends the retry. If the PUT cannot return a receipt because of a transport error, the error JSON
 includes `id` and `resume`, an argument array such as `["--resume","ID"]`. Use the same ID after
@@ -132,10 +140,21 @@ After SIGTERM it allows up to 10 seconds for the verified child to exit. Once th
 or if it was already gone, it allows one more second for the supervisor's A6 record. `wait-exit` waits for the file through Linux filesystem notifications and
 never signals the client. Its timeout exits 4 with `timed out waiting for the A6 exit record`.
 The private run directory and all files stay on disk after stop, camp, and every other exit.
-It contains the account password and API token in `profile.json`. Remove the directory when
-you no longer need the run. CLI output redacts credential text inside diagnostics and preserves
-paths, identifiers, cursors, and reason codes except when the whole value equals the password
-or API token.
+Remove the directory when you no longer need the run.
+
+The CLI replaces the whole string value or object key with `[redacted]` wherever
+the password or API token appears, including in paths, IDs, cursors, and codes. It
+checks raw, JSON-escaped and percent-encoded forms. If that marker contains a
+secret, the CLI uses `[hidden]` or an empty string so the marker itself stays
+safe. The same rule applies to stdout, stderr and the CLI's retained records.
+The username is not treated as a secret, although an exact username in a
+diagnostic is masked. The private `profile.json` holds the login credentials and
+API token by design. The private `client.stderr.log` contains the client's
+unfiltered stderr and can also contain credentials.
+
+If redaction removes metadata the CLI needs to operate, `process.json` uses a
+numeric PID and start-time pair, and the supervisor can write numeric
+`api-port.json` and `exit-code.json` sidecars.
 
 `POST /v2/player/wait` is deferred to central-6ly1.14. In this build, `ctl wait` exits 8 with
 `{"error":"wait_not_available","detail":"POST /v2/player/wait is not in this build. See central-6ly1.14."}`.
