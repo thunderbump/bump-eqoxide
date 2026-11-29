@@ -374,6 +374,8 @@ struct Journal {
     revision: u64,
     /// Shared so a reader can take the handle under the lock and copy outside it.
     state: Arc<Value>,
+    /// Control clock when `state` was published, so a wait can ignore what came after its deadline.
+    state_at_ms: u64,
     entries: HashMap<String, Entry>,
     /// Non-terminal entries. Bounded by `LIVE_LIMIT` for ordinary work, together with `owing`.
     live: HashSet<String>,
@@ -412,7 +414,12 @@ struct Shared {
     started: Instant,
     mutation: Mutex<()>,
     journal: Mutex<Journal>,
+    /// Ticks on every event, including every receipt change (each one publishes an event).
     changed: watch::Sender<u64>,
+    /// Ticks on every state publication and zone epoch change. Only the wait worker listens; an
+    /// event long-poll is not woken by state (central-6ly1.1).
+    state_changed: watch::Sender<u64>,
+    wait: control_wait::WaitHub,
 }
 
 /// Clones share one journal and one action queue. A command ID is never reusable in a session:
@@ -459,6 +466,7 @@ impl Control {
             return Err("journal and event capacities must be positive".into());
         }
         let (changed, _) = watch::channel(0);
+        let (state_changed, _) = watch::channel(0);
         Ok(Self {
             packet_trace: SessionTrace::new(started),
             shared: Arc::new(Shared {
@@ -470,12 +478,15 @@ impl Control {
                 event_capacity,
                 started,
                 changed,
+                state_changed,
+                wait: control_wait::WaitHub::new(),
                 mutation: Mutex::new(()),
                 journal: Mutex::new(Journal {
                     zone_epoch: 0,
                     ready: false,
                     dead: false,
                     revision: 0,
+                    state_at_ms: 0,
                     state: Arc::new(json!({"phase":"starting","transactions_blocked_until_relog":false,"transactions_blocked_by":null})),
                     entries: HashMap::new(),
                     live: HashSet::new(),
@@ -508,6 +519,7 @@ impl Control {
             .route("/v2/player/commands/:id", get(get_command).put(put_command))
             .route("/v2/player/events", get(get_events))
             .route("/v2/player/packets", get(get_packets))
+            .route("/v2/player/wait", axum::routing::post(control_wait::post_wait))
             .layer(DefaultBodyLimit::max(16 * 1024))
             .layer(middleware::from_fn_with_state(self.clone(), authenticate))
             .with_state(self.clone())
@@ -542,9 +554,12 @@ impl Control {
         // host never pays for freeing a large state while holding the journal.
         let previous = std::mem::replace(&mut journal.state, Arc::new(state));
         journal.revision += 1;
+        journal.state_at_ms = self.now_ms();
+        let revision = journal.revision;
         drop(journal);
         drop(_mutation);
         drop(previous);
+        self.shared.state_changed.send_replace(revision);
         Ok(())
     }
 
@@ -554,9 +569,16 @@ impl Control {
         if zone_epoch < journal.zone_epoch {
             return Err("zone epoch cannot decrease".into());
         }
-        if zone_epoch != journal.zone_epoch {
+        let changed = zone_epoch != journal.zone_epoch;
+        if changed {
             journal = self.fence(journal, "zone_epoch_changed", |op| !op.spans_fences());
             journal.zone_epoch = zone_epoch;
+        }
+        let revision = journal.revision;
+        drop(journal);
+        drop(_mutation);
+        if changed {
+            self.shared.state_changed.send_replace(revision);
         }
         Ok(())
     }
@@ -1375,6 +1397,19 @@ fn digest(bytes: &[u8]) -> [u8; 16] {
     out
 }
 
+/// Exactly the test axum's `Json` extractor applies: `application/json` or
+/// `application/*+json`, parameters parsed (quoted values included), lists rejected.
+fn is_json_request(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<mime::Mime>().ok())
+        .is_some_and(|m| {
+            m.type_() == mime::APPLICATION
+                && (m.subtype() == mime::JSON || m.suffix().is_some_and(|s| s == mime::JSON))
+        })
+}
+
 fn valid_command_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -1451,18 +1486,7 @@ async fn put_command(
     if !valid_command_id(&id) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_command_id".into(), None));
     }
-    let json = request
-        .headers()
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<mime::Mime>().ok())
-        // Exactly the test axum's `Json` extractor applies: `application/json` or
-        // `application/*+json`, parameters parsed (quoted values included), lists rejected.
-        .is_some_and(|m| {
-            m.type_() == mime::APPLICATION
-                && (m.subtype() == mime::JSON || m.suffix().is_some_and(|s| s == mime::JSON))
-        });
-    if !json {
+    if !is_json_request(request.headers()) {
         return Err(ApiError(StatusCode::UNSUPPORTED_MEDIA_TYPE, "content_type_must_be_application_json".into(), None));
     }
     let bytes = axum::body::to_bytes(request.into_body(), 16 * 1024).await.map_err(|_| {
@@ -1582,3 +1606,6 @@ async fn get_packets(
 #[cfg(test)]
 #[path = "control_tests.rs"]
 mod tests;
+
+#[path = "control_wait.rs"]
+mod control_wait;

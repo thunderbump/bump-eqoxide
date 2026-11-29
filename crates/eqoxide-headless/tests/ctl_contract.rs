@@ -969,36 +969,61 @@ fn a9_live_stop_gives_supervisor_grace_from_the_child_exit() {
 }
 
 #[tokio::test]
-async fn a9_wait_is_unavailable_without_accessing_the_api_or_run_directory() {
-    let (fixture, calls) = api_fixture(0).await;
-    let args = [
-        r#"{"state":{"pointer":"/phase","eq":"ready"}}"#,
-        "--timeout-ms",
-        "120",
-    ];
-    let expected = json!({
-        "error":"wait_not_available",
-        "detail":"POST /v2/player/wait is not in this build. See central-6ly1.14."
-    });
-    for dir in ["run", "never-created"] {
-        let result = fixture.call(dir, "wait", &args).await;
-        assert_eq!(output(&result, 8), expected);
+async fn a9_journey_wait_predicates_pass_real_router_validation() {
+    let (fixture, _control, server) = real_router_fixture().await;
+    let doc = include_str!("../../../docs/headless-qeynos2-journey.md");
+    let mut count = 0;
+    for line in doc.lines() {
+        if !(line.starts_with("wait_on \"") || line.starts_with("wait_state '")) {
+            continue;
+        }
+        let program = &line[line.find('\'').unwrap() + 1..line.rfind('\'').unwrap()];
+        // The jq variables `wait_on` binds, as the values it would pass.
+        let predicate = program
+            .replace("$id", r#""journey-wait-id""#)
+            .replace("$after", r#""start-session:0""#)
+            .replace("$npc", "17");
+        serde_json::from_str::<Value>(&predicate).unwrap_or_else(|_| panic!("{line}"));
+        let reply = output(&fixture.call("run", "wait", &[&predicate, "--timeout-ms", "1"]).await, 0);
+        assert!(matches!(reply["result"].as_str(), Some("satisfied" | "timeout")), "{line}: {reply}");
+        count += 1;
     }
-    for args in [
-        &[][..],
-        &["--dir", "/nonexistent/x"][..],
-        &["--dir", "/proc/1/root", "--timeout-ms", "1"][..],
-        &["garbage", "--bogus"][..],
-    ] {
-        let result = Command::new(&fixture.ctl)
-            .arg("wait")
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(output(&result, 8), expected);
-    }
-    assert!(calls.lock().unwrap().other.is_empty());
+    assert_eq!(count, 15);
     output(&fixture.invoke("run", "stop", &[]), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a9_wait_posts_the_predicate_to_the_real_router() {
+    let (fixture, control, server) = real_router_fixture().await;
+    let ready = r#"{"state":{"pointer":"/phase","eq":"ready"}}"#;
+    let reply = output(&fixture.call("run", "wait", &[ready, "--timeout-ms", "2000"]).await, 0);
+    assert_eq!(reply["result"], "satisfied");
+    assert_eq!(reply["state"]["session"], "start-session");
+    // Every route result exits 0; a timeout names the state leaf's level-triggered rule.
+    let never = r#"{"state":{"pointer":"/phase","eq":"never"}}"#;
+    let reply = output(&fixture.call("run", "wait", &[never, "--timeout-ms", "50"]).await, 0);
+    assert_eq!(reply["result"], "timeout");
+    assert!(reply["notes"][0].as_str().unwrap().contains("level-triggered"));
+    // A command submitted with `ctl command` is awaited by its ID.
+    let receipt = output(&fixture.call("run", "command", &["stop"]).await, 0);
+    let id = receipt["id"].as_str().unwrap().to_owned();
+    control
+        .publish_outcome(&id, eqoxide_headless::control::CommandStatus::AppliedLocal, None, Some(json!({"kind":"controller_goal"})))
+        .unwrap();
+    let terminal = json!({"command":id,"terminal":true}).to_string();
+    let reply = output(&fixture.call("run", "wait", &[&terminal, "--timeout-ms", "2000"]).await, 0);
+    assert_eq!(reply["result"], "satisfied");
+    assert_eq!(reply["matches"][0]["command"]["id"], json!(id));
+    // Refused locally before any request: a predicate that is not JSON, or a timeout out of range.
+    for args in [&["{", "--timeout-ms", "10"][..], &[ready, "--timeout-ms", "0"], &[ready, "--timeout-ms", "120001"]] {
+        output(&fixture.call("run", "wait", args).await, 2);
+    }
+    // The route's own refusal: depth 4.
+    let deep = r#"{"all":[{"all":[{"all":[{"state":{"pointer":"/phase","exists":true}}]}]}]}"#;
+    assert_eq!(output(&fixture.call("run", "wait", &[deep]).await, 4)["error"], "invalid_predicate");
+    output(&fixture.invoke("run", "stop", &[]), 0);
+    server.abort();
 }
 
 #[test]

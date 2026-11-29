@@ -13,7 +13,7 @@ use super::{
     local_error, usage, Arguments, Reply, Result,
 };
 
-pub(super) async fn run(info: &Run, verb: &str, args: Arguments) -> Result<Reply> {
+pub(super) async fn run(info: &Run, verb: &str, mut args: Arguments) -> Result<Reply> {
     let port = local::read_port(&info.dir)?.ok_or_else(|| {
         if local::running(&info.dir) {
             local_error("target process is not ready")
@@ -28,6 +28,20 @@ pub(super) async fn run(info: &Run, verb: &str, args: Arguments) -> Result<Reply
     };
     match verb {
         "command" => command(&api, args).await,
+        "wait" => {
+            // The route allows 1-120000 ms; the CLI defaults to 30 s.
+            let timeout_ms = args.timeout(30_000, 120_000)?;
+            let until = serde_json::from_str::<Value>(&args.positional[0]).map_err(|_| usage())?;
+            let body = json!({"timeout_ms":timeout_ms,"until":until}).to_string();
+            api.request(
+                Method::POST,
+                "wait",
+                body.as_bytes(),
+                Duration::from_millis(timeout_ms) + IO_MARGIN,
+                0,
+            )
+            .await
+        }
         "state" => api.get("state").await,
         "events" | "packets" => {
             let query = serde_urlencoded::to_string(args.flags).map_err(|_| usage())?;

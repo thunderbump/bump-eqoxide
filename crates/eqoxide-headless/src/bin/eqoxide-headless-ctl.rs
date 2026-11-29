@@ -55,15 +55,6 @@ fn main() -> ExitCode {
     let Some(verb) = args.next() else {
         return print(usage());
     };
-    if verb == "wait" {
-        return print(Reply {
-            code: 8,
-            body: json!({
-                "error":"wait_not_available",
-                "detail":"POST /v2/player/wait is not in this build. See central-6ly1.14."
-            }),
-        });
-    }
     if verb == "__supervise" {
         return match (args.next(), args.next()) {
             (Some(dir), None) => ExitCode::from(local::supervise(PathBuf::from(dir))),
@@ -109,6 +100,7 @@ fn run(verb: &str, args: Vec<String>) -> Result<Reply> {
             &["dir", "resume", "inventory-revision", "merchant-revision"],
             0..=2,
         ),
+        "wait" => (&["dir", "timeout-ms"], 1..=1),
         "wait-exit" => (&["dir", "timeout-ms"], 0..=0),
         "state" | "stop" => (&["dir"], 0..=0),
         "events" => (&["dir", "after", "wait"], 0..=0),
