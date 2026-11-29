@@ -1981,6 +1981,10 @@ async fn an_attack_is_confirmed_by_its_first_attributed_swing() {
     assert_eq!(evidence["target_command"], "tgt");
     assert_eq!(evidence["combat_id"], combat_id);
     assert_eq!(evidence["packets"], json!([on_row, swing_row]));
+    // What a consumer needs to judge it: the ACK was dated 1 s before the swing, and no loss.
+    let ack_to_swing = evidence["ack_to_swing_ms"].as_u64().unwrap();
+    assert!((1000..1500).contains(&ack_to_swing), "{evidence}");
+    assert_eq!(evidence["loss_since_on"], json!({"inbound_gaps": 0, "resent": 0}));
     // The target command itself proves nothing on its own: it stays `sent` → `unknown`.
     assert_ne!(session.host.control.command("tgt").unwrap().status, Status::Confirmed);
 }

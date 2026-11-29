@@ -272,6 +272,11 @@ impl SessionTrace {
         PacketArrival { n: state.counts.received, at_ms: self.clock_ms(at) }
     }
 
+    /// The session's transport counts so far.
+    pub fn counts(&self) -> TransportCounts {
+        self.lock_for_recording().counts
+    }
+
     pub fn record_sequence_gap(&self) {
         self.lock_for_recording().counts.sequence_gaps += 1;
     }

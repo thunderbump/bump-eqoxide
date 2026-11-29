@@ -452,6 +452,11 @@ impl Host {
                             "target_entity": swing.as_ref().map(|swing| swing.target),
                             "target_command": swing.as_ref().and_then(|swing| swing.target_command.as_deref()),
                             "combat_id": swing.as_ref().map(|swing| swing.combat_id),
+                            "ack_to_swing_ms": swing.as_ref().and_then(|swing| swing.timing.ack_to_swing_ms),
+                            "loss_since_on": swing.as_ref().map(|swing| json!({
+                                "inbound_gaps": swing.timing.inbound_gaps_since_on,
+                                "resent": swing.timing.resent_since_on,
+                            })),
                         }))
                     }
                     Status::Confirmed => Some(json!({"kind":"server_action_receipt","action":event.kind,"detail":event.reason})),

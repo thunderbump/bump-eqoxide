@@ -750,6 +750,19 @@ impl EqStream {
         }
     }
 
+    /// Milliseconds from the ACK of outbound row `sent` to the arrival of inbound row `received`.
+    pub(crate) fn ack_to_arrival_ms(&self, sent: u64, received: Option<u64>) -> Option<u64> {
+        let (trace, received) = (self.packet_trace.as_ref()?, received?);
+        let received = trace.page(received.saturating_sub(1), 1, None, None).packets.into_iter().next()?;
+        let acked = self.outbound_acks.iter().find(|(n, _)| *n == sent)?.1;
+        received.at_ms().checked_sub(acked)
+    }
+
+    /// Outbound retransmissions so far on a traced stream.
+    pub(crate) fn resent(&self) -> u64 {
+        self.packet_trace.as_ref().map_or(0, |trace| trace.counts().resent)
+    }
+
     /// Whether the outbound row `sent` was ACKed at least `margin_ms` before the inbound row
     /// `received` arrived. Untraced, nothing can be shown, so it is false.
     pub(crate) fn acked_before_by(&self, sent: u64, received: Option<u64>, margin_ms: u64) -> bool {

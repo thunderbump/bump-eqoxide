@@ -374,7 +374,7 @@ impl CommandState {
 
     /// The first attributed swing confirms the originating attack, once. Returns whether this
     /// call confirmed it; the caller attaches the swing's packet to the command first.
-    pub fn confirm_attack(&self, command: &str, target: u32, combat_id: u64) -> bool {
+    pub fn confirm_attack(&self, command: &str, target: u32, combat_id: u64, timing: eqoxide_ipc::AttackSwingTiming) -> bool {
         let _slot = self.combat.attack.lock().unwrap();
         let mut wire = self.combat.attack_wire.lock().unwrap();
         if !wire.on || wire.origin.as_deref() != Some(command) || wire.target != Some(target)
@@ -383,7 +383,7 @@ impl CommandState {
             return false;
         }
         let confirmation = eqoxide_ipc::AttackConfirmation {
-            command: command.into(), target, combat_id, target_command: wire.target_command.clone(),
+            command: command.into(), target, combat_id, target_command: wire.target_command.clone(), timing,
         };
         wire.confirmation = Some(confirmation.clone());
         drop(wire);

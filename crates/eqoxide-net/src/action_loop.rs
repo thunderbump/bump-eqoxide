@@ -296,6 +296,8 @@ struct AttackCandidate {
     target: u32,
     combat_id: u64,
     trace_n: Option<u64>,
+    /// The on's outbound trace row.
+    on_row: Option<u64>,
     held_from: Instant,
 }
 
@@ -562,6 +564,8 @@ pub struct ActionLoop {
     attack_candidate: Option<AttackCandidate>,
     /// The inbound gap count when the last on was sent; a swing needs it unchanged.
     attack_gaps_at_on: Option<u64>,
+    /// Outbound retransmissions when the last on was sent, for the evidence.
+    attack_resent_at_on: u64,
     /// When the last on was sent.
     attack_on_sent_at: Option<Instant>,
     /// #492/#475 — same, for reaped opens (key = `merchant_id`; `fulfill_open` correlates on npc_id).
@@ -748,6 +752,7 @@ impl ActionLoop {
             target_owner: None,
             attack_candidate: None,
             attack_gaps_at_on: None,
+            attack_resent_at_on: 0,
             attack_on_sent_at: None,
             reaped_open_keys: Vec::new(),
             cast_quarantine_until: None,
@@ -2108,6 +2113,7 @@ impl ActionLoop {
                 }
             }
             self.attack_gaps_at_on = Some(stream.inbound_gaps());
+            self.attack_resent_at_on = stream.resent();
             self.attack_on_sent_at = Some(Instant::now());
             self.send_auto_attack(stream, gs, true, drain.command.as_ref());
             let target_name = gs.target_id.and_then(|id| gs.world.entities.get(&id)).map(|e| e.name.clone());
@@ -2187,7 +2193,7 @@ impl ActionLoop {
             return;
         }
         self.attack_candidate = Some(AttackCandidate {
-            origin, target, combat_id: record.id, trace_n, held_from: Instant::now(),
+            origin, target, combat_id: record.id, trace_n, on_row: Some(on_row), held_from: Instant::now(),
         });
     }
 
@@ -2233,7 +2239,12 @@ impl ActionLoop {
         } else {
             // Attach the swing before the verdict, so the confirmed receipt lists it.
             stream.own_inbound(Some(&origin), candidate.trace_n);
-            self.command.confirm_attack(&origin, target, candidate.combat_id);
+            let timing = eqoxide_ipc::AttackSwingTiming {
+                ack_to_swing_ms: candidate.on_row.and_then(|on| stream.ack_to_arrival_ms(on, candidate.trace_n)),
+                inbound_gaps_since_on: stream.inbound_gaps() - self.attack_gaps_at_on.unwrap_or(0),
+                resent_since_on: stream.resent().saturating_sub(self.attack_resent_at_on),
+            };
+            self.command.confirm_attack(&origin, target, candidate.combat_id, timing);
         }
     }
 
