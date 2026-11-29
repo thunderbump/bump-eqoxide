@@ -323,7 +323,7 @@ A pre-claim `refused` / `not_ready` never sets the flag.
 | Operation | Unknown reason | Inventory-changing request sent? | Blocks? | Can block without timeout, death, zone change or disconnect? |
 | --- | --- | --- | --- | --- |
 | `buy` | `attribution_ambiguous` on an empty shop end with retained Parcel engagement and no competing buy or own shop end | Yes | **No**, deliberate exception | — |
-| `buy` retry | `attribution_ambiguous` on an echo shared only with an unanswered Parcel-exception buy, while parcel-engaged and with no unanswered UI or v1 buy | Yes | **No**, deliberate exception | — |
+| `buy` retry | `attribution_ambiguous` on an echo shared only with an unanswered Parcel-exception buy, with no unanswered UI or v1 buy (current engagement does not matter) | Yes | **No**, deliberate exception | — |
 | `buy` | Other `attribution_ambiguous` | Yes | Yes | Yes, competing UI or v1 shop traffic |
 | `buy` | `tracking_lost` | Check the send if the response channel closes or the fence wins | If sent | No, loss of the response path |
 | `buy` | `no_server_evidence_within_window` | Yes on network expiry. Check the send on host deadline. | If sent | No |
@@ -387,8 +387,10 @@ camp/save/relog to reconcile.
   - After that outcome, no later v2 buy of the same merchant and slot can confirm while the
     key is kept. If an echo arrives while a retry is outstanding and the only competing
     key is from the Parcel exception, the retry also ends `unknown` /
-    `attribution_ambiguous` without a relog block if parcel engagement is still set
-    and there is no unanswered UI or v1 buy or overflow. One unanswered key remains after that
+    `attribution_ambiguous` without a relog block if there is no unanswered UI or v1 buy or
+    overflow. Current engagement does not matter: the kept key's buy could only have succeeded
+    through the prune, and the shop end that answered it also cleared engagement, so a retry
+    at a regular reopen is still the exception. One unanswered key remains after that
     shared echo. A matching echo with no pending buy of that key clears one kept entry.
     A zone change clears them all. A shop end does not clear keys. Parcel keys are tracked
     individually, so distinct unanswered Parcel buys do not affect fresh slots.

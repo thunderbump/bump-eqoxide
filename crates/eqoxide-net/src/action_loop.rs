@@ -1034,10 +1034,11 @@ impl ActionLoop {
         if correlates && parcel_reply {
             let pending = self.pending_buy.take().unwrap();
             // One of the identical keys was answered, so the unanswered count stays the same.
-            // State already applied the packet before attribution.
-            let result = if pending.command.is_some() && self.parcel_engaged
-                && self.no_unanswered_legacy_buys()
-            {
+            // State already applied the packet before attribution. A kept parcel key exists only
+            // because its buy was answered by a shop end while engagement may have been set, so
+            // only the prune can explain that buy succeeding; current engagement does not matter
+            // (it is cleared by that shop end itself). Only legacy traffic can still explain it.
+            let result = if pending.command.is_some() && self.no_unanswered_legacy_buys() {
                 CommandResult::ParcelBuyAmbiguous
             } else {
                 CommandResult::Ambiguous

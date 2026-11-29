@@ -3620,9 +3620,29 @@ async fn zone_in_clears_parcel_engagement_before_regular_buy() {
     assert_transaction_block(&session, Value::Null);
 }
 
+/// A kept parcel key's buy could only have succeeded through the prune, whatever the current
+/// engagement: a retry at a regular reopen (engagement cleared by the shop end) whose echo is
+/// shared only with that key is the exception and does not block (round-3 finding). Only an
+/// unanswered UI/v1 buy can still explain the echo, and then the retry blocks.
 #[tokio::test]
-async fn parcel_retry_exception_requires_engagement_and_no_unanswered_legacy_buy() {
-    for (tabs, ui_slot) in [(1, None), (5, Some(2)), (5, Some(3))] {
+async fn parcel_retry_exception_holds_after_engagement_clears() {
+    let mut session = Session::new().await;
+    parcel_buy_with_empty_shop_end(&mut session, Some(5)).await;
+    receive_merchant_tabs(&mut session, Some(1));
+    session.dispatch("retry", json!({"kind":"buy","slot":2,"quantity":1})).await;
+    session.drain();
+    receive_merchant_tabs(&mut session, Some(1));
+    receive_parcel_buy_echo(&mut session);
+    let completion = session.host.completions.1.recv().await.unwrap();
+    session.host.apply_completion(completion);
+    session.assert_outcome("retry", Status::Unknown, "attribution_ambiguous");
+    session.assert_packets("retry", &[OP_SHOP_REQUEST, OP_SHOP_PLAYER_BUY]).await;
+    assert_transaction_block(&session, Value::Null);
+}
+
+#[tokio::test]
+async fn parcel_retry_exception_requires_no_unanswered_legacy_buy() {
+    for (tabs, ui_slot) in [(5, Some(2)), (5, Some(3)), (1, Some(2))] {
         let mut session = Session::new().await;
         parcel_buy_with_empty_shop_end(&mut session, Some(5)).await;
         receive_merchant_tabs(&mut session, Some(tabs));
