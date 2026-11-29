@@ -330,7 +330,9 @@ struct Entry {
     /// Digest of the canonical JSON payload, taken before f32 conversion, so a changed retry is
     /// caught the same way whether the receipt is retained or already evicted.
     payload: [u8; 16],
-    receipt: CommandReceipt,
+    /// Shared so a wait copies a handle, not the receipt, under the journal lock. Changes go
+    /// through `Arc::make_mut`: with no wait holding it (the usual case) that copies nothing.
+    receipt: Arc<CommandReceipt>,
     claim: Option<Arc<ClaimSlot>>,
     mailbox_busy: bool,
     /// The newest event cursor right after this command's admission event, for replays.
@@ -838,8 +840,9 @@ impl Control {
         }
         fields.insert("at_ms".into(), json!(now_ms));
         let completion = Value::Object(fields);
-        entry.receipt.completion = Some(completion.clone());
-        entry.receipt.completion_pending = Some(false);
+        let receipt = Arc::make_mut(&mut entry.receipt);
+        receipt.completion = Some(completion.clone());
+        receipt.completion_pending = Some(false);
         entry.completed_ns = self.now_ns();
         if journal.owing.remove(id) {
             journal.retained.push_back(id.to_owned());
@@ -900,7 +903,7 @@ impl Control {
         let entry = journal.entries.get_mut(id).ok_or("unknown command id")?;
         let previous = entry.receipt.status;
         if previous == status && entry.receipt.reason == reason && entry.receipt.evidence == evidence {
-            return Ok(entry.receipt.clone());
+            return Ok((*entry.receipt).clone());
         }
         // A terminal receipt never changes (design A2.2): only `accepted` and `sent` move on.
         let allowed = match previous {
@@ -911,17 +914,18 @@ impl Control {
         if !allowed {
             return Err("invalid command status transition".into());
         }
-        entry.receipt.status = status;
-        entry.receipt.terminal = status.terminal();
-        entry.receipt.reason = reason;
-        entry.receipt.evidence = evidence;
-        entry.receipt.detail = detail;
-        entry.receipt.updated_at_ms = now_ms;
+        let receipt = Arc::make_mut(&mut entry.receipt);
+        receipt.status = status;
+        receipt.terminal = status.terminal();
+        receipt.reason = reason;
+        receipt.evidence = evidence;
+        receipt.detail = detail;
+        receipt.updated_at_ms = now_ms;
         entry.status_ns = self.now_ns();
         if owes_completion {
-            entry.receipt.completion_pending = Some(true);
+            Arc::make_mut(&mut entry.receipt).completion_pending = Some(true);
         }
-        let next = entry.receipt.clone();
+        let next = (*entry.receipt).clone();
         if next.terminal {
             self.retire_locked(&mut journal, id, parcel_buy_ambiguous);
         }
@@ -957,7 +961,7 @@ impl Control {
             .unwrap()
             .entries
             .get(id)
-            .map(|e| e.receipt.clone())
+            .map(|e| (*e.receipt).clone())
     }
 
     /// Identities consumed from the ordinary space, for tests.
@@ -998,7 +1002,7 @@ impl Control {
     fn lookup(&self, id: &str) -> Result<CommandReceipt, ApiError> {
         let journal = self.shared.journal.lock().unwrap();
         if let Some(entry) = journal.entries.get(id) {
-            return Ok(entry.receipt.clone());
+            return Ok((*entry.receipt).clone());
         }
         match journal.tombstones.get(&digest(id.as_bytes())) {
             Some(tomb) => Err(expired(tomb)),
@@ -1050,7 +1054,7 @@ impl Control {
                 journal.tombstones.insert(digest(old.as_bytes()), Tombstone {
                     payload: entry.payload,
                     status: entry.receipt.status,
-                    reason: entry.receipt.reason,
+                    reason: entry.receipt.reason.clone(),
                     admitted_ns: entry.admitted_ns,
                     status_ns: entry.status_ns,
                     completion,
@@ -1144,17 +1148,19 @@ impl Control {
             ClaimState::Cancelled(reason) => (CommandStatus::Refused, reason),
             _ => (CommandStatus::Unknown, reason),
         };
-        entry.receipt.status = status;
-        entry.receipt.terminal = true;
-        entry.receipt.reason = Some(reason.into());
-        entry.receipt.evidence = if attack_off && status == CommandStatus::Refused {
+        let now_ms = self.now_ms();
+        let receipt = Arc::make_mut(&mut entry.receipt);
+        receipt.status = status;
+        receipt.terminal = true;
+        receipt.reason = Some(reason.into());
+        receipt.evidence = if attack_off && status == CommandStatus::Refused {
             Some(attack_off_not_sent())
         } else {
-            Self::with_packets(entry.receipt.evidence.take(), packets)
+            Self::with_packets(receipt.evidence.take(), packets)
         };
-        entry.receipt.updated_at_ms = self.now_ms();
+        receipt.updated_at_ms = now_ms;
         entry.status_ns = self.now_ns();
-        let receipt = entry.receipt.clone();
+        let receipt = (*entry.receipt).clone();
         self.retire_locked(&mut journal, id, false);
         self.event_locked(&mut journal, json!({"kind":"command","command":receipt}));
     }
@@ -1180,11 +1186,13 @@ impl Control {
         {
             return;
         }
-        entry.receipt.status = CommandStatus::Sent;
-        entry.receipt.evidence = Self::with_packets(None, &packets[..1]);
-        entry.receipt.updated_at_ms = self.now_ms();
+        let now_ms = self.now_ms();
+        let receipt = Arc::make_mut(&mut entry.receipt);
+        receipt.status = CommandStatus::Sent;
+        receipt.evidence = Self::with_packets(None, &packets[..1]);
+        receipt.updated_at_ms = now_ms;
         entry.status_ns = self.now_ns();
-        let receipt = entry.receipt.clone();
+        let receipt = (*entry.receipt).clone();
         self.event_locked(journal, json!({"kind":"command","command":receipt}));
     }
 
@@ -1226,7 +1234,7 @@ impl Control {
         let now_ms = self.now_ms();
         if let Some(existing) = journal.entries.get(&id) {
             return if existing.payload == payload {
-                Ok((StatusCode::OK, existing.receipt.clone(), existing.event_cursor.clone()))
+                Ok((StatusCode::OK, (*existing.receipt).clone(), existing.event_cursor.clone()))
             } else {
                 Err(changed_payload())
             };
@@ -1352,7 +1360,7 @@ impl Control {
                 mailbox_busy: false,
                 request: Some(request),
                 payload,
-                receipt: receipt.clone(),
+                receipt: Arc::new(receipt.clone()),
                 event_cursor: String::new(),
                 status_ns: self.now_ns(),
                 completed_ns: 0,

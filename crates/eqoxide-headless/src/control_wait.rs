@@ -68,9 +68,11 @@ pub(super) struct WaitHub {
     longest_take_ns: AtomicU64,
     /// Signalled when a wait's handler goes away, so the worker frees its slot at once.
     cancelled: Arc<tokio::sync::Notify>,
-    /// Receipts cloned for replies, for tests.
+    /// Receipt handles copied and finishing takes made, for tests.
     #[cfg(test)]
     receipt_clones: AtomicU64,
+    #[cfg(test)]
+    finish_takes: AtomicU64,
 }
 
 impl WaitHub {
@@ -82,6 +84,8 @@ impl WaitHub {
             cancelled: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
             receipt_clones: AtomicU64::new(0),
+            #[cfg(test)]
+            finish_takes: AtomicU64::new(0),
         }
     }
 }
@@ -749,8 +753,8 @@ fn gather(shared: &Shared, ids: &[(String, [u8; 16])], floor: Option<u64>) -> Sn
     snapshot
 }
 
-/// The one extra take a finished wait makes: it clones each distinct matched receipt (at most
-/// 28), exactly as `GET /v2/player/commands/ID` does, and for a timeout finds the deadline's
+/// The one extra take a finished wait makes: it copies a handle to each distinct matched
+/// receipt (at most 28 `Arc` clones, no receipt copied) and, for a timeout, finds the deadline's
 /// cursor by a binary search of the ring. Serialization happens after the lock is released. An
 /// evicted receipt is rendered from its tombstone as `{"id","status","reason","expired":true}`.
 /// Returns the reply's event sequence.
@@ -766,14 +770,17 @@ fn finish_take(shared: &Shared, matches: &mut [Value], timeout: Option<(u64, u64
     }
     let digests: Vec<[u8; 16]> = ids.iter().map(|id| super::digest(id.as_bytes())).collect();
     enum Found {
-        Receipt(super::CommandReceipt),
+        Receipt(Arc<super::CommandReceipt>),
         Expired(CommandStatus, Option<String>),
     }
     let (found, sequence): (Vec<Option<Found>>, u64) = {
         let journal = shared.journal.lock().unwrap_or_else(|poison| poison.into_inner());
         let started = std::time::Instant::now();
         #[cfg(test)]
-        shared.wait.receipt_clones.fetch_add(ids.len() as u64, AtomicOrdering::Relaxed);
+        {
+            shared.wait.receipt_clones.fetch_add(ids.len() as u64, AtomicOrdering::Relaxed);
+            shared.wait.finish_takes.fetch_add(1, AtomicOrdering::Relaxed);
+        }
         let found = ids
             .iter()
             .zip(&digests)
@@ -805,7 +812,7 @@ fn finish_take(shared: &Shared, matches: &mut [Value], timeout: Option<(u64, u64
         .zip(found)
         .filter_map(|(id, found)| {
             let value = match found? {
-                Found::Receipt(receipt) => serde_json::to_value(&receipt).ok()?,
+                Found::Receipt(receipt) => serde_json::to_value(&*receipt).ok()?,
                 Found::Expired(status, reason) => {
                     json!({"id":id,"status":status,"reason":reason,"expired":true})
                 }
@@ -931,10 +938,10 @@ fn unknown_commands(node: &Node, snapshot: &Snapshot, deadline_ns: u64) -> Vec<S
     unknown
 }
 
-/// A waiter times out only on a snapshot taken after its deadline, which therefore holds
-/// everything published up to it.
+/// A waiter times out only on a snapshot taken strictly after its deadline, which therefore
+/// holds everything published up to and at it.
 fn finish(shared: &Shared, waiter: &mut Waiter, snapshot: &Snapshot) -> bool {
-    if snapshot.taken_ns < waiter.deadline_ns {
+    if snapshot.taken_ns <= waiter.deadline_ns {
         waiter.seen_sequence = waiter.seen_sequence.max(snapshot.sequence);
     }
     if snapshot.state_at_ns <= waiter.deadline_ns {
@@ -947,7 +954,9 @@ fn finish(shared: &Shared, waiter: &mut Waiter, snapshot: &Snapshot) -> bool {
     let mut matches = Vec::new();
     let mut view = View { snapshot, state: waiter.seen.as_ref(), deadline_ns: waiter.deadline_ns, last: false };
     let mut outcome = waiter.node.evaluate(&view, "/until", &mut matches);
-    let expired = snapshot.taken_ns >= waiter.deadline_ns;
+    // Strictly after: anything published later carries a later time, so a take at the deadline's
+    // own nanosecond could still be followed by an event that the tie rule counts.
+    let expired = snapshot.taken_ns > waiter.deadline_ns;
     // Not done while events published before the deadline are still unread: the chunk must be
     // the last one, or must already reach past the deadline.
     let scanned = !snapshot.more

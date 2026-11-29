@@ -774,12 +774,51 @@ fn a_large_matched_receipt_is_cloned_once_per_take() {
     let mut matches = vec![json!({"path":"/until","command_id":"c","status":"confirmed"}); 27];
     matches.push(json!({"path":"/until","command_id":"d","status":"confirmed"}));
     let before = control.shared.wait.receipt_clones.load(Atomic::Relaxed);
+    let takes = control.shared.wait.finish_takes.load(Atomic::Relaxed);
     finish_take(&control.shared, &mut matches, None, 0);
     assert_eq!(control.shared.wait.receipt_clones.load(Atomic::Relaxed) - before, 2);
+    assert_eq!(control.shared.wait.finish_takes.load(Atomic::Relaxed) - takes, 1);
     assert!(matches[..27].iter().all(|m| m["command"]["id"] == "c" && m.get("command_id").is_none()));
     assert_eq!(matches[27]["command"]["id"], "d");
     // The take is measured.
     assert!(control.longest_wait_take_ns() > 0);
+}
+
+#[test]
+fn twenty_eight_large_receipts_are_handles_under_the_lock() {
+    // 28 receipts with 4096-row evidence: the finishing take copies handles, not receipts.
+    let control = control(64);
+    let rows: Vec<_> = (0..4096).map(|i| json!({"x":i,"y":i+1,"z":i+2})).collect();
+    let mut matches = Vec::new();
+    for n in 0..28 {
+        let id = format!("big-{n}");
+        admit(&control, &id);
+        control.publish_outcome(&id, CommandStatus::Confirmed, None, Some(json!({"kind":"fixture","rows":rows}))).unwrap();
+        matches.push(json!({"path":"/until","command_id":id,"status":"confirmed"}));
+    }
+    control.shared.wait.longest_take_ns.store(0, Atomic::Relaxed);
+    finish_take(&control.shared, &mut matches, None, 0);
+    assert!(matches.iter().all(|m| m["command"]["evidence"]["rows"].as_array().is_some_and(|r| r.len() == 4096)));
+    let held = Duration::from_nanos(control.longest_wait_take_ns());
+    assert!(held < Duration::from_millis(1), "held the journal lock {held:?}");
+    // A receipt a reply still holds is copied once by the host's next change to it, no more.
+    admit(&control, "owing");
+    control.publish_outcome_owing("owing", CommandStatus::AppliedLocal, Some(json!({"kind":"fixture"}))).unwrap();
+    let held = control.shared.journal.lock().unwrap().entries.get("owing").unwrap().receipt.clone();
+    control.complete("owing", json!({"result":"arrived"})).unwrap();
+    assert!(held.completion.is_none());
+    assert_eq!(control.command("owing").unwrap().completion.unwrap()["result"], "arrived");
+}
+
+#[test]
+fn a_take_at_the_deadline_nanosecond_does_not_time_out() {
+    let control = control(64);
+    let now = control.now_ns();
+    let (mut tie, _tie_reply) = waiter(&control, json!({"command":"never","terminal":true}), now, now + 1_000_000);
+    let snap = snapshot(vec![], false, now + 1_000_000);
+    assert!(!finish(&control.shared, &mut tie, &snap));
+    let snap = snapshot(vec![], false, now + 1_000_001);
+    assert!(finish(&control.shared, &mut tie, &snap));
 }
 
 #[test]
@@ -952,8 +991,9 @@ async fn stress(workers: usize, waits_on: bool) {
             assert_eq!(reply["state"]["phase"], "ready");
             // The whole state and the full receipts, not a reduced reply.
             assert_eq!(reply["state"]["nearby"]["entities"].as_array().unwrap().len(), 256);
-            assert!(reply["matches"].as_array().unwrap().iter().filter(|m| m.get("command").is_some())
-                .all(|m| m["command"]["evidence"]["packets"].as_array().is_some_and(|p| p.len() == 64)));
+            let receipts: Vec<&Value> = reply["matches"].as_array().unwrap().iter().filter_map(|m| m.get("command")).collect();
+            assert_eq!(receipts.len(), 25);
+            assert!(receipts.iter().all(|r| r["evidence"]["packets"].as_array().is_some_and(|p| p.len() == 64)));
             newest = reply["cursor"].as_str().unwrap().rsplit_once(':').unwrap().1.parse().unwrap();
             mark = reply["matches"].as_array().unwrap().iter()
                 .find_map(|m| m["event"]["n"].as_u64()).unwrap() + 1;

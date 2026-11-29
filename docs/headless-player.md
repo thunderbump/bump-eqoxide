@@ -197,7 +197,8 @@ A command ID is never reusable in a session, including an ID refused at admissio
 - An older ID answers GET and an identical PUT with 410 `command_id_expired` and its final
   `status` and `reason`. It never runs again. Its tombstone also keeps when it was admitted, when
   that status was set, and its completion's `result`, for a wait on it. At the existing session
-  identity limit below (1 048 576), tombstones take about 48 MiB more than without waits.
+  identity limit below (1 048 576), tombstones take about 48 MiB more than without waits, plus
+  one small allocation for each evicted command that had a completion.
 - A session issues at most 1 048 576 identities. Past that, a new ID gets 503
   `session_id_space_exhausted`. `stop` and `attack_off` each keep a reserve of 1024 more, then get
   503 `safety_reserve_exhausted`.
@@ -1063,7 +1064,7 @@ no API worker, so a two-minute wait does not slow other routes.
 | Node | `satisfied` | `impossible` | `gap` | otherwise |
 | --- | --- | --- | --- | --- |
 | `all` | Every child satisfied | Any child impossible | Any child gap | pending |
-| `any` | Any child satisfied | Every child impossible | No child pending, any child gap | pending |
+| `any` | Any child satisfied | Every child impossible | No child pending, any child gap; once the deadline has passed and the wait has read up to it, any child gap | pending |
 
 **Response.** HTTP 200 with
 `{"result":"satisfied"|"timeout"|"impossible"|"gap","at_ms","state","matches","cursor","detail"}`
@@ -1092,9 +1093,9 @@ check takes the journal lock once for all waits and copies only handles: one sta
 status summary per distinct command ID (at most 16 waits × 28 leaves = 448), and at most 256
 event `Arc`s; command IDs are hashed before the lock is taken. A wait that must read further back
 than 256 events takes the lock again for each further 256, with the API and host free between
-takes. A finished wait takes the lock once more: it copies its distinct matched receipts (at most
-28), each exactly as `GET /v2/player/commands/ID` does, and for a timeout finds the deadline's
-cursor by a binary search of the buffer. Replies are written from the shared state handle without
+takes. A finished wait takes the lock once more: it copies a handle to each of its distinct
+matched receipts (at most 28; no receipt is copied under the lock) and, for a timeout, finds the
+deadline's cursor by a binary search of the buffer. Replies are written from the shared state handle without
 copying the state, and sent in 64 KiB pieces; the wait keeps its slot until its reply has been
 read, so slow readers cannot hold more than 16 replies. The committed
 stress test holds 16 maximal waits against a 70 KB state and 1000 events/s and bounds cheap
