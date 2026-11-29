@@ -54,7 +54,7 @@ trap 'exit 143' TERM
 
 printf 'Source: %s\nRust image: %s\nNetwork: %s\n' \
   "$(git -C "$repo_dir" rev-parse HEAD)" "$image" "$network"
-eqoxide_unlocked timeout --signal=TERM --kill-after=30s 900s \
+timeout --signal=TERM --kill-after=30s 900s \
   docker run --rm --name "$container_name" \
   --label bump.eqoxide.purpose=headless-crate-checks \
   --user "$(id -u):$(id -g)" --network "$network" --cpus 2 --memory 6g \

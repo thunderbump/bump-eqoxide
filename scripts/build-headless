@@ -40,7 +40,7 @@ trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-eqoxide_unlocked docker run --rm --name "$container_name" --user "$(id -u):$(id -g)" \
+docker run --rm --name "$container_name" --user "$(id -u):$(id -g)" \
   --mount "type=bind,src=$repo_dir,dst=/source,readonly" \
   --mount "type=bind,src=$cache_dir,dst=/work" --mount "type=bind,src=$cargo_home,dst=/cargo" \
   --workdir /source \

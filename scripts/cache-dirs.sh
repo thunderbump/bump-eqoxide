@@ -60,8 +60,10 @@ if [[ "$cache_dir" != "$default_cache_dir" ]]; then
   fi
 fi
 
-# eqoxide_unlocked <command...>: run a command without inheriting the lock, so a long-lived
-# helper it spawns (such as a Docker credential helper) cannot keep the cache locked.
+# eqoxide_unlocked <command...>: run a short Docker command without inheriting the lock, so a
+# helper it spawns (such as a credential helper) cannot keep the cache locked. `docker run` is
+# deliberately NOT run this way: its CLI keeps the lock while it lives, so if this script is
+# killed mid-launch, another run waits for the orphaned CLI instead of deleting its target/.
 eqoxide_unlocked() {
   if [[ -n "$eqoxide_lock_fd" ]]; then "$@" {eqoxide_lock_fd}>&-; else "$@"; fi
 }
@@ -84,11 +86,12 @@ eqoxide_stop_container() {
   eqoxide_unlocked docker stop --time 10 "$container_name" >/dev/null 2>&1 || true
 }
 
-# eqoxide_resolve_containers: drops records whose containers are gone (allowing a few seconds for
-# --rm removal); returns 1 if any recorded container may still exist or Docker is unreachable.
+# eqoxide_resolve_containers <record>...: drops records whose containers are gone (allowing a few
+# seconds for --rm removal); returns 1 if any may still exist, Docker is unreachable, or a record
+# cannot be removed.
 eqoxide_resolve_containers() {
   local record name remaining unresolved=0
-  for record in "$eqoxide_containers_dir"/*; do
+  for record in "$@"; do
     [[ -e "$record" ]] || continue
     name=${record##*/}
     for _ in {1..15}; do
@@ -96,18 +99,23 @@ eqoxide_resolve_containers() {
       [[ -z "$remaining" ]] && break
       sleep 1
     done
-    if [[ -z "$remaining" ]]; then rm -f -- "$record"; else unresolved=1; fi
+    if [[ -n "$remaining" ]] || ! rm -f -- "$record"; then unresolved=1; fi
   done
   return "$unresolved"
 }
 
-# eqoxide_cleanup <path>...: on exit, resolve container records and, for a private cache whose
-# target/ is not kept, delete the given build paths once no recorded container can be using them.
+# eqoxide_cleanup <path>...: on exit. When target/ is kept, only this run's record is resolved,
+# best effort, and never changes the exit status (other runs may share the default cache).
+# When a private cache's target/ is to be deleted, every record must resolve first, including
+# records an earlier run left behind; otherwise the paths are kept and this returns 1.
 eqoxide_cleanup() {
-  if ! eqoxide_resolve_containers; then
-    ((remove_target)) && echo "A build container may still exist; keeping ${*}." >&2
+  if ! ((remove_target)); then
+    eqoxide_resolve_containers "$eqoxide_containers_dir/${container_name:-none}" || true
+    return 0
+  fi
+  if ! eqoxide_resolve_containers "$eqoxide_containers_dir"/*; then
+    echo "A build container may still exist; keeping ${*}." >&2
     return 1
   fi
-  ((remove_target)) || return 0
   rm -rf -- "$@"
 }
