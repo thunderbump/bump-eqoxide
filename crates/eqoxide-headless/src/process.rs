@@ -3,7 +3,7 @@ use eqoxide_net::{
     gameplay::{GameplayEnd, HeadlessLifecycle, LogoutInitiator, LogoutStart, SessionLoss},
     login::LoginEnd,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Write},
     panic::{self, AssertUnwindSafe},
@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     // A6 run-loop precedence, highest first. The startup-only statuses cannot compete.

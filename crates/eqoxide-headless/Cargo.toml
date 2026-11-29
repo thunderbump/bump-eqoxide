@@ -2,6 +2,7 @@
 name = "eqoxide-headless"
 version = "0.1.0"
 edition = "2021"
+default-run = "eqoxide-headless"
 
 [dependencies]
 eqoxide-core = { path = "../eqoxide-core" }
@@ -21,11 +22,16 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sha2 = "0.10"
 # Parses Content-Type exactly as axum's Json extractor does (it depends on the same crate).
 mime = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
+serde_urlencoded = "0.7"
+tempfile = "3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 eqoxide-net = { path = "../eqoxide-net", features = ["test-fixtures"] }
 tower = { version = "0.5", features = ["util"] }
-tempfile = "3"
 eqoxide-core = { path = "../eqoxide-core", features = ["test-fixtures"] }
 eqoxide-zone-geometry = { path = "../eqoxide-zone-geometry", features = ["test-fixtures"] }

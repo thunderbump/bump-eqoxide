@@ -83,6 +83,93 @@ A server disconnect, GM kick or 15 seconds of link silence can also end the sess
 | 6 | `logout_incomplete`, `signal_forced` |
 | 7 | `never_ready` |
 
+## Local control CLI
+
+`scripts/build-headless` builds `eqoxide-headless-ctl` beside `eqoxide-headless`. To start a
+client against a local server, use the following command.
+
+```bash
+eqoxide-headless-ctl launch --account /private/account.json --login 127.0.0.1:5999 \
+  --world-port 9000 --world-name "Local EQ" --world-host 127.0.0.1 \
+  --character Fixture --maps /private/native-maps --dir /private/fixture-run
+```
+
+The account file must have mode 0600 and contain `username` and `password`. Pass
+`--create JSON` to supply the optional character-creation object. An omitted `--dir` creates a
+private temporary directory. A supplied directory must be new, or empty with mode 0700. The CLI
+uses mode 0700 for the run and pending directories and 0600 for every file it creates. The
+supervisor starts the sibling executable with `api_port: 0`. It checks the bound `API_PORT`
+against `EQOXIDE_READY`, saves readiness in `ready.json`, and saves the final `EQOXIDE_EXIT`
+record in `exit.json` and keeps client stderr in the private `client.stderr.log`. Launch prints the directory, bound port, session and initial zone epoch.
+The default launch deadline is 180000 ms. `--timeout-ms` overrides it. On timeout, the
+supervisor continues recording the run and the error includes its directory. If startup ends
+with an A6 exit record, launch prints the record with an added `dir` field.
+A password under eight characters is refused locally with exit code 2 and
+`password_too_short`. Pass `--allow-short-password` to launch anyway. The launch
+result includes `"allow_short_password":true` when that flag was supplied. Short
+passwords can redact unrelated machine fields. Scripts using the flag must check
+for `[redacted]` or the fallback markers below before parsing CLI output. Empty
+and whitespace-only passwords exit 2 with `password_blank`, even with the flag.
+
+Use `--dir DIR` on each of the following commands.
+
+| Command | Output |
+| --- | --- |
+| `state` | Current player snapshot |
+| `events --after CURSOR [--wait SECONDS]` | Event page, optionally long-polled |
+| `packets [--after N] [--limit N] [--opcode NAME] [--command ID] [--raw 0\|1]` | Packet trace page |
+| `command KIND [JSON] [--inventory-revision N] [--merchant-revision N]` | Command receipt with the admission event cursor |
+| `command --resume ID` | Receipt for the exact saved command |
+| `wait` | Local `wait_not_available` error with exit code 8 |
+| `stop` | A6 exit record after SIGTERM, or the exit record for a child that already ended |
+| `wait-exit [--timeout-ms N]` | A6 exit record, without sending a signal. Defaults to 45000 ms |
+
+A new command reads the current session and zone epoch and adds a random 64-bit hex suffix to
+the session to make its ID. Pass both revision flags for `buy` and `sell`, and the inventory
+revision flag for `inventory_move`. Use the revisions from the state you used to choose the action.
+The CLI saves the exact PUT body in `pending/ID.json` before sending. If the ID or
+saved body contains a secret, the CLI exits 4 with `credential_in_command` before
+saving or sending the PUT. The same check applies to `--resume`.
+Up to three transport retries reuse the same ID and body, as does `--resume ID`. An API response
+ends the retry. If the PUT cannot return a receipt because of a transport error, the error JSON
+includes `id` and `resume`, an argument array such as `["--resume","ID"]`. Use the same ID after
+an uncertain transaction.
+
+`stop` checks both the recorded PID and its Linux process start time before signaling.
+After SIGTERM it allows up to 10 seconds for the verified child to exit. Once the child exits,
+or if it was already gone, it allows one more second for the supervisor's A6 record. `wait-exit` waits for the file through Linux filesystem notifications and
+never signals the client. Its timeout exits 4 with `timed out waiting for the A6 exit record`.
+The private run directory and all files stay on disk after stop, camp, and every other exit.
+Remove the directory when you no longer need the run.
+
+The CLI replaces the whole string value or object key with `[redacted]` wherever
+the password or API token appears, including in paths, IDs, cursors, and codes. It
+checks raw, JSON-escaped and percent-encoded forms. If that marker contains a
+secret, the CLI uses `[hidden]` or an empty string so the marker itself stays
+safe. The same rule applies to stdout, stderr and the CLI's retained records.
+The username is not treated as a secret, although an exact username in a
+diagnostic is masked. The private `profile.json` holds the login credentials and
+API token by design. The private `client.stderr.log` contains the client's
+unfiltered stderr and can also contain credentials.
+
+If redaction removes metadata the CLI needs to operate, `process.json` uses a
+numeric PID and start-time pair, and the supervisor can write numeric
+`api-port.json` and `exit-code.json` sidecars.
+
+`POST /v2/player/wait` is deferred to central-6ly1.14. In this build, `ctl wait` exits 8 with
+`{"error":"wait_not_available","detail":"POST /v2/player/wait is not in this build. See central-6ly1.14."}`.
+It returns locally before reading a profile or making an HTTP request. `ctl events --wait` remains
+an event long-poll. `wait-exit` still waits for the supervisor's local exit record.
+
+Every public subcommand prints one JSON object. The CLI exits 0 for a successful API response.
+Local usage errors exit 2, a gone process with no applicable
+record exits 3, and API, transport or supervisor errors exit 4. When launch finds an exit
+record before readiness, or stop or wait-exit finds one at any point, the record supplies the client's A6
+code from the [exit status table](#build-and-launch). For example, an observed `session_lost`
+exits 5 and an observed `never_ready` exits 7.
+
+The [Qeynos2 journey](headless-qeynos2-journey.md) shows how to sequence commands and waits.
+
 ## HTTP control
 
 Every route requires `Authorization: Bearer <control_token>`. There are no legacy mutation routes.
@@ -374,8 +461,7 @@ camp/save/relog to reconcile.
 them, but what they did is known later. Their receipt then also owes a **completion**:
 
 - `completion_pending: true` appears on the receipt with its terminal status. When the completion
-  is written it becomes `false`. Only these three operations carry the field; a script, and the
-  later wait endpoint, tell "terminal and running" (`true`) from "terminal and done" (`false`).
+  is written it becomes `false`. Only these three operations carry the field. A script can use it to tell "terminal and running" (`true`) from "terminal and done" (`false`).
 - `completion` is absent until written, then `{"result","at_ms",...}`. It is written exactly once
   and never changes; `status`, `reason` and `evidence` never change either.
 - A `command_completed` event carries `command_id` and the same `completion` object. Its wrapper

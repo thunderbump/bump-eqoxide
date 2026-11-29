@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Build only the CPU executable; no player connection or graphical assets.
+# Build the CPU executable and its local control CLI.
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
 Usage: scripts/build-headless [--online]
 
-Builds eqoxide-headless in pinned Rust and prints HEADLESS_BINARY=<path>; use that path,
-not a guessed one. Default: offline. --online permits Cargo to download missing locked
+Builds eqoxide-headless and eqoxide-headless-ctl in pinned Rust. HEADLESS_BINARY=<path>
+locates the launcher, with eqoxide-headless-ctl alongside it.
+Default: offline. --online permits Cargo to download missing locked
 dependencies.
-EQOXIDE_CHECK_CACHE selects a private build directory: the binary is copied to
-<cache>/bin/eqoxide-headless and target/ is deleted on exit unless EQOXIDE_KEEP_TARGET=1.
+EQOXIDE_CHECK_CACHE selects a private build directory: both binaries are copied to
+<cache>/bin and target/ is deleted on exit unless EQOXIDE_KEEP_TARGET=1.
 The default shared cache (~/.cache/bump-eqoxide/checks) keeps target/ for incremental builds.
 Downloaded crates live in one shared EQOXIDE_CARGO_HOME (default ~/.cache/bump-eqoxide/checks/cargo).
 EOF
@@ -32,7 +33,7 @@ finish() {
   local result=$?
   trap - EXIT INT TERM
   eqoxide_stop_container
-  rm -f -- "$cache_dir/bin/.eqoxide-headless.$$"
+  rm -f -- "$cache_dir/bin/.eqoxide-headless.$$" "$cache_dir/bin/.eqoxide-headless-ctl.$$"
   eqoxide_cleanup "$cache_dir/target" || result=2
   exit "$result"
 }
@@ -51,8 +52,10 @@ binary=$cache_dir/target/debug/eqoxide-headless
 if ((remove_target)); then
   mkdir -p -- "$cache_dir/bin"
   # Copy then rename, so a running copy of the old binary does not block the update.
-  cp -- "$binary" "$cache_dir/bin/.eqoxide-headless.$$"
-  mv -f -- "$cache_dir/bin/.eqoxide-headless.$$" "$cache_dir/bin/eqoxide-headless"
+  for executable in eqoxide-headless eqoxide-headless-ctl; do
+    cp -- "$cache_dir/target/debug/$executable" "$cache_dir/bin/.$executable.$$"
+    mv -f -- "$cache_dir/bin/.$executable.$$" "$cache_dir/bin/$executable"
+  done
   binary=$cache_dir/bin/eqoxide-headless
 fi
 printf 'HEADLESS_BINARY=%s\n' "$binary"
