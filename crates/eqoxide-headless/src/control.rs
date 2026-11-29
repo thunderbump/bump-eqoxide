@@ -372,7 +372,8 @@ struct Journal {
     /// The session is over: nothing is admitted, safety commands included.
     closed: bool,
     revision: u64,
-    state: Value,
+    /// Shared so a reader can take the handle under the lock and copy outside it.
+    state: Arc<Value>,
     entries: HashMap<String, Entry>,
     /// Non-terminal entries. Bounded by `LIVE_LIMIT` for ordinary work, together with `owing`.
     live: HashSet<String>,
@@ -392,7 +393,7 @@ struct Journal {
     priority: VecDeque<String>,
     ordinary: VecDeque<String>,
     sequence: u64,
-    events: VecDeque<(u64, PlayerEvent)>,
+    events: VecDeque<(u64, Arc<PlayerEvent>)>,
 }
 
 /// At most this many receipts may be non-terminal or owe a completion when an ordinary command is
@@ -475,7 +476,7 @@ impl Control {
                     ready: false,
                     dead: false,
                     revision: 0,
-                    state: json!({"phase":"starting","transactions_blocked_until_relog":false,"transactions_blocked_by":null}),
+                    state: Arc::new(json!({"phase":"starting","transactions_blocked_until_relog":false,"transactions_blocked_by":null})),
                     entries: HashMap::new(),
                     live: HashSet::new(),
                     owing: HashSet::new(),
@@ -537,8 +538,13 @@ impl Control {
             journal = self.fence(journal, "zone_epoch_changed", |op| !op.spans_fences());
             journal.zone_epoch = zone_epoch;
         }
-        journal.state = state;
+        // Swap under the lock; the previous state is freed after both locks are released, so the
+        // host never pays for freeing a large state while holding the journal.
+        let previous = std::mem::replace(&mut journal.state, Arc::new(state));
         journal.revision += 1;
+        drop(journal);
+        drop(_mutation);
+        drop(previous);
         Ok(())
     }
 
@@ -642,21 +648,25 @@ impl Control {
     }
 
     pub fn state(&self) -> Value {
-        let journal = self.shared.journal.lock().unwrap();
-        let mut state = journal.state.clone();
+        // Take the handle and the scalars under the lock; copy the state outside it.
+        let (handle, zone_epoch, revision, sequence, blocked) = {
+            let journal = self.shared.journal.lock().unwrap();
+            let blocked = journal.inventory_uncertainty.as_ref()
+                .filter(|block| block.claim.inventory_send() == InventorySend::Accepted)
+                .map(|block| json!({"command":block.command,"reason":block.reason}));
+            (journal.state.clone(), journal.zone_epoch, journal.revision, journal.sequence, blocked)
+        };
+        let mut state = (*handle).clone();
+        drop(handle);
         let object = state.as_object_mut().unwrap();
         object.insert("session".into(), json!(self.shared.session));
-        object.insert("zone_epoch".into(), json!(journal.zone_epoch));
-        object.insert("revision".into(), json!(journal.revision));
-        object.insert("event_cursor".into(), json!(self.cursor(journal.sequence)));
+        object.insert("zone_epoch".into(), json!(zone_epoch));
+        object.insert("revision".into(), json!(revision));
+        object.insert("event_cursor".into(), json!(self.cursor(sequence)));
         // The clock at read time, so no `*_at_ms` in a receipt or event can be newer than it.
         object.insert("clock_ms".into(), json!(self.now_ms()));
-        let blocked = journal.inventory_uncertainty.as_ref()
-            .filter(|block| block.claim.inventory_send() == InventorySend::Accepted);
         object.insert("transactions_blocked_until_relog".into(), json!(blocked.is_some()));
-        object.insert("transactions_blocked_by".into(), json!(blocked.map(|block| {
-            json!({"command":block.command,"reason":block.reason})
-        })));
+        object.insert("transactions_blocked_by".into(), json!(blocked));
         state
     }
 
@@ -1011,11 +1021,11 @@ impl Control {
         let at_ms = self.now_ms();
         journal.events.push_back((
             journal.sequence,
-            PlayerEvent {
+            Arc::new(PlayerEvent {
                 cursor: cursor.clone(),
                 at_ms,
                 event,
-            },
+            }),
         ));
         while journal.events.len() > self.shared.event_capacity {
             journal.events.pop_front();
@@ -1316,22 +1326,27 @@ impl Control {
     }
 
     fn event_batch(&self, after: u64) -> Result<EventBatch, ApiError> {
-        let journal = self.shared.journal.lock().unwrap();
-        if after > journal.sequence {
-            return Err(ApiError(StatusCode::BAD_REQUEST, "future_event_cursor".into(), None));
-        }
-        let gap = journal
-            .events
-            .front()
-            .is_some_and(|(first, _)| after < first.saturating_sub(1));
-        Ok(EventBatch {
-            events: journal
+        // Take event handles under the lock; copy the events outside it.
+        let (handles, sequence, gap) = {
+            let journal = self.shared.journal.lock().unwrap();
+            if after > journal.sequence {
+                return Err(ApiError(StatusCode::BAD_REQUEST, "future_event_cursor".into(), None));
+            }
+            let gap = journal
+                .events
+                .front()
+                .is_some_and(|(first, _)| after < first.saturating_sub(1));
+            let handles: Vec<Arc<PlayerEvent>> = journal
                 .events
                 .iter()
                 .filter(|(seq, _)| *seq > after)
                 .map(|(_, e)| e.clone())
-                .collect(),
-            cursor: self.cursor(journal.sequence),
+                .collect();
+            (handles, journal.sequence, gap)
+        };
+        Ok(EventBatch {
+            events: handles.iter().map(|e| (**e).clone()).collect(),
+            cursor: self.cursor(sequence),
             gap,
         })
     }
