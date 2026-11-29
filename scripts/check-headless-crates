@@ -9,7 +9,9 @@ Usage: scripts/check-headless-crates [--online]
 Runs protocol, networking, HTTP and geometry unit/doc tests in pinned Rust.
 Default: offline. --online permits Cargo to download missing locked dependencies.
 Requires Docker and the pinned image below, already present locally.
-EQOXIDE_CHECK_CACHE selects the writable cache, target and private run-log directory.
+EQOXIDE_CHECK_CACHE selects a private target and run-log directory; its target/ is
+deleted on exit unless EQOXIDE_KEEP_TARGET=1. The default shared cache keeps target/.
+Downloaded crates live in one shared EQOXIDE_CARGO_HOME (default ~/.cache/bump-eqoxide/cargo-home).
 This command does not launch a game server or graphical/headless client application.
 EOF
 }
@@ -33,13 +35,7 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
 fi
 
 umask 077
-cache_dir=${EQOXIDE_CHECK_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/bump-eqoxide/checks}
-mkdir -p -- "$cache_dir"
-cache_dir=$(cd -- "$cache_dir" && pwd -P)
-if [[ "$cache_dir" == / || "$cache_dir" == "$HOME" || "$cache_dir" == "$repo_dir" ]]; then
-  echo 'Use a dedicated build-cache directory.' >&2
-  exit 2
-fi
+source "$repo_dir/scripts/cache-dirs.sh"
 mkdir -p -- "$cache_dir/tmp" "$cache_dir/runs"
 run_dir=$(mktemp -d "$cache_dir/runs/checks-XXXXXXXX")
 container_name="bump-eqoxide-check-$(id -u)-$$"
@@ -57,6 +53,10 @@ finish() {
       fi
     fi
   fi
+  # Private caches keep only their run logs; build output is several GB per run.
+  if ((remove_target)); then
+    rm -rf -- "$cache_dir/target" "$cache_dir/tmp"
+  fi
   printf 'CHECK_SCOPE=headless-crate-tests\nCHECK_EXIT=%s\nCHECK_LOG=%s\n' "$result" "$run_dir/output.log"
   exit "$result"
 }
@@ -73,8 +73,9 @@ timeout --signal=TERM --kill-after=30s 900s \
   --pids-limit 256 --cap-drop ALL --security-opt no-new-privileges --read-only \
   --tmpfs /tmp:rw,nosuid,nodev,exec,size=512m \
   --mount "type=bind,src=$repo_dir,dst=/source,readonly" \
-  --mount "type=bind,src=$cache_dir,dst=/work" --workdir /source \
-  -e TMPDIR=/work/tmp -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target \
+  --mount "type=bind,src=$cache_dir,dst=/work" --mount "type=bind,src=$cargo_home,dst=/cargo" \
+  --workdir /source \
+  -e TMPDIR=/work/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/work/target \
   -e CARGO_BUILD_JOBS=2 -e CARGO_BUILD_RUSTC_WRAPPER= -e RUSTFLAGS= -e CARGO_ENCODED_RUSTFLAGS= \
   "$image" cargo test "${cargo_options[@]}" \
   -p eqoxide-protocol -p eqoxide-net -p eqoxide-http -p eqoxide-zone-geometry -p eqoxide-physics -p eqoxide-headless \
