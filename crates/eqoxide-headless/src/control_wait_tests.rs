@@ -812,6 +812,42 @@ fn twenty_eight_large_receipts_are_handles_under_the_lock() {
 }
 
 #[test]
+fn the_host_never_copies_a_held_receipt_under_the_journal_lock() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let control = control(64);
+    let rows: Vec<_> = (0..4096).map(|i| json!({"x":i,"y":i+1,"z":i+2})).collect();
+    let big = json!({"kind":"fixture","rows":rows});
+    // An outcome replaces the evidence: a held receipt is rebuilt without copying the old one.
+    admit(&control, "c");
+    control.publish_outcome_with_detail("c", CommandStatus::Sent, None, None, Some(big.clone())).unwrap();
+    let held = control.shared.journal.lock().unwrap().entries.get("c").unwrap().receipt.clone();
+    let before = control.shared.receipts_rebuilt_without_evidence.load(Relaxed);
+    control.publish_outcome("c", CommandStatus::Confirmed, None, Some(big.clone())).unwrap();
+    assert_eq!(control.shared.receipts_rebuilt_without_evidence.load(Relaxed) - before, 1);
+    assert_eq!((held.status, held.evidence.as_ref()), (CommandStatus::Sent, Some(&big)));
+    let now = control.command("c").unwrap();
+    assert_eq!((now.status, now.evidence.as_ref(), now.accepted_at_ms), (CommandStatus::Confirmed, Some(&big), held.accepted_at_ms));
+    drop(held);
+    // A completion keeps the evidence: a held receipt is copied outside the journal lock.
+    admit(&control, "walk");
+    control.publish_outcome_owing("walk", CommandStatus::AppliedLocal, Some(big.clone())).unwrap();
+    let held = control.shared.journal.lock().unwrap().entries.get("walk").unwrap().receipt.clone();
+    let before = control.shared.receipt_copies_outside_lock.load(Relaxed);
+    control.complete("walk", json!({"result":"arrived"})).unwrap();
+    assert_eq!(control.shared.receipt_copies_outside_lock.load(Relaxed) - before, 1);
+    assert!(held.completion.is_none());
+    let now = control.command("walk").unwrap();
+    assert_eq!((now.completion.unwrap()["result"].clone(), now.evidence), (json!("arrived"), Some(big)));
+    // With no reply holding them, both change in place.
+    let (rebuilt, copied) = (control.shared.receipts_rebuilt_without_evidence.load(Relaxed), control.shared.receipt_copies_outside_lock.load(Relaxed));
+    admit(&control, "d");
+    control.publish_outcome_owing("d", CommandStatus::AppliedLocal, Some(json!({"kind":"fixture"}))).unwrap();
+    control.complete("d", json!({"result":"arrived"})).unwrap();
+    assert_eq!(control.shared.receipts_rebuilt_without_evidence.load(Relaxed), rebuilt);
+    assert_eq!(control.shared.receipt_copies_outside_lock.load(Relaxed), copied);
+}
+
+#[test]
 fn a_take_at_the_deadline_nanosecond_does_not_time_out() {
     let control = control(64);
     let now = control.now_ns();

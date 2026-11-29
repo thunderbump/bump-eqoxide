@@ -301,6 +301,26 @@ pub struct CommandReceipt {
     pub completion: Option<Value>,
 }
 
+impl CommandReceipt {
+    /// Every field but the evidence, for a rewrite that replaces the evidence: a receipt that a
+    /// wait's reply still holds is rebuilt without copying the old evidence.
+    fn without_evidence(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            status: self.status,
+            terminal: self.terminal,
+            reason: self.reason.clone(),
+            detail: self.detail.clone(),
+            evidence: None,
+            accepted_at_ms: self.accepted_at_ms,
+            updated_at_ms: self.updated_at_ms,
+            admitted: self.admitted,
+            completion_pending: self.completion_pending,
+            completion: self.completion.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AdmittedCommand {
     pub id: String,
@@ -435,6 +455,11 @@ struct Shared {
     /// event long-poll is not woken by state (central-6ly1.1).
     state_changed: watch::Sender<u64>,
     wait: control_wait::WaitHub,
+    /// Receipt rewrites that a held reply made take the slow path, for tests.
+    #[cfg(test)]
+    receipt_copies_outside_lock: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    receipts_rebuilt_without_evidence: std::sync::atomic::AtomicU64,
 }
 
 /// Clones share one journal and one action queue. A command ID is never reusable in a session:
@@ -495,6 +520,10 @@ impl Control {
                 changed,
                 state_changed,
                 wait: control_wait::WaitHub::new(),
+                #[cfg(test)]
+                receipt_copies_outside_lock: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
+                receipts_rebuilt_without_evidence: std::sync::atomic::AtomicU64::new(0),
                 mutation: Mutex::new(()),
                 journal: Mutex::new(Journal {
                     zone_epoch: 0,
@@ -840,9 +869,26 @@ impl Control {
         }
         fields.insert("at_ms".into(), json!(now_ms));
         let completion = Value::Object(fields);
-        let receipt = Arc::make_mut(&mut entry.receipt);
-        receipt.completion = Some(completion.clone());
-        receipt.completion_pending = Some(false);
+        if Arc::get_mut(&mut entry.receipt).is_some() {
+            let receipt = Arc::make_mut(&mut entry.receipt);
+            receipt.completion = Some(completion.clone());
+            receipt.completion_pending = Some(false);
+        } else {
+            // A wait's reply still holds this receipt. Copy it with its evidence outside the
+            // journal lock and swap the new one in: readers never wait for the copy. Every
+            // receipt writer holds the mutation lock, so nothing changes it meanwhile.
+            let held = entry.receipt.clone();
+            drop(journal);
+            let mut receipt = (*held).clone();
+            drop(held);
+            receipt.completion = Some(completion.clone());
+            receipt.completion_pending = Some(false);
+            #[cfg(test)]
+            self.shared.receipt_copies_outside_lock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            journal = self.journal();
+            journal.entries.get_mut(id).ok_or("unknown command id")?.receipt = Arc::new(receipt);
+        }
+        let entry = journal.entries.get_mut(id).ok_or("unknown command id")?;
         entry.completed_ns = self.now_ns();
         if journal.owing.remove(id) {
             journal.retained.push_back(id.to_owned());
@@ -913,6 +959,13 @@ impl Control {
         };
         if !allowed {
             return Err("invalid command status transition".into());
+        }
+        if Arc::get_mut(&mut entry.receipt).is_none() {
+            // A wait's reply still holds this receipt: rebuild it without copying the evidence,
+            // which is replaced here anyway.
+            entry.receipt = Arc::new(entry.receipt.without_evidence());
+            #[cfg(test)]
+            self.shared.receipts_rebuilt_without_evidence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let receipt = Arc::make_mut(&mut entry.receipt);
         receipt.status = status;
