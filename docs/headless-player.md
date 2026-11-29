@@ -111,8 +111,10 @@ A command ID is never reusable in a session, including an ID refused at admissio
 - A 503 consumes no identity, so the same ID can be retried.
 - A refusal at admission returns 409 with the receipt and `"admitted": false`.
 - A body sent without `Content-Type: application/json` is 415 and consumes nothing.
-- A server's refusal of merchant open, buy, or loot has reason `server_refused`, with
-  the server's text in `detail`.
+- A server's refusal of merchant open, buy, loot or move has reason `server_refused`. For
+  `merchant_open` and `loot`, `detail` is client-written wording for the server's refusal code; no
+  server reply carries text. A buy refused by an empty `OP_ShopEndConfirm`, and a move refused by a
+  resync, have no `detail`.
 - An awaited command's receipt can be visible shortly before state shows the inventory or merchant
   revision it changed: the network owner resolves the request before it publishes the new state.
   Applying the outcome forces a state publication. Before the next transaction, wait until state
@@ -165,7 +167,7 @@ caller silence. A new `attack` while attack is on renews the lease: it sends not
 
 The evidence window ends, checked after every inbound packet, if the target changes or the bound spawn ID no longer names the spawn it named when the on was sent (it was deleted, died, or the ID was reused). A held swing goes with it. A legacy (v1 or UI) on sent while the attack still waits for its swing also ends the window, since the server may have acted on that on instead. The attack then ends `unknown` / `no_server_evidence_within_window`. Attack itself stays on until its lease or an off ends it: the window ends, not the attack.
 
-If attack ends first (lease expiry, sit, a halt, zone change), the attack ends `unknown` with `no_server_evidence_within_window`. An explicit `attack_off` before any swing ends it `unknown` / `superseded_by_safety_command`. A renewal is never confirmed, and `target` stays `sent` → `unknown` (`OP_TargetMouse` gets no reply): the confirming swing is the evidence that the target took.
+If attack ends first by lease expiry or sit, the attack ends `unknown` with `no_server_evidence_within_window`. A zone change ends it `unknown` with `no_server_evidence_within_window`, or with `zone_epoch_changed` when the host's zone fence settles the still-live attack first. A readiness drop or death ends it `unknown` / `not_ready` or `dead`: every halt runs after the host has fenced the still-live attack in the same frame. An explicit `attack_off` before any swing ends it `unknown` / `superseded_by_safety_command`. A renewal is never confirmed, and `target` stays `sent` → `unknown` (`OP_TargetMouse` gets no reply): the confirming swing is the evidence that the target took.
 
 **Camp with attack on** sends `OP_Camp`, the sitting `OP_SpawnAppearance`, then one `OP_AutoAttack 0`. For an ordinary player, native's camp handler only starts the 29 s camp timer (eqemu:zone/client_packet.cpp@cd66dd0a6:4294), and neither it nor the sit clears `auto_attack`; only `OP_AutoAttack`, `OP_AutoFire` and a new `Client` do. For that player the order changes nothing on the server: attack stops a few milliseconds after the camp starts instead of before. Two cases differ, and neither applies to a test character today. A GM is disconnected at once, unless the GM fast-camp rule is on (4280–4290), so the off arrives after the session ended. An RoF2 player engaged with a parcel merchant is stood up and the camp refused (4272–4276); the off still goes out. There is no capture of the stock client's order for comparison, so the order is kept until one shows off before camp. Movement uses the shared 35 units/sec
 intent and real collision; a local result does not prove the server accepted the resulting position.
@@ -308,7 +310,7 @@ packets still update the inventory. Those packets cannot settle the later receip
 prior move could have caused them. Bag-content moves share the resync slot of their
 parent bag, including the cursor. This applies to v2 moves and moves from the UI or v1.
 `eqemu:common/inventory_profile.cpp@cd66dd0a6:1061-1083`,
-`eqemu:zone/inventory.cpp@cd66dd0a6:2238-2310`.
+`eqemu:zone/inventory.cpp@cd66dd0a6:2238-2331`.
 
 #### Which unknown outcomes require relog
 
@@ -331,7 +333,7 @@ A pre-claim `refused` / `not_ready` never sets the flag.
 | `buy` | `zone_epoch_changed` | Depends on fence timing | If sent | No |
 | `buy` | `not_ready` | Depends on fence timing | If sent | No for a stall, shutdown or disconnect. |
 | `sell` | `attribution_ambiguous` | Yes | Yes | Yes, competing UI or v1 sell |
-| `sell` | `tracking_lost` | Yes, empty shop end | Yes | Yes, see parcel-prune exception below |
+| `sell` | `tracking_lost` | Yes, a shop end of any payload | Yes | Yes, see parcel-prune exception below |
 | `sell` | `no_server_evidence_within_window` | Yes | Yes | No |
 | `sell` | `dead` | Depends on fence timing | If sent | No |
 | `sell` | `zone_epoch_changed` | Depends on fence timing. A network epoch reap follows a send. | If sent | No |
@@ -353,6 +355,145 @@ removes cash from the corpse, then saves
 even though the client sends only its cleanup close and sends no item takes.
 A blocking outcome retains its block for the session. Late echoes cannot clear it. Use normal
 camp/save/relog to reconcile.
+
+### Terminal outcomes by operation
+
+A dash in the reason or evidence column means the field is absent. **Owned rows** are
+packet-trace row numbers attributed to this ID when the receipt settled. They appear as
+`evidence.packets`. Rows marked `transport_accepted` omit `evidence` if no packet was owned.
+An outbound row proves transport acceptance. Read [Packet trace](#packet-trace) for
+ACKs and later packets. **If sent** means the inventory-changing request entered the resend
+window. See [Which unknown outcomes require relog](#which-unknown-outcomes-require-relog) and
+[Known windows](#known-windows) for the exceptions.
+
+| Operation | Terminal status / reason | Evidence or trigger | `evidence.kind` / `evidence.packets` | Sets relog block? | Source |
+| --- | --- | --- | --- | --- | --- |
+| `move_for` | `applied_local` / — | Controller intent installed | `controller_intent` / absent | No | [Dispatch][outcome-dispatch] |
+| `move_for` | `refused` / `stand_before_moving` | Sitting or no controller body | — | No | [Dispatch][outcome-dispatch] |
+| `stop` | `applied_local` / — | Movement intent cleared | `controller_stopped` / absent | No | [Dispatch][outcome-dispatch] |
+| `target` | `refused` / `entity_not_received` | Missing spawn at dispatch or drain | — | No | [Entity check][outcome-entity], [target drain][outcome-target] |
+| `target` | `refused` / `entity_dead` | Dead spawn at dispatch | — | No | [Entity check][outcome-entity] |
+| `target` | `refused` / `entity_out_of_range` | Beyond 500 units | — | No | [Dispatch][outcome-dispatch] |
+| `target` | `unknown` / `no_server_receipt_in_protocol` | No target receipt. Consider and later swings do not settle it. | `transport_accepted` / outbound `OP_TargetMouse`, `OP_Consider` | No | `eqemu:zone/client_packet.cpp@cd66dd0a6:15125` |
+| `attack` | `applied_local` / — | Lease renewed | `lease_extended` / absent | No | [Dispatch][outcome-dispatch] |
+| `attack` | `confirmed` / — | First attributable `OP_Damage` swing after on ACK and evidence hold | `attributed_swing` / outbound `OP_AutoAttack 1` + inbound swing | No | `eqemu:zone/attack.cpp@cd66dd0a6:4531` |
+| `attack` | `refused` / `no_live_npc_target_in_range` | Start needs a live NPC target within 30 units | — | No | [Dispatch][outcome-dispatch] |
+| `attack` | `unknown` / `no_server_evidence_within_window` | Attack or bound-target evidence window ends without an attributable swing | `transport_accepted` / owned rows, normally outbound on | No | [Attack tracker][outcome-attack] |
+| `attack_off` | `applied_local` / — | Reliable off accepted for send | `attack_off_sent` / outbound `OP_AutoAttack 0` | No | [Off settlement][outcome-off] |
+| `attack_off` | `refused` / `stale_zone_epoch_before_dispatch` | Old zone ended before off sent | `attack_off_not_sent` / `[]` | No | [Off settlement][outcome-off] |
+| `attack_off` | `refused` / `not_ready` | Session ended before queued off sent | `attack_off_not_sent` / `[]` | No | [Off settlement][outcome-off] |
+| `sit` | `unknown` / `no_server_receipt_in_protocol` | No correlated pose receipt | `transport_accepted` / outbound `OP_SpawnAppearance`, plus owned `OP_AutoAttack 0` if sent | No | `eqemu:zone/client_packet.cpp@cd66dd0a6:14771` |
+| `stand` | `unknown` / `no_server_receipt_in_protocol` | No correlated pose receipt | `transport_accepted` / outbound `OP_SpawnAppearance` | No | `eqemu:zone/client_packet.cpp@cd66dd0a6:14771` |
+| `say` (ordinary) | `unknown` / `no_server_receipt_in_protocol` | No correlated chat receipt | `transport_accepted` / outbound `OP_ChannelMessage` | No | `eqemu:zone/client_packet.cpp@cd66dd0a6:4559` |
+| `tell` | `unknown` / `no_server_receipt_in_protocol` | No correlated chat receipt | `transport_accepted` / outbound `OP_ChannelMessage` | No | `eqemu:zone/client_packet.cpp@cd66dd0a6:4559` |
+| `say "/camp"` | `applied_local` / — | Cancels a queued or running camp | `camp_cancelled` / `[]` if queued, outbound standing `OP_SpawnAppearance` if running | No | [Camp toggle][outcome-camp-toggle], [camp drain][outcome-camp] |
+| `camp` | `unknown` / `cancelled` | Running camp cancelled by toggle | `transport_accepted` / original camp's owned rows | No | [Camp tracker][outcome-camp-tracker] |
+| `say "/camp"` (start) | `unknown` / `cancelled` | Running camp cancelled by toggle | `transport_accepted` / original camp's owned rows | No | [Camp tracker][outcome-camp-tracker] |
+| `camp` | `refused` / `cancelled` | Toggle cancels queued start | — | No | [Camp toggle][outcome-camp-toggle] |
+| `camp` | `unknown` / `tracking_lost` | Camp timer already running | — | No | [Camp drain][outcome-camp] |
+| `camp` | `unknown` / `not_ready` | Session ends after claim. Use the EXIT line for camp completion. | `transport_accepted` / owned `OP_Camp`, sit, off if attributed, and `OP_Logout` if sent | No | [Session teardown][outcome-end], `eqemu:zone/client_packet.cpp@cd66dd0a6:10265-10275` |
+| `say "/camp"` (start) | `unknown` / `not_ready` | Session ends after claim. Use the EXIT line for camp completion. | `transport_accepted` / owned `OP_Camp`, sit, and `OP_Logout` if sent | No | [Session teardown][outcome-end], `eqemu:zone/client_packet.cpp@cd66dd0a6:10265-10275` |
+| `loot` | `refused` / `entity_not_received` | Corpse missing | — | No | [Dispatch][outcome-dispatch] |
+| `loot` | `refused` / `entity_not_lootable` | Alive or player corpse | — | No | [Dispatch][outcome-dispatch] |
+| `loot` | `refused` / `entity_out_of_range` | Beyond 20 units | — | No | [Dispatch][outcome-dispatch] |
+| `loot` | `confirmed` / — | Attributable successful `OP_MoneyOnCorpse` | `server_action_receipt` (`action: loot`, `detail: corpse_opened`) / open + reply | No | `eqemu:zone/corpse.cpp@cd66dd0a6:1276-1305` |
+| `loot` | `refused` / `server_refused` | Attributable refusal `OP_MoneyOnCorpse` | `transport_accepted` / open + reply | No | `eqemu:zone/corpse.cpp@cd66dd0a6:57-66` |
+| `loot` | `unknown` / `attribution_ambiguous` | Prior open and defensive close both timed out, with open still unanswered. Window lasts until zone-in, no deadline. | `transport_accepted` / open and cleanup close if already sent, excludes reply | Yes | [Loot reply][outcome-loot-reply], [loot drain][outcome-loot-drain] |
+| `loot` | `unknown` / `no_server_evidence_within_window` | Open or command evidence deadline elapsed | `transport_accepted` / owned rows, including defensive close if already sent | If sent | [Loot drain][outcome-loot-drain], [tracker][outcome-expire] |
+| `merchant_open` | `refused` / `entity_not_received` | Missing spawn | — | No | [Entity check][outcome-entity] |
+| `merchant_open` | `refused` / `entity_dead` | Dead spawn | — | No | [Entity check][outcome-entity] |
+| `merchant_open` | `refused` / `entity_out_of_range` | Beyond 30 units | — | No | [Dispatch][outcome-dispatch] |
+| `merchant_open` | `confirmed` / — | Attributable same-NPC `OP_ShopRequest`, command 1 | `server_merchant_open` / request + echo | No | `eqemu:zone/client_packet.cpp@cd66dd0a6:14667-14698` |
+| `merchant_open` | `refused` / `server_refused` | Attributable same-NPC `OP_ShopRequest`, command other than 1 | `transport_accepted` / request + reply | No | `eqemu:zone/client_packet.cpp@cd66dd0a6:14638-14690` |
+| `merchant_open` | `refused` / `busy_merchant` | Awaited open already parked | — | No | [Merchant drain][outcome-shop] |
+| `merchant_open` | `unknown` / `attribution_ambiguous` | Same-NPC `OP_ShopRequest` also fits unanswered request | `transport_accepted` / outbound request only | No | [Open correlation][outcome-open] |
+| `merchant_open` | `unknown` / `no_server_evidence_within_window` | No attributable reply by deadline | `transport_accepted` / outbound request if sent | No | [Awaited outcome][outcome-await] |
+| `merchant_open` | `unknown` / `tracking_lost` | Reply tracker reaped on zone change or response channel closed | `transport_accepted` / outbound request if sent | No | [Awaited outcome][outcome-await] |
+| `merchant_close` | `unknown` / `no_server_receipt_in_protocol` | No correlated close receipt. Native may reopen. | `transport_accepted` / outbound `OP_ShopRequest` command 0 | No | `eqemu:zone/client_packet.cpp@cd66dd0a6:14589-14708` |
+| `buy` | `refused` / `inventory_revision_required_or_stale` | Missing inventory or revision mismatch | — | No | [Dispatch][outcome-dispatch] |
+| `sell` | `refused` / `inventory_revision_required_or_stale` | Missing inventory or revision mismatch | — | No | [Dispatch][outcome-dispatch] |
+| `inventory_move` | `refused` / `inventory_revision_required_or_stale` | Missing inventory or revision mismatch | — | No | [Dispatch][outcome-dispatch] |
+| `buy` | `refused` / `merchant_revision_required_or_stale` | Missing or stale merchant revision | — | No | [Dispatch][outcome-dispatch] |
+| `sell` | `refused` / `merchant_revision_required_or_stale` | Missing or stale merchant revision | — | No | [Dispatch][outcome-dispatch] |
+| `buy` | `refused` / `merchant_closed` | No open merchant | — | No | [Dispatch][outcome-dispatch] |
+| `sell` | `refused` / `merchant_closed` | No open merchant | — | No | [Dispatch][outcome-dispatch] |
+| `buy` | `refused` / `catalog_slot_not_received` | Catalog slot absent | — | No | [Dispatch][outcome-dispatch] |
+| `buy` | `refused` / `busy_inventory` | Awaited buy already parked | — | No | [Merchant drain][outcome-shop] |
+| `buy` | `confirmed` / — | Attributable same-NPC/slot `OP_ShopPlayerBuy` echo | `server_buy_receipt` / prepare + buy + echo | No | `eqemu:zone/client_packet.cpp@cd66dd0a6:14261-14369` |
+| `buy` | `refused` / `server_refused` | Empty `OP_ShopEndConfirm` under the regular-merchant refusal rule | `transport_accepted` / prepare + buy, excludes shop end | No | `eqemu:zone/client_packet.cpp@cd66dd0a6:14144-14256` |
+| `buy` | `unknown` / `attribution_ambiguous` | Echo or shop end ambiguous outside the Parcel exceptions | `transport_accepted` / prepare + buy, excludes reply | Yes | [Buy correlation][outcome-buy] |
+| `buy` (Parcel shop end) | `unknown` / `attribution_ambiguous` | Empty shop end during possible Parcel engagement, without legacy buy, legacy-buy overflow, or own shop end | `transport_accepted` / prepare + buy, excludes shop end | No | [Buy correlation][outcome-buy] |
+| `buy` (Parcel retry) | `unknown` / `attribution_ambiguous` | Echo shared only with a kept Parcel-exception key. Current engagement irrelevant. No legacy buy outstanding or overflow. | `transport_accepted` / prepare + buy, excludes echo | No | [Buy correlation][outcome-buy] |
+| `buy` | `unknown` / `no_server_evidence_within_window` | No attributable reply by deadline | `transport_accepted` / prepare + buy if sent | If sent | [Awaited outcome][outcome-await] |
+| `buy` | `unknown` / `tracking_lost` | Reply tracker reaped or response channel closed | `transport_accepted` / prepare + buy if sent | If sent | [Awaited outcome][outcome-await] |
+| `sell` | `refused` / `item_not_in_slot` | Source slot absent at dispatch (no recheck at drain) | — | No | [Dispatch][outcome-dispatch] |
+| `inventory_move` | `refused` / `item_not_in_slot` | Source slot absent, including move recheck at drain | — | No | [Dispatch][outcome-dispatch], [move drain][outcome-move] |
+| `sell` | `refused` / `quantity_exceeds_stack` | Quantity exceeds received stack | — | No | [Dispatch][outcome-dispatch] |
+| `sell` | `confirmed` / — | Attributable same-NPC/slot `OP_ShopPlayerSell` success echo | `server_action_receipt` (`action: sell`, `detail: merchant_sold`) / prepare + sell + echo | No | `eqemu:zone/client_packet.cpp@cd66dd0a6:14556-14579` |
+| `sell` | `refused` / `sell_vetoed` | Attributable sell echo, slot −1, quantity and price zero | `transport_accepted` / prepare + sell + veto echo | No | `eqemu:zone/client_packet.cpp@cd66dd0a6:14419-14426` |
+| `sell` | `unknown` / `attribution_ambiguous` | Echo shared with another sell, or shop end with unanswered sells or overflow | `transport_accepted` / prepare + sell, excludes reply | Yes | [Sell correlation][outcome-sell] |
+| `sell` | `unknown` / `tracking_lost` | Shop end of any payload with no unanswered sell or sell overflow | `transport_accepted` / prepare + sell, excludes shop end | Yes | [Shop end][outcome-shop-end], `eqemu:zone/worldserver.cpp@cd66dd0a6:3680-3694` |
+| `sell` | `unknown` / `no_server_evidence_within_window` | No attributable reply by deadline | `transport_accepted` / prepare + sell | Yes | [Sell expiry][outcome-sell-expire] |
+| `inventory_move` | `unknown` / `no_server_receipt_in_protocol` | Move applied locally, no attributable resync before settlement | `transport_accepted` / outbound `OP_MoveItem` | No | [Move drain][outcome-move] |
+| `inventory_move` | `refused` / `server_refused` | Attributable resync of all expected slots | `transport_accepted` / move + per-slot `OP_ItemPacket` token and restore (`OP_ItemPacket` or `OP_DeleteItem`) | No | `eqemu:zone/inventory.cpp@cd66dd0a6:2238-2331` |
+
+A few outcomes are shared across operations after admission. Fences use the first terminal
+outcome that wins. Pending work may have no outbound packet yet, even after claim.
+
+| Operations affected | Terminal status / reason | Evidence or trigger | `evidence.kind` / `evidence.packets` | Sets relog block? | Source |
+| --- | --- | --- | --- | --- | --- |
+| Eligible queued commands | `refused` / `dispatch_timeout`, `network_mailbox_busy`, or `stale_zone_epoch_before_dispatch` | Claim misses deadline, mailbox stays busy, or claim sees wrong epoch | —, or `attack_off_not_sent` / `[]` on off refusal | No | [Claim polling][outcome-poll], [dispatch][outcome-dispatch] |
+| Eligible unclaimed commands | `refused` / `not_ready`, `dead`, or `zone_epoch_changed` | Readiness, death, or epoch fence wins before claim. An `attack_off` is refused here only `not_ready`; a zone fence makes it `stale_zone_epoch_before_dispatch`, and death does not fence it | —, or `attack_off_not_sent` / `[]` on off refusal | No | [Fences][outcome-fence] |
+| Eligible claimed commands | `unknown` / `not_ready`, `dead`, or `zone_epoch_changed` | Readiness, death, or epoch fence wins after claim | `transport_accepted` / owned rows so far | Buy, sell, loot if sent | [Fences][outcome-fence], [retirement][outcome-retire] |
+| Ordinary unclaimed commands | `refused` / `lifecycle_pending` | Lifecycle starts | — | No | [Fences][outcome-fence] |
+| Queued `move_for`, `attack`, or replaced camp request | `refused` / `superseded_by_safety_command` | Stop, off, or mailbox replacement wins before claim | — | No | [Admission][outcome-admission], [camp toggle][outcome-camp-toggle] |
+| Claimed `move_for` or `attack` | `unknown` / `superseded_by_safety_command` | Priority stop or off wins before settlement | `transport_accepted` / owned rows so far | No | [Admission][outcome-admission] |
+| Tracker-backed network commands | `unknown` / `tracking_lost` | Unclassified local tracker refusal | `transport_accepted` / owned rows if any | Buy, sell, loot if sent | [Tracker translation][outcome-tracker] |
+
+#### Admission refusals
+
+These return HTTP 409 and a terminal `refused` receipt with `admitted: false`.
+No packet is sent and no relog block is set. Evidence is absent, except for
+`attack_off_not_sent` with `packets: []` on an `attack_off` refusal.
+HTTP errors without a new receipt are listed under [HTTP control](#http-control).
+
+| Reason | Condition |
+| --- | --- |
+| `stale_session` | Session ID differs |
+| `stale_zone_epoch` | Zone epoch differs |
+| `invalid_operation` | Accepted JSON shape, invalid operation fields |
+| `not_ready` | Admission closed, or unready for a non-priority command |
+| `dead` | Dead, except stop, attack-off, and camp start or toggle |
+| `busy_merchant` | Merchant class has a live command |
+| `busy_inventory` | Inventory class is live, loot still owns its execution, or relog block is set |
+| `busy_same_kind` | Outstanding target, ordinary say, or tell of the same kind |
+| `lifecycle_pending` | Lifecycle live, except stop, attack-off, and the camp toggle |
+
+[outcome-dispatch]: ../crates/eqoxide-headless/src/runtime.rs#L486
+[outcome-entity]: ../crates/eqoxide-headless/src/runtime.rs#L939
+[outcome-target]: ../crates/eqoxide-net/src/action_loop.rs#L2375
+[outcome-attack]: ../crates/eqoxide-command/src/combat.rs#L359
+[outcome-off]: ../crates/eqoxide-headless/src/runtime.rs#L195
+[outcome-camp-toggle]: ../crates/eqoxide-command/src/lifecycle.rs#L21
+[outcome-camp]: ../crates/eqoxide-net/src/gameplay.rs#L258
+[outcome-camp-tracker]: ../crates/eqoxide-command/src/actions.rs#L286
+[outcome-end]: ../crates/eqoxide-headless/src/runtime.rs#L182
+[outcome-loot-reply]: ../crates/eqoxide-net/src/packet_handler.rs#L3310
+[outcome-loot-drain]: ../crates/eqoxide-net/src/gameplay.rs#L356
+[outcome-expire]: ../crates/eqoxide-command/src/actions.rs#L313
+[outcome-shop]: ../crates/eqoxide-net/src/action_loop.rs#L2870
+[outcome-open]: ../crates/eqoxide-net/src/action_loop.rs#L1158
+[outcome-await]: ../crates/eqoxide-headless/src/runtime.rs#L968
+[outcome-buy]: ../crates/eqoxide-net/src/action_loop.rs#L1016
+[outcome-move]: ../crates/eqoxide-net/src/action_loop.rs#L3105
+[outcome-sell]: ../crates/eqoxide-net/src/action_loop.rs#L1316
+[outcome-shop-end]: ../crates/eqoxide-net/src/action_loop.rs#L1389
+[outcome-sell-expire]: ../crates/eqoxide-net/src/action_loop.rs#L1288
+[outcome-poll]: ../crates/eqoxide-headless/src/control.rs#L578
+[outcome-fence]: ../crates/eqoxide-headless/src/control.rs#L440
+[outcome-retire]: ../crates/eqoxide-headless/src/control.rs#L768
+[outcome-admission]: ../crates/eqoxide-headless/src/control.rs#L1056
+[outcome-tracker]: ../crates/eqoxide-headless/src/runtime.rs#L431
 
 ### Known windows
 

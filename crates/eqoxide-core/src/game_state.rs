@@ -4266,6 +4266,28 @@ pub(crate) mod tests {
         assert!(!gs.loot_reply_ambiguous());
     }
 
+    #[test]
+    fn the_loot_reply_window_has_no_deadline() {
+        let mut gs = GameState::new();
+        assert!(!gs.loot_reply_ambiguous());
+        gs.loot_reply_unattributed = true;
+        gs.loot_last_activity = Some(std::time::Instant::now());
+        assert!(gs.loot_reply_ambiguous());
+
+        // Age every loot timestamp a timer could key on past the old 30-second deadline.
+        let hour_ago = std::time::Instant::now() - std::time::Duration::from_secs(3600);
+        gs.loot_last_activity = Some(hour_ago);
+        gs.loot_defensive_close_at = Some(hour_ago);
+        gs.loot_end_requested_at = Some(hour_ago);
+        gs.loot_queued_at = Some(hour_ago);
+        assert!(gs.loot_reply_ambiguous());
+        gs.loot_last_activity = None;
+        assert!(gs.loot_reply_ambiguous());
+
+        gs.begin_zone_in();
+        assert!(!gs.loot_reply_ambiguous());
+    }
+
     /// A saylink choice shaped like the ones `parse_say_links` builds from a real NPC line — the
     /// SAYLINK_ITEM_ID marker and a non-zero `augments[0]` sayid, which is what
     /// `POST /v1/interact/dialogue` actually sends back to the server. Built as a fixture helper so
