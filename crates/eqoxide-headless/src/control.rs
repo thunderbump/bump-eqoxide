@@ -689,6 +689,16 @@ impl Control {
             .or_else(|| journal.tombstones.get(&digest(id.as_bytes())).map(|t| t.status))
     }
 
+    /// The receipt reason survives eviction along with its final status.
+    pub(crate) fn receipt_reason(&self, id: &str) -> Option<String> {
+        let journal = self.journal();
+        if let Some(entry) = journal.entries.get(id) {
+            entry.receipt.reason.clone()
+        } else {
+            journal.tombstones.get(&digest(id.as_bytes())).and_then(|tomb| tomb.reason.clone())
+        }
+    }
+
     fn lookup(&self, id: &str) -> Result<CommandReceipt, ApiError> {
         let journal = self.shared.journal.lock().unwrap();
         if let Some(entry) = journal.entries.get(id) {

@@ -130,6 +130,13 @@ A command ID is never reusable in a session, including an ID refused at admissio
 
 Do not retry an uncertain transaction under a new ID.
 
+In state, `transactions_blocked_until_relog` is true while a buy, sell or inventory move
+waits for a verdict, and stays true if its receipt ends `unknown`.
+`transactions_blocked_by` is then `{"command":"<id>","reason":"<code>"}`.
+Its reason is `transaction_pending` during execution and the receipt's reason once the outcome
+is known to be uncertain. Confirmation or definite refusal clears the block and sets
+`transactions_blocked_by` to null. An evicted receipt still supplies its final reason.
+
 The CPU owner expires movement after 1–2000ms and attack after a 1–5000ms lease independently of
 caller silence. A new `attack` while attack is on renews the lease: it sends nothing (`OP_AutoAttack 1` goes out only when attack turns on), needs no target, and its receipt is `applied_local` with evidence `{"kind":"lease_extended","extends":<the attack that turned it on>,"lease_ms":N}`. "On" is the network owner's record of its last attack request: an `attack` behind an off or an on still queued is not a renewal. A renewal sets the lease to end `lease_ms` from now, so it can also shorten it. `extends` is null when attack was turned on by a v1 or UI toggle; from then on the lease owns that attack. The lease stays the safety stop: when it ends, `OP_AutoAttack 0` is sent.
 
@@ -228,17 +235,30 @@ trace row numbers through the terminal transition. The packet trace filtered by 
 available for later execution packets, such as loot item takes and the close after a corpse-open
 confirmation. Readiness loss, death or zone departure stops loot item takes and allows the
 cleanup close. A tagged loot request still waiting to open is dropped on death. Confirmed loot evidence names `action: "loot"` and comes from the reply to the
-execution that opened the corpse. Buy and merchant-open confirmation use the correlated server
-echo. An empty `OP_ShopEndConfirm` cannot identify a tagged buy and leaves it `unknown`.
+execution that opened the corpse. Buy, sell and merchant-open confirmation use the correlated
+server echo. An empty `OP_ShopEndConfirm` cannot identify a tagged buy or sell and leaves it
+`unknown`.
+
+A sell confirms when `OP_ShopPlayerSell` echoes the merchant and top-level inventory slot.
+The receipt includes the echo in `evidence.packets`. The native handler credits coin and removes
+inventory before sending its success echo
+(`eqemu:zone/client_packet.cpp@cd66dd0a6:14464`,
+`eqemu:zone/client_packet.cpp@cd66dd0a6:14556-14579`).
+A presell script veto echoes the merchant with slot `-1`, zero quantity and zero price. An
+attributable veto settles `refused` with `sell_vetoed`. Invalid inputs, out-of-range merchants,
+missing items, no-drop items and invalid stack quantities return without a sell echo. A missing
+item record or instance can also emit red chat
+(`eqemu:zone/client_packet.cpp@cd66dd0a6:14374-14429`).
+
 `target` still sends `OP_TargetMouse` and ends `unknown` with `no_server_receipt_in_protocol`
 after its send. An attack that turns attack on waits for its first attributed swing (see
 Attack receipts).
 An elapsed receipt deadline, including a loot open timeout or the
 network's six-second merchant evidence window, reports
 `unknown` with `no_server_evidence_within_window`. A live merchant wait abandoned before its deadline
-reports `unknown` with `tracking_lost`. Local attack toggles do not prove landed melee; local chat echoes
-do not prove delivery. Sell/inventory writes block further transactions until a fresh process;
-an ambiguous buy does too. A buy that exceeds the eight-second receipt wait stays blocked
+reports `unknown` with `tracking_lost`. Local attack toggles do not prove landed melee, and local
+chat echoes do not prove delivery. An inventory move without a receipt, or an uncertain buy or
+sell, blocks further transactions until a fresh process. A buy that exceeds the eight-second receipt wait stays blocked
 until a fresh process, even if a later zone fence proves that no packet was sent. Late in-process
 transaction recovery is unsupported in this POC. Use normal camp/save/relog to reconcile. This
 process provides no exactly-once guarantee across a crash.
@@ -247,9 +267,10 @@ process provides no exactly-once guarantee across a crash.
 
 - A merchant receipt and the snapshot with its inventory or merchant change travel on separate
   channels. A confirmed receipt can precede publication of the new revision.
-- **Unattributable loot and buy replies** (central-6ly1.7 P1 and P3). Their replies carry no request token, so these end `unknown` / `attribution_ambiguous` and never `confirmed`:
+- **Unattributable loot, buy and sell replies** (central-6ly1.7). Their replies carry no request token, so these end `unknown` / `attribution_ambiguous`:
   - a v2 `loot` answered (opened or refused) within 30 s after an earlier open (legacy or v2) timed out and its defensive close timed out too. That open's late reply would look the same (design A2.1). If the server acks the defensive close, or the late reply arrives during it, nothing of that open is still in flight, so there is no window. A zone change ends the window;
   - a v2 `buy` whose echo matches a UI buy of the same merchant and slot sent in this zone and not yet answered by its own echo, or whose `OP_ShopEndConfirm` arrives while any UI buy is unanswered. A late echo has no time bound, so a UI buy stays unanswered until its echo or a zone change. A silently refused UI buy (lore conflict, no room, level) therefore leaves later v2 buys of that merchant and slot `unknown` for the rest of the zone. Past 32 unanswered UI buys in a zone, every v2 buy is `unknown` until the zone changes.
+  - a v2 `sell` whose echo matches an unanswered UI or v1 sell in the same zone. For a successful echo the key is merchant and slot. For a slot-`-1` veto, any unanswered sell to that merchant could explain it. A shop end is ambiguous while any UI or v1 sell is unanswered. After more than 32 unanswered sells, every otherwise matching tagged sell reply is ambiguous until the zone changes.
   The reply is then not listed as the command's evidence. Ambiguity is judged when the reply arrives.
 - **Attack attribution under packet loss** (central-6ly1.7, carried in central-6ly1.7.1). `confirmed` on `attack` means "the first attributable swing, with no loss observed". It is not proof against loss the client cannot detect. Use `ack_to_swing_ms` and `loss_since_on` in the evidence, or an independent observer, to judge a receipt. The client cannot close these cases. The first two need a lost packet at the end of a burst (tail loss), where no later packet exposes a gap:
   - a swing the server sent just before it handled the on is lost and resent more than 400 ms after the on's ACK;

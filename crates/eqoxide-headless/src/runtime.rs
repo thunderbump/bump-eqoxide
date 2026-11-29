@@ -130,7 +130,7 @@ struct Host {
     attack_off_claim: Option<Arc<ClaimSlot>>,
     halt_on_claim: Option<(Arc<ClaimSlot>, &'static str)>,
     action_ids: HashMap<u64, (String, bool)>,
-    transaction_uncertain: Arc<AtomicBool>,
+    transaction_blocking_command: Option<String>,
     inventory_revision: u64,
     merchant_revision: u64,
     inventory_value: Value,
@@ -148,7 +148,7 @@ struct Host {
 impl Host {
     /// Publish an awaited outcome and settle the latch from the receipt as it stands: late
     /// evidence for a fenced `unknown` is not applied, so it cannot reopen transactions either.
-    fn apply_completion(&self, done: Completion) {
+    fn apply_completion(&mut self, done: Completion) {
         if done.transaction {
             // The latch first, then the receipt, so a script that sees `confirmed` can send its
             // next transaction at once. Both run on the host loop, so no fence falls between them.
@@ -157,11 +157,24 @@ impl Host {
                 Some(status) if status.terminal() => status,
                 _ => done.status,
             };
-            self.transaction_uncertain
-                .store(!matches!(settled, Status::Confirmed | Status::Refused), Ordering::Release);
+            self.settle_transaction(&done.id, settled);
         }
         let _ = self.control.publish_outcome_with_detail(&done.id, done.status, done.reason, done.detail, done.evidence);
     }
+    fn settle_transaction(&mut self, id: &str, status: Status) {
+        self.transaction_blocking_command =
+            (!matches!(status, Status::Confirmed | Status::Refused)).then(|| id.to_owned());
+    }
+
+    fn publish_state(&self, mut state: Value) -> Result<(), String> {
+        state["transactions_blocked_until_relog"] = json!(self.transaction_blocking_command.is_some());
+        state["transactions_blocked_by"] = self.transaction_blocking_command.as_ref().map_or(Value::Null, |id| {
+            let reason = self.control.receipt_reason(id).unwrap_or_else(|| "transaction_pending".into());
+            json!({"command": id, "reason": reason})
+        });
+        self.control.publish_state(self.epoch, state)
+    }
+
     /// Apply awaited outcomes on the host loop, so no fence can run between settling the latch
     /// and publishing the receipt. Returns whether anything was applied, so the caller can
     /// publish state at once.
@@ -471,7 +484,7 @@ impl Host {
                     (Status::Unknown, "camp_already_running") =>
                         (Some("tracking_lost".into()), Some("A camp was already running.".into())),
                     (Status::Unknown, "loot_open_timeout") => (Some("no_server_evidence_within_window".into()), None),
-                    (Status::Refused, "stale_zone_epoch_before_dispatch" | "superseded_by_safety_command" | "dispatch_timeout" | "cancelled" | "dead") => {
+                    (Status::Refused, "stale_zone_epoch_before_dispatch" | "superseded_by_safety_command" | "dispatch_timeout" | "cancelled" | "dead" | "sell_vetoed" | "network_mailbox_busy") => {
                         (Some(event.reason), None)
                     }
                     // The remaining refusal is the loot server's reply. Even its one-word
@@ -490,8 +503,7 @@ impl Host {
                     // The receipt as it stands, not this report: a fenced `unknown` stays unknown,
                     // and so does the latch, whatever arrives later.
                     let settled = self.control.settled_status(&id).unwrap_or(status);
-                    self.transaction_uncertain.store(
-                        !matches!(settled, Status::Confirmed | Status::Refused), Ordering::Release);
+                    self.settle_transaction(&id, settled);
                 }
             }
         }
@@ -532,7 +544,7 @@ impl Host {
             operation,
             Operation::Buy { .. } | Operation::Sell { .. } | Operation::InventoryMove { .. }
         ) {
-            if self.transaction_uncertain.load(Ordering::Acquire) {
+            if self.transaction_blocking_command.is_some() {
                 self.outcome(
                     &id,
                     Status::Refused,
@@ -682,7 +694,7 @@ impl Host {
                     self.control.retry_mailbox(id);
                     return;
                 }
-                self.transaction_uncertain.store(true, Ordering::Release);
+                self.transaction_blocking_command = Some(id.clone());
                 self.control.mailbox_enqueued(&id);
                 let done = self.completions.0.clone();
                 tokio::spawn(async move {
@@ -700,7 +712,9 @@ impl Host {
                 let tracker = self.command.actions();
                 let explicit_camp = matches!(operation, Operation::Camp);
                 let camp = explicit_camp || operation.is_camp_toggle();
-                let kind = if camp { "camp" } else if matches!(operation, Operation::Loot { .. }) {
+                let kind = if camp { "camp" } else if matches!(operation, Operation::Sell { .. }) {
+                    "sell"
+                } else if matches!(operation, Operation::Loot { .. }) {
                     "loot"
                 } else if matches!(operation, Operation::Attack { .. }) {
                     "attack"
@@ -845,7 +859,7 @@ impl Host {
                             }
                         }
                         if transaction {
-                            self.transaction_uncertain.store(true, Ordering::Release);
+                            self.transaction_blocking_command = Some(id.clone());
                         }
                         self.action_ids.insert(context.id(), (id, transaction));
                     }
@@ -1222,13 +1236,12 @@ impl Host {
                 "nearby":{"available":position.is_some(),"complete":false,"scope":"received_roster_within_radius","radius":500,"limit":256,"truncated":truncated,"entities":entities},
                 "inventory":{"known":gs.inventory_received,"revision":self.inventory_revision,"items":gs.inventory,"source":"received_with_local_prediction","coin":gs.coin,"coin_confirmed":gs.coin_confirmed},
                 "merchant":{"known":gs.merchant_open.is_some(),"catalog_complete":false,"revision":self.merchant_revision,"open":gs.merchant_open,"items":gs.merchant_items},
-                "policy":{"loot":"explicit_only","automatic_zone_crossing":false},
-                "transactions_blocked_until_relog":self.transaction_uncertain.load(Ordering::Acquire)
+                "policy":{"loot":"explicit_only","automatic_zone_crossing":false}
             });
             if let Some(me) = state["self"].as_object_mut() {
                 me.extend(server_self_fields(&gs, started));
             }
-            self.control.publish_state(self.epoch, state)?;
+            self.publish_state(state)?;
             *publish_at = now + Duration::from_millis(100);
         }
         self.control.set_ready(ready);
@@ -1310,7 +1323,7 @@ async fn run_bound(
         attack_off_claim: None,
         halt_on_claim: None,
         action_ids: HashMap::new(),
-        transaction_uncertain: Arc::new(AtomicBool::new(false)),
+        transaction_blocking_command: None,
         inventory_revision: 0,
         merchant_revision: 0,
         inventory_value: Value::Null,
@@ -1761,7 +1774,7 @@ mod tests {
             attack_off_claim: None,
             halt_on_claim: None,
             action_ids: HashMap::new(),
-            transaction_uncertain: Arc::new(AtomicBool::new(false)),
+            transaction_blocking_command: None,
             inventory_revision: 0,
             merchant_revision: 0,
             inventory_value: Value::Null,
@@ -2124,7 +2137,7 @@ mod transaction_admission_tests {
             attack_off_claim: None,
             halt_on_claim: None,
             action_ids: HashMap::new(),
-            transaction_uncertain: Arc::new(AtomicBool::new(false)),
+            transaction_blocking_command: None,
             inventory_revision: 0,
             merchant_revision: 0,
             inventory_value: Value::Null,
@@ -2186,7 +2199,7 @@ mod transaction_admission_tests {
                 .pop()
                 .expect("admitted test transaction");
             host.dispatch(admitted, &gs, true, Instant::now()).await;
-            assert!(!host.transaction_uncertain.load(Ordering::Acquire));
+            assert!(host.transaction_blocking_command.is_none());
         }
         // A command accepted into a mailbox can still be definitively rejected before send.
         let tracker = host.command.actions();
@@ -2198,11 +2211,11 @@ mod transaction_admission_tests {
         );
         host.action_ids
             .insert(context.id(), ("queued-tx".into(), true));
-        host.transaction_uncertain.store(true, Ordering::Release);
+        host.transaction_blocking_command = Some("queued-tx".into());
         tracker.set_zone_epoch(2);
         assert!(host.command.take_inventory_move().is_none());
         host.update_knowledge(&gs);
-        assert!(!host.transaction_uncertain.load(Ordering::Acquire));
+        assert!(host.transaction_blocking_command.is_none());
     }
 }
 
@@ -2256,7 +2269,7 @@ mod execution_claim_tests {
     }
     #[tokio::test]
     async fn stale_awaited_buy_returns_definite_refusal_and_releases_transaction_latch() {
-        let host = super::tests::host();
+        let mut host = super::tests::host();
         host.control.publish_state(1, json!({})).unwrap();
         host.control.set_ready(true);
         put(
@@ -2275,11 +2288,11 @@ mod execution_claim_tests {
                 .scope(async { host.command.request_buy_await(7, 1, tx) })
                 .await
         );
-        host.transaction_uncertain.store(true, Ordering::Release);
+        host.transaction_blocking_command = Some("buy".into());
         tracker.set_zone_epoch(2);
         assert!(host.command.take_buy_await().is_none());
         host.apply_completion(await_outcome("buy".into(), rx, "server_buy_receipt", true).await);
-        assert!(!host.transaction_uncertain.load(Ordering::Acquire));
+        assert!(host.transaction_blocking_command.is_none());
         assert_eq!(host.control.command("buy").unwrap().status, Status::Refused);
     }
 
@@ -2287,20 +2300,20 @@ mod execution_claim_tests {
     /// server receipt arrives later; the receipt is terminal, and so is the uncertainty.
     #[tokio::test]
     async fn a_late_receipt_for_a_fenced_buy_keeps_transactions_blocked() {
-        let host = super::tests::host();
+        let mut host = super::tests::host();
         host.control.publish_state(1, json!({})).unwrap();
         host.control.set_ready(true);
         put(&host.control, "buy", json!({"kind":"buy","slot":1,"quantity":1})).await;
         host.control.drain_actions();
         host.control.mark_dispatched("buy").unwrap();
-        host.transaction_uncertain.store(true, Ordering::Release);
+        host.transaction_blocking_command = Some("buy".into());
         host.control.set_ready(false); // fence: dispatched, so unknown
         assert_eq!(host.control.command("buy").unwrap().status, Status::Unknown);
         let (tx, rx) = tokio::sync::oneshot::channel();
         tx.send(ipc::CommandResult::Resolved(json!({"late":true}))).unwrap();
         host.apply_completion(await_outcome("buy".into(), rx, "server_buy_receipt", true).await);
         assert_eq!(host.control.command("buy").unwrap().status, Status::Unknown);
-        assert!(host.transaction_uncertain.load(Ordering::Acquire), "transactions stay blocked");
+        assert!(host.transaction_blocking_command.is_some(), "transactions stay blocked");
     }
 
     /// Review of PR #6: an awaited outcome becomes visible only when the host applies it, in the
@@ -2314,7 +2327,7 @@ mod execution_claim_tests {
         put(&host.control, "buy", json!({"kind":"buy","slot":1,"quantity":1})).await;
         host.control.drain_actions();
         host.control.mark_dispatched("buy").unwrap();
-        host.transaction_uncertain.store(true, Ordering::Release);
+        host.transaction_blocking_command = Some("buy".into());
         let (tx, rx) = tokio::sync::oneshot::channel();
         tx.send(ipc::CommandResult::Resolved(json!({"ok":true}))).unwrap();
         let done = await_outcome("buy".into(), rx, "server_buy_receipt", true).await;
@@ -2323,13 +2336,13 @@ mod execution_claim_tests {
             "not visible until the host loop applies it");
         host.drain_completions();
         assert_eq!(host.control.command("buy").unwrap().status, Status::Confirmed);
-        assert!(!host.transaction_uncertain.load(Ordering::Acquire), "and the latch cleared with it");
+        assert!(host.transaction_blocking_command.is_none(), "and the latch cleared with it");
     }
 
     /// Review of PR #6: a server refusal's prose goes to `detail`; `reason` is a code.
     #[tokio::test]
     async fn a_server_refusal_has_a_code_and_prose_detail() {
-        let host = super::tests::host();
+        let mut host = super::tests::host();
         host.control.publish_state(1, json!({})).unwrap();
         host.control.set_ready(true);
         put(&host.control, "buy", json!({"kind":"buy","slot":1,"quantity":1})).await;
@@ -2358,7 +2371,7 @@ mod execution_claim_tests {
         put(&host.control, "buy", json!({"kind":"buy","slot":1,"quantity":1})).await;
         host.control.drain_actions();
         host.control.mark_dispatched("buy").unwrap();
-        host.transaction_uncertain.store(true, Ordering::Release);
+        host.transaction_blocking_command = Some("buy".into());
         host.control.set_ready(false);
         host.control.set_ready(true);
         put(&host.control, "walk", json!({"kind":"move_for","east":1,"north":0,"duration_ms":100})).await;
@@ -2367,7 +2380,9 @@ mod execution_claim_tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         tx.send(ipc::CommandResult::Resolved(json!({"late":true}))).unwrap();
         host.apply_completion(await_outcome("buy".into(), rx, "server_buy_receipt", true).await);
-        assert!(host.transaction_uncertain.load(Ordering::Acquire), "an evicted unknown still blocks");
+        assert!(host.transaction_blocking_command.is_some(), "an evicted unknown still blocks");
+        host.publish_state(json!({})).unwrap();
+        assert_eq!(host.control.state()["transactions_blocked_by"], json!({"command":"buy","reason":"not_ready"}));
     }
 
     /// central-6ly1.1 review: game events and self echoes evicted from their bounded source queues
@@ -2406,7 +2421,7 @@ mod execution_claim_tests {
         put(&host.control, "sell", json!({"kind":"sell","slot":1,"quantity":1})).await;
         host.control.drain_actions();
         host.control.mark_dispatched("sell").unwrap();
-        host.transaction_uncertain.store(true, Ordering::Release);
+        host.transaction_blocking_command = Some("sell".into());
         host.control.set_ready(false); // fenced to unknown
         let tracker = host.command.actions();
         let context = tracker.begin_for_zone("sell", 1);
@@ -2415,7 +2430,7 @@ mod execution_claim_tests {
         tracker.finish(context.id(), "confirmed", "late");
         host.update_knowledge(&GameState::new());
         assert_eq!(host.control.command("sell").unwrap().status, Status::Unknown);
-        assert!(host.transaction_uncertain.load(Ordering::Acquire));
+        assert!(host.transaction_blocking_command.is_some());
     }
 }
 

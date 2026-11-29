@@ -284,8 +284,8 @@ fn spell_activity_near(gs: &GameState, on_sent_at: Option<Instant>) -> bool {
         || gs.spell_cast_sent_at.is_some_and(|sent| sent + CAST_QUIET > on_sent_at)
 }
 
-/// At most this many unanswered UI buys are remembered (`untagged_buys`).
-const UNTAGGED_BUYS_MAX: usize = 32;
+/// At most this many unanswered UI requests are remembered per shop operation.
+const UNANSWERED_SHOP_LIMIT: usize = 32;
 const MIN_FIRST_SWING: Duration = Duration::from_millis(400);
 /// How long a qualifying swing waits for a riposte notice that would disqualify it.
 const RIPOSTE_HOLD: Duration = Duration::from_millis(250);
@@ -337,6 +337,13 @@ struct PendingBuy {
     slot:        u32,
     /// Park time — drives the #492 `reap_expired_pending` sweep (`SHOP_PENDING_REAP`).
     sent_at:     Instant,
+}
+
+struct PendingSell {
+    command: std::sync::Arc<str>,
+    merchant_id: u32,
+    slot: i16,
+    sent_at: Instant,
 }
 
 /// An awaited merchant open (eqoxide#479), parked between send and the resolving OP_ShopRequest
@@ -554,10 +561,14 @@ pub struct ActionLoop {
     /// (merchant, slot). Their echo carries no request token, and a late echo has no time bound
     /// (the server resends a reply until the stream gives up), so an echo of the same key could
     /// be theirs until it arrives. A refusal can be silent, so some are never answered: they
-    /// clear at a zone change. Bounded by `UNTAGGED_BUYS_MAX`, oldest dropped.
+    /// clear at a zone change. Bounded by `UNANSWERED_SHOP_LIMIT`, oldest dropped.
     untagged_buys:    std::collections::VecDeque<(u32, u32)>,
     /// `untagged_buys` dropped an entry in this zone, so any echo could be a forgotten UI buy's.
     untagged_buys_overflowed: bool,
+    sell_epoch: u64,
+    pending_sell: Option<PendingSell>,
+    untagged_sells: std::collections::VecDeque<(u32, i16)>,
+    untagged_sells_overflowed: bool,
     /// The entity the last target drain set, and the `target` command that set it (`None` for a
     /// UI or v1 target, or an automatic one).
     target_owner: Option<(u32, Option<std::sync::Arc<str>>)>,
@@ -753,6 +764,10 @@ impl ActionLoop {
             reaped_buy_keys: Vec::new(),
             untagged_buys: std::collections::VecDeque::new(),
             untagged_buys_overflowed: false,
+            sell_epoch: 0,
+            pending_sell: None,
+            untagged_sells: std::collections::VecDeque::new(),
+            untagged_sells_overflowed: false,
             target_owner: None,
             attack_candidate: None,
             attack_gaps_at_on: None,
@@ -1078,11 +1093,79 @@ impl ActionLoop {
         }
     }
 
+    fn sync_sell_epoch(&mut self, epoch: u64) {
+        if self.sell_epoch != epoch {
+            self.sell_epoch = epoch;
+            self.untagged_sells.clear();
+            self.untagged_sells_overflowed = false;
+            self.finish_sell("unconfirmed", "zone_epoch_changed");
+        }
+    }
+
+    fn finish_sell(&mut self, result: &str, reason: &str) {
+        if let Some(sell) = self.pending_sell.take() {
+            self.command.actions().finish_command(&sell.command, result, reason);
+        }
+    }
+
+    fn observe_sell_echo(&mut self, payload: &[u8], trace: Option<(&EqStream, u64)>) {
+        if payload.len() != 20 { return; }
+        let merchant = u32::from_le_bytes(payload[..4].try_into().unwrap());
+        let slot = i16::from_le_bytes([payload[4], payload[5]]);
+        let subindex = i16::from_le_bytes([payload[6], payload[7]]);
+        let augment = i16::from_le_bytes([payload[8], payload[9]]);
+        if subindex != -1 || augment != -1 { return; }
+
+        // The native success echo follows payment and inventory removal. Presell script vetoes
+        // echo slot -1 (merchant only), while validation failures return without a sell echo.
+        // eqemu:zone/client_packet.cpp@cd66dd0a6:14374-14429
+        // eqemu:zone/client_packet.cpp@cd66dd0a6:14464
+        // eqemu:zone/client_packet.cpp@cd66dd0a6:14556-14579
+        // eqemu:common/patches/rof2.cpp@cd66dd0a6:3676-3688
+        let vetoed = slot == -1;
+        let matches = |(npc, inv_slot)| npc == merchant && (vetoed || inv_slot == slot);
+        let mut ui_matches = self.untagged_sells.iter().copied().enumerate()
+            .filter(|&(_, key)| matches(key));
+        let first_ui = ui_matches.next();
+        if let Some(sell) = self.pending_sell.as_ref()
+            .filter(|sell| matches((sell.merchant_id, sell.slot)))
+        {
+            if self.untagged_sells_overflowed || first_ui.is_some() {
+                self.finish_sell("unconfirmed", "attribution_ambiguous");
+            } else {
+                if let Some((stream, n)) = trace {
+                    stream.own_inbound(Some(&sell.command), Some(n));
+                }
+                if vetoed {
+                    self.finish_sell("refused", "sell_vetoed");
+                } else {
+                    self.finish_sell("confirmed", "merchant_sold");
+                }
+            }
+        } else if let Some((index, _)) = first_ui {
+            // The key still has an unanswered UI sell after a slotless veto if more than one
+            // slot could have generated it. When the key is exact, one reply answers one sell.
+            if !vetoed || ui_matches.next().is_none() {
+                self.untagged_sells.remove(index);
+            }
+        }
+    }
+
     pub(crate) fn observe_shop_packet(&mut self, stream: &EqStream, gs: &GameState, packet: &crate::AppPacket) {
+        self.sync_sell_epoch(gs.zone_epoch);
         let trace = packet.trace_n.map(|n| (stream, n));
         match packet.opcode {
             OP_SHOP_PLAYER_BUY => self.fulfill_buy_ok_with_trace(gs, &packet.payload, trace),
-            OP_SHOP_END_CONFIRM => self.fulfill_buy_refused(),
+            OP_SHOP_PLAYER_SELL => self.observe_sell_echo(&packet.payload, trace),
+            OP_SHOP_END_CONFIRM => {
+                self.fulfill_buy_refused();
+                let reason = if self.untagged_sells_overflowed || !self.untagged_sells.is_empty() {
+                    "attribution_ambiguous"
+                } else {
+                    "tracking_lost"
+                };
+                self.finish_sell("unconfirmed", reason);
+            }
             OP_SHOP_REQUEST => self.fulfill_open_with_trace(&packet.payload, trace),
             _ => {}
         }
@@ -1187,6 +1270,9 @@ impl ActionLoop {
     /// #475 closed, and what the `fulfill_*` side does about it.
     fn reap_expired_pending(&mut self) {
         let now = Instant::now();
+        if self.pending_sell.as_ref().is_some_and(|sell| sell.sent_at.elapsed() >= SHOP_PENDING_REAP) {
+            self.finish_sell("unconfirmed", "no_server_evidence_within_window");
+        }
         if self.pending_buy.as_ref().is_some_and(|p| p.sent_at.elapsed() >= SHOP_PENDING_REAP) {
             let p = self.pending_buy.take().unwrap();
             self.reaped_buy_keys.push(((p.merchant_id, p.slot), now + ECHO_QUARANTINE));
@@ -2515,6 +2601,7 @@ impl ActionLoop {
     }
 
     fn drain_merchant(&mut self, stream: &mut EqStream, gs: &mut GameState) {
+        self.sync_sell_epoch(gs.zone_epoch);
         // Merchant buy (FIRE-AND-FORGET UI path): open the merchant (OP_ShopRequest) then buy its
         // inventory slot (OP_ShopPlayerBuy). Sent in sequence — the server processes the open first
         // so the merchant is open by the time the buy arrives. Must be within ~200u of the merchant.
@@ -2533,7 +2620,7 @@ impl ActionLoop {
         let buy_req = self.command.take_merchant_buy();
         if let Some((merchant_id, slot)) = buy_req {
             send_shop_buy(stream, gs, merchant_id, slot, None);
-            if self.untagged_buys.len() == UNTAGGED_BUYS_MAX {
+            if self.untagged_buys.len() == UNANSWERED_SHOP_LIMIT {
                 // A forgotten UI buy could still be echoed: every tagged buy is ambiguous until
                 // the zone changes.
                 self.untagged_buys.pop_front();
@@ -2580,7 +2667,11 @@ impl ActionLoop {
         // Merchant sell: open the merchant (OP_ShopRequest) then sell a player inventory slot
         // (OP_ShopPlayerSell). Same sequencing as buy so the shop is open server-side first.
         // Must be within ~200u of the merchant; the server computes the price (we send 0).
-        let sell_req = self.command.take_merchant_sell_with_command();
+        let mut sell_req = self.command.take_merchant_sell_with_command();
+        if self.pending_sell.is_some() && sell_req.as_ref().is_some_and(|(_, id)| id.is_some()) {
+            self.command.refuse_drained(Action::MerchantSell, "network_mailbox_busy");
+            sell_req = None;
+        }
         if let Some(((merchant_id, slot, quantity), command_id)) = sell_req {
             // #360: same staleness hazard as the buy path above — clear a DIFFERENT stale merchant
             // before sending, but don't flicker the one that's already open (#361 review FIX 2).
@@ -2603,6 +2694,17 @@ impl ActionLoop {
             sell[12..16].copy_from_slice(&quantity.to_le_bytes());
             // price @16 = 0: the server charges its own buy-back price.
             stream.send_app_packet_with_command(OP_SHOP_PLAYER_SELL, &sell, command_id.as_ref());
+            let slot = slot as i16;
+            if let Some(command) = command_id {
+                self.command.actions().hold_drained(Action::MerchantSell, 0);
+                self.pending_sell = Some(PendingSell { command, merchant_id, slot, sent_at: Instant::now() });
+            } else {
+                if self.untagged_sells.len() == UNANSWERED_SHOP_LIMIT {
+                    self.untagged_sells.pop_front();
+                    self.untagged_sells_overflowed = true;
+                }
+                self.untagged_sells.push_back((merchant_id, slot));
+            }
             tracing::info!("EQ: shop sell — merchant_id={} slot={} qty={}", merchant_id, slot, quantity);
             // No optimistic "Sold" log: the server's OP_ShopPlayerSell echo (apply_shop_player_sell)
             // confirms the real payout + removes the item, so a premature success can't be printed
@@ -5881,6 +5983,47 @@ mod tests {
             merchant_slot: 3, item_id: 1, name: "Rusty Dagger".into(), icon: 0, price: 5, quantity: 1,
         });
         gs
+    }
+
+    #[tokio::test]
+    async fn sell_unanswered_ui_queue_is_bounded() {
+        let mut nav = new_loop();
+        let (mut stream, _rx) = crate::transport::test_stream(0, 0).await;
+        let mut gs = seed_buy_gs();
+        for slot in 0..=32 {
+            assert!(nav.command.request_merchant_sell(11, slot, 1));
+            nav.drain_merchant(&mut stream, &mut gs);
+        }
+        assert_eq!(nav.untagged_sells.len(), 32);
+        assert_eq!(nav.untagged_sells.front(), Some(&(11, 1)));
+        assert_eq!(nav.untagged_sells.back(), Some(&(11, 32)));
+        assert!(nav.untagged_sells_overflowed);
+    }
+
+    #[tokio::test]
+    async fn sell_without_echo_expires_at_the_merchant_deadline() {
+        let mut nav = new_loop();
+        let (mut stream, _rx) = crate::transport::test_stream(0, 0).await;
+        let mut gs = seed_buy_gs();
+        let tracker = nav.command.actions();
+        let claim = std::sync::Arc::new(eqoxide_command::ClaimSlot::new(gs.zone_epoch, Instant::now()));
+        let context = tracker.begin_claim("sell", "sell-id", claim, false);
+        assert!(context.scope(async { nav.command.request_merchant_sell(11, 23, 1) }).await);
+        {
+            let _scope = tracker.drain_scope();
+            nav.drain_merchant(&mut stream, &mut gs);
+        }
+        assert!(tracker.take_events().is_empty());
+        nav.reap_expired_pending();
+        assert!(nav.pending_sell.is_some());
+        nav.pending_sell.as_mut().unwrap().sent_at = Instant::now() - SHOP_PENDING_REAP;
+        nav.reap_expired_pending();
+        assert!(nav.pending_sell.is_none());
+        let events = tracker.take_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, context.id());
+        assert_eq!(events[0].result, "unconfirmed");
+        assert_eq!(events[0].reason, "no_server_evidence_within_window");
     }
 
     /// SUCCESS: an awaited buy, driven through the drain and confirmed by the OP_ShopPlayerBuy echo,
