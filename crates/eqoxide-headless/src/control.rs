@@ -363,10 +363,11 @@ struct Tombstone {
     payload: [u8; 16],
     status: CommandStatus,
     reason: Option<String>,
-    /// For a wait on an evicted ID: when the final status was set, and the completion's result
-    /// and time if it had one.
+    /// For a wait on an evicted ID: when it was admitted and when its final status was set, and
+    /// the completion's result and time if it had one (boxed: most receipts have none).
+    admitted_ns: u64,
     status_ns: u64,
-    completion: Option<(Box<str>, u64)>,
+    completion: Option<Box<(Box<str>, u64)>>,
 }
 
 struct InventoryUncertainty {
@@ -385,7 +386,7 @@ struct Journal {
     /// Shared so a reader can take the handle under the lock and copy outside it.
     state: Arc<Value>,
     /// Control clock when `state` was published, so a wait can ignore what came after its deadline.
-    /// Control-clock nanoseconds of the last state publication.
+    /// Control-clock nanoseconds of the last change to the state or its zone epoch.
     state_at_ns: u64,
     entries: HashMap<String, Entry>,
     /// Non-terminal entries. Bounded by `LIVE_LIMIT` for ordinary work, together with `owing`.
@@ -589,6 +590,7 @@ impl Control {
         if changed {
             journal = self.fence(journal, "zone_epoch_changed", |op| !op.spans_fences());
             journal.zone_epoch = zone_epoch;
+            journal.state_at_ns = self.now_ns();
         }
         let revision = journal.revision;
         drop(journal);
@@ -1043,12 +1045,13 @@ impl Control {
             let Some(old) = journal.retained.pop_front() else { break };
             if let Some(entry) = journal.entries.remove(&old) {
                 let completion = entry.receipt.completion.as_ref().and_then(|completion| {
-                    Some((completion.get("result")?.as_str()?.into(), entry.completed_ns))
+                    Some(Box::new((completion.get("result")?.as_str()?.into(), entry.completed_ns)))
                 });
                 journal.tombstones.insert(digest(old.as_bytes()), Tombstone {
                     payload: entry.payload,
                     status: entry.receipt.status,
                     reason: entry.receipt.reason,
+                    admitted_ns: entry.admitted_ns,
                     status_ns: entry.status_ns,
                     completion,
                 });

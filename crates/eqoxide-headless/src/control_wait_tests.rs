@@ -322,8 +322,8 @@ fn snapshot(events: Vec<(u64, u64)>, more: bool, taken_ns: u64) -> Snapshot {
 #[test]
 fn all_and_any_combine_per_the_table() {
     use Outcome::{Gap as G, Impossible as I, Pending as P, Satisfied as S};
-    let all = |c: &[Outcome]| Outcome::combine(c.iter().copied(), true);
-    let any = |c: &[Outcome]| Outcome::combine(c.iter().copied(), false);
+    let all = |c: &[Outcome]| Outcome::combine(c.iter().copied(), true, false);
+    let any = |c: &[Outcome]| Outcome::combine(c.iter().copied(), false, false);
     for (children, want_all, want_any) in [
         (&[S, S][..], S, S),
         (&[S, P], P, S),
@@ -338,10 +338,14 @@ fn all_and_any_combine_per_the_table() {
     ] {
         assert!(all(children) == want_all && any(children) == want_any);
     }
+    // On an expired wait's final evaluation a pending child is final: `any` reports its gap.
+    let last_any = |c: &[Outcome]| Outcome::combine(c.iter().copied(), false, true);
+    assert!(last_any(&[G, P]) == G && last_any(&[P, P]) == P && last_any(&[S, G]) == S);
+    assert!(Outcome::combine([G, P].into_iter(), true, true) == G);
 }
 
 /// A waiter as `accept` builds it, holding a real permit, for driving `finish` directly.
-fn waiter(control: &Control, until: Value, registered_ns: u64, deadline_ns: u64) -> (Waiter, oneshot::Receiver<Result<Vec<u8>, ApiError>>) {
+fn waiter(control: &Control, until: Value, registered_ns: u64, deadline_ns: u64) -> (Waiter, oneshot::Receiver<Reply>) {
     let node = parse(until).unwrap();
     let _ = registered_ns;
     let (reply, receive) = oneshot::channel();
@@ -353,13 +357,18 @@ fn waiter(control: &Control, until: Value, registered_ns: u64, deadline_ns: u64)
         deadline_ns,
         seen: None,
         reply: Some(reply),
-        _permit: control.shared.wait.permits.clone().try_acquire_owned().unwrap(),
+        permit: Some(control.shared.wait.permits.clone().try_acquire_owned().unwrap()),
+        seen_sequence: control.shared.journal.lock().unwrap().sequence,
     };
     (waiter, receive)
 }
 
-fn reply(receive: &mut oneshot::Receiver<Result<Vec<u8>, ApiError>>) -> Value {
-    serde_json::from_slice(&receive.try_recv().unwrap().ok().unwrap()).unwrap()
+fn reply(receive: &mut oneshot::Receiver<Reply>) -> Value {
+    serde_json::from_slice(&receive.try_recv().unwrap().ok().unwrap().0).unwrap()
+}
+
+fn seen(snap: &Snapshot) -> Seen {
+    Seen { state: snap.state.clone(), zone_epoch: snap.zone_epoch, revision: snap.revision }
 }
 
 fn take(control: &Control, ids: &[&str], floor: Option<u64>) -> Snapshot {
@@ -372,10 +381,10 @@ fn an_event_after_the_deadline_never_satisfies_to_the_nanosecond() {
     // Published 0.8 ms after a 10.1 ms deadline: both fall in the same millisecond.
     let mut node = parse(json!({"event":{"kind":"hit"},"after":"session:0"})).unwrap();
     let snap = snapshot(vec![(1, 10_900_000)], false, 20_000_000);
-    let view = View { snapshot: &snap, state: Some(&snap.state), deadline_ns: 10_100_000 };
+    let view = View { snapshot: &snap, state: Some(&seen(&snap)), deadline_ns: 10_100_000, last: false };
     assert!(node.evaluate(&view, "/until", &mut Vec::new()) == Outcome::Pending);
     let mut node = parse(json!({"event":{"kind":"hit"},"after":"session:0"})).unwrap();
-    let view = View { snapshot: &snap, state: Some(&snap.state), deadline_ns: 10_900_000 };
+    let view = View { snapshot: &snap, state: Some(&seen(&snap)), deadline_ns: 10_900_000, last: false };
     assert!(node.evaluate(&view, "/until", &mut Vec::new()) == Outcome::Satisfied);
 }
 
@@ -390,9 +399,9 @@ fn a_command_changed_after_the_deadline_does_not_count() {
         admitted_ns: 0,
     });
     let mut node = parse(json!({"command":"c","terminal":true})).unwrap();
-    let view = View { snapshot: &snap, state: Some(&snap.state), deadline_ns: 499 };
+    let view = View { snapshot: &snap, state: Some(&seen(&snap)), deadline_ns: 499, last: false };
     assert!(node.evaluate(&view, "/until", &mut Vec::new()) == Outcome::Pending);
-    let view = View { snapshot: &snap, state: Some(&snap.state), deadline_ns: 500 };
+    let view = View { snapshot: &snap, state: Some(&seen(&snap)), deadline_ns: 500, last: false };
     assert!(node.evaluate(&view, "/until", &mut Vec::new()) == Outcome::Satisfied);
 }
 
@@ -407,9 +416,9 @@ fn a_completion_written_after_the_deadline_does_not_count() {
         admitted_ns: 0,
     });
     let mut node = parse(json!({"command":"walk","completed":true})).unwrap();
-    let view = View { snapshot: &snap, state: Some(&snap.state), deadline_ns: 499 };
+    let view = View { snapshot: &snap, state: Some(&seen(&snap)), deadline_ns: 499, last: false };
     assert!(node.evaluate(&view, "/until", &mut Vec::new()) == Outcome::Pending);
-    let view = View { snapshot: &snap, state: Some(&snap.state), deadline_ns: 500 };
+    let view = View { snapshot: &snap, state: Some(&seen(&snap)), deadline_ns: 500, last: false };
     assert!(node.evaluate(&view, "/until", &mut Vec::new()) == Outcome::Satisfied);
 }
 
@@ -562,6 +571,159 @@ fn a_timeouts_cursors_stop_at_the_deadline() {
     assert_eq!((body["cursor"].clone(), body["state"]["event_cursor"].clone()), (json!(before), json!(before)));
 }
 
+#[test]
+fn metadata_changed_after_the_deadline_does_not_count() {
+    for (until, change) in [
+        (json!({"state":{"pointer":"/zone_epoch","eq":2}}), "fence"),
+        (json!({"state":{"pointer":"/revision","gt":1}}), "publish"),
+    ] {
+        let control = control(64);
+        let now = control.now_ns();
+        let (mut late, mut late_reply) = waiter(&control, until, now, now + 2_000_000);
+        // Seen once before the deadline, then changed after it.
+        assert!(!finish(&control.shared, &mut late, &take(&control, &[], None)));
+        std::thread::sleep(Duration::from_millis(4));
+        match change {
+            "fence" => control.fence_zone(2).unwrap(),
+            _ => control.publish_state(1, json!({"phase":"later"})).unwrap(),
+        }
+        assert!(finish(&control.shared, &mut late, &take(&control, &[], None)));
+        let body = reply(&mut late_reply);
+        assert_eq!(body["result"], "timeout", "{change}: {body}");
+        // The reply's state and its metadata are from the same moment.
+        assert_eq!((body["state"]["phase"].clone(), body["state"]["revision"].clone(), body["state"]["zone_epoch"].clone()), (json!("ready"), json!(1), json!(1)));
+    }
+}
+
+#[test]
+fn read_time_keys_are_not_predicate_targets() {
+    for pointer in ["/clock_ms", "/event_cursor", "/transactions_blocked_until_relog", "/transactions_blocked_by/reason"] {
+        assert!(parse(json!({"state":{"pointer":pointer,"exists":true}})).is_none(), "{pointer}");
+    }
+    for pointer in ["/session", "/zone_epoch", "/revision", "/clockwork"] {
+        assert!(parse(json!({"state":{"pointer":pointer,"exists":true}})).is_some(), "{pointer}");
+    }
+}
+
+#[tokio::test]
+async fn an_expired_any_with_an_evicted_event_is_a_gap() {
+    let control = control(4);
+    let cursor = control.state()["event_cursor"].as_str().unwrap().to_owned();
+    control.publish_event(json!({"kind":"target"}));
+    for _ in 0..8 {
+        control.publish_event(json!({"kind":"unrelated"}));
+    }
+    let until = json!({"any":[{"event":{"kind":"target"},"after":cursor},{"command":"never","terminal":true}]});
+    let (_, body) = wait(&control, until, 50).await;
+    assert_eq!((body["result"].clone(), body["gap_after"].clone()), (json!("gap"), json!(cursor)));
+}
+
+#[test]
+fn a_timeout_cursor_never_passes_an_evicted_event() {
+    // Ring of one: what came after the deadline is evicted before the reply is built.
+    let control = fresh(1);
+    let start = control.shared.journal.lock().unwrap().sequence;
+    let now = control.now_ns();
+    let (mut quiet, mut quiet_reply) = waiter(&control, json!({"command":"never","terminal":true}), now, now + 1_000_000);
+    std::thread::sleep(Duration::from_millis(2));
+    control.publish_event(json!({"kind":"target"}));
+    control.publish_event(json!({"kind":"unrelated"}));
+    assert!(finish(&control.shared, &mut quiet, &take(&control, &["never"], None)));
+    let body = reply(&mut quiet_reply);
+    assert_eq!(body["result"], "timeout");
+    // Chained from here, the next wait reports the eviction as a gap.
+    assert_eq!(body["cursor"], json!(format!("session:{start}")));
+}
+
+#[tokio::test]
+async fn a_reply_holds_its_slot_until_its_body_is_read() {
+    let control = control(64);
+    let response = control
+        .router()
+        .oneshot(request(json!({"timeout_ms":1000,"until":{"state":{"pointer":"/phase","eq":"ready"}}}).to_string()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let length: usize = response.headers()["content-length"].to_str().unwrap().parse().unwrap();
+    assert_eq!(control.shared.wait.permits.available_permits(), WAIT_LIMIT - 1);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 22).await.unwrap();
+    assert_eq!(bytes.len(), length);
+    assert_eq!(control.shared.wait.permits.available_permits(), WAIT_LIMIT);
+}
+
+#[test]
+fn a_match_names_the_status_that_satisfied_it() {
+    let control = control(64);
+    admit(&control, "c");
+    let now = control.now_ns();
+    let (mut accepted, mut accepted_reply) = waiter(&control, json!({"command":"c","status":["accepted"]}), now, now + 1_000_000_000);
+    let before = take(&control, &["c"], None);
+    control.publish_outcome("c", CommandStatus::Refused, Some("not_ready".into()), None).unwrap();
+    assert!(finish(&control.shared, &mut accepted, &before));
+    let body = reply(&mut accepted_reply);
+    assert_eq!(body["result"], "satisfied");
+    assert_eq!((body["matches"][0]["status"].clone(), body["matches"][0]["command"]["status"].clone()), (json!("accepted"), json!("refused")));
+}
+
+#[test]
+fn an_id_admitted_after_the_deadline_and_evicted_is_still_unknown() {
+    let control = Control::new("session".into(), "token".into(), 1, 64).unwrap();
+    control.publish_state(1, json!({"phase":"ready"})).unwrap();
+    control.set_ready(true);
+    let now = control.now_ns();
+    let (mut late, mut late_reply) = waiter(&control, json!({"command":"late","terminal":true}), now, now + 1);
+    std::thread::sleep(Duration::from_millis(2));
+    for id in ["late", "newer"] {
+        admit(&control, id);
+        control.publish_outcome(id, CommandStatus::Confirmed, None, Some(json!({"kind":"fixture"}))).unwrap();
+    }
+    assert!(control.command("late").is_none(), "late must be evicted");
+    assert!(finish(&control.shared, &mut late, &take(&control, &["late"], None)));
+    assert_eq!(reply(&mut late_reply)["unknown_commands"], json!(["late"]));
+}
+
+#[tokio::test]
+async fn a_zone_fence_wakes_a_wait() {
+    let control = control(64);
+    let task = {
+        let control = control.clone();
+        tokio::spawn(async move { wait(&control, json!({"state":{"pointer":"/zone_epoch","eq":2}}), 5_000).await })
+    };
+    registered(&control, 1).await;
+    let fenced = std::time::Instant::now();
+    control.fence_zone(2).unwrap();
+    assert_eq!(task.await.unwrap().1["result"], "satisfied");
+    assert!(fenced.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
+fn every_comparison_holds_and_fails() {
+    let snap = snapshot(vec![], false, 0);
+    let mut snap = snap;
+    snap.state = Arc::new(json!({"n":5,"s":"b","p":[3,4,0]}));
+    let seen = seen(&snap);
+    let view = View { snapshot: &snap, state: Some(&seen), deadline_ns: 1, last: false };
+    let check = |op: &str, value: Value, pointer: &str| {
+        parse(json!({"state":{"pointer":pointer,op:value}})).unwrap().evaluate(&view, "/u", &mut Vec::new()) == Outcome::Satisfied
+    };
+    for (op, yes, no) in [
+        ("eq", json!(5.0), json!(6)),
+        ("ne", json!(6), json!(5)),
+        ("lt", json!(6), json!(5)),
+        ("le", json!(5), json!(4)),
+        ("gt", json!(4), json!(5)),
+        ("ge", json!(5), json!(6)),
+    ] {
+        assert!(check(op, yes.clone(), "/n") && !check(op, no.clone(), "/n"), "{op}");
+    }
+    // Orderings take numbers only.
+    assert!(parse(json!({"state":{"pointer":"/s","lt":"c"}})).is_none());
+    assert!(check("exists", json!(true), "/s") && check("exists", json!(false), "/x") && !check("exists", json!(true), "/x"));
+    assert!(check("within", json!({"point":[0,0],"radius":5}), "/p") && !check("within", json!({"point":[0,0],"radius":4.9}), "/p"));
+    // A type mismatch is false for an ordering.
+    assert!(!check("lt", json!(6), "/s"));
+}
+
 #[tokio::test]
 async fn a_dropped_wait_frees_its_slot_at_once() {
     let control = control(64);
@@ -589,10 +751,17 @@ fn a_large_matched_receipt_is_cloned_once_per_take() {
     admit(&control, "c");
     let rows: Vec<_> = (0..4096).map(|i| json!({"x":i,"y":i+1,"z":i+2})).collect();
     control.publish_outcome("c", CommandStatus::Confirmed, None, Some(json!({"kind":"fixture","rows":rows}))).unwrap();
-    let mut matches = vec![json!({"path":"/until","command_id":"c"}); MAX_NODES - 4];
-    matched_receipts(&control.shared, &mut matches);
-    assert!(matches.iter().all(|m| m["command"]["id"] == "c" && m.get("command_id").is_none()));
-    // The take is measured: one receipt clone, like a GET of it.
+    admit(&control, "d");
+    control.publish_outcome("d", CommandStatus::Confirmed, None, Some(json!({"kind":"fixture"}))).unwrap();
+    // 28 leaves naming two receipts: one take, two clones, matches rendered after it.
+    let mut matches = vec![json!({"path":"/until","command_id":"c","status":"confirmed"}); 27];
+    matches.push(json!({"path":"/until","command_id":"d","status":"confirmed"}));
+    let before = control.shared.wait.receipt_clones.load(Atomic::Relaxed);
+    finish_take(&control.shared, &mut matches, None, 0);
+    assert_eq!(control.shared.wait.receipt_clones.load(Atomic::Relaxed) - before, 2);
+    assert!(matches[..27].iter().all(|m| m["command"]["id"] == "c" && m.get("command_id").is_none()));
+    assert_eq!(matches[27]["command"]["id"], "d");
+    // The take is measured.
     assert!(control.longest_wait_take_ns() > 0);
 }
 
@@ -601,10 +770,10 @@ fn the_streamed_state_reply_equals_the_copied_one() {
     let control = control(64);
     control.publish_state(1, json!({"zone_epoch":"host-value","alpha":1,"self":{"a":[1,2]},"zz":null,"revision":"x"})).unwrap();
     let snap = take(&control, &[], None);
-    let streamed = serde_json::to_vec(&state_reply(&control.shared, &snap, snap.sequence, &snap.state)).unwrap();
+    let streamed = serde_json::to_vec(&state_reply(&control.shared, &snap, snap.sequence, &seen(&snap))).unwrap();
     let mut copied = (*snap.state).clone();
     let object = copied.as_object_mut().unwrap();
-    for (key, value) in state_reply(&control.shared, &snap, snap.sequence, &snap.state).meta {
+    for (key, value) in state_reply(&control.shared, &snap, snap.sequence, &seen(&snap)).meta {
         object.insert(key.into(), value);
     }
     assert_eq!(String::from_utf8(streamed).unwrap(), serde_json::to_string(&copied).unwrap());
@@ -764,11 +933,15 @@ async fn stress(workers: usize, waits_on: bool) {
             assert_eq!(reply["result"], "satisfied", "{reply}");
             assert_eq!(reply["matches"].as_array().unwrap().len(), 26);
             assert_eq!(reply["state"]["phase"], "ready");
+            // The whole state and the full receipts, not a reduced reply.
+            assert_eq!(reply["state"]["nearby"]["entities"].as_array().unwrap().len(), 256);
+            assert!(reply["matches"].as_array().unwrap().iter().filter(|m| m.get("command").is_some())
+                .all(|m| m["command"]["evidence"]["packets"].as_array().is_some_and(|p| p.len() == 64)));
             newest = reply["cursor"].as_str().unwrap().rsplit_once(':').unwrap().1.parse().unwrap();
             mark = reply["matches"].as_array().unwrap().iter()
                 .find_map(|m| m["event"]["n"].as_u64()).unwrap() + 1;
             finished += 1;
-            scanned += 30_000;
+            scanned = 30_000;
         }
         (finished, scanned)
     });
@@ -867,7 +1040,7 @@ async fn stress(workers: usize, waits_on: bool) {
     let max = |samples: &[Duration]| *samples.iter().max().unwrap();
     let take = Duration::from_nanos(control.longest_wait_take_ns());
     let label = if waits_on {
-        format!("WAIT_STRESS 15 maximal waits + {finished} finished waits ({scanned} events read)")
+        format!("WAIT_STRESS 15 maximal waits + {finished} finished waits (each from {scanned} events back)")
     } else {
         "WAIT_STRESS_CONTROL no waits".to_owned()
     };

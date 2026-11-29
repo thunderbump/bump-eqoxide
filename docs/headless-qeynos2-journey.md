@@ -13,7 +13,7 @@ before continuing. Issuing the same operation under a fresh command ID would sta
 
 `wait_on RECEIPT PREDICATE` waits on a predicate written as a jq program in which `$id` is the
 receipt's command ID. It passes the receipt's `event_cursor` as `$after`, so an event leaf sees
-every event from the command's admission on. `wait_state PREDICATE` waits on plain JSON. State
+every event after the command's admission event. `wait_state PREDICATE` waits on plain JSON. State
 leaves are level-triggered, so each one below waits for a condition that persists once reached.
 
 ```bash

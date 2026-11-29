@@ -1007,9 +1007,11 @@ no API worker, so a two-minute wait does not slow other routes.
   equality; numbers compare by value, so `90` matches `90.0`.
 - `{"state":{"pointer":"/json/pointer","OP":VALUE}}`, where `OP` is `eq`, `ne`, `lt`, `le`, `gt`,
   `ge`, `exists` or `within` (`{"point":[x,y]|[x,y,z],"radius":R}`, 2-D when the point has two
-  coordinates). A missing pointer or a type mismatch is false, except for `exists`. The pointer
-  reads the same object `GET /v2/player/state` returns, including `session`, `zone_epoch`,
-  `revision`, `event_cursor` and `clock_ms`.
+  coordinates). `lt`, `le`, `gt` and `ge` take a number. A missing pointer or a type mismatch is
+  false, except for `exists`. The pointer reads the same object `GET /v2/player/state` returns,
+  including `session`, `zone_epoch` and `revision`. The keys that object computes when it is read
+  (`event_cursor`, `clock_ms`, `transactions_blocked_until_relog`, `transactions_blocked_by`) are
+  refused with 400: no deadline can date them. Wait on events or receipts instead.
 - `{"all":[...]}` and `{"any":[...]}` combine nodes.
 
 **What each leaf can miss.**
@@ -1058,9 +1060,11 @@ no API worker, so a two-minute wait does not slow other routes.
 **Response.** HTTP 200 with
 `{"result":"satisfied"|"timeout"|"impossible"|"gap","at_ms","state","matches","cursor","detail"}`
 plus `notes` and `unknown_commands` on a timeout and `gap_after` on a gap. `state` is the full
-state the predicate was decided against: the newest one published before the deadline, or the
-newest one if the wait saw none from before it. Each `matches` entry is `{"path","command"}` with the
-receipt, or `{"path","event","cursor"}`. The top-level `cursor` is the newest event cursor; to
+state the predicate was decided against, with its `zone_epoch` and `revision`: the newest one
+from before the deadline, or the newest one if the wait saw none from before it. Each `matches`
+entry is `{"path","command","status"}` or `{"path","event","cursor"}`. `status` is the status that
+satisfied the leaf; `command` is the receipt as read when the reply was built, which can have moved
+on from a non-terminal status. The top-level `cursor` is the newest event cursor; to
 chain waits without skipping events, pass a matched event's own `cursor` as the next `after`.
 
 **Limits.** Each is a 400 `invalid_predicate` before any evaluation, except the last.
@@ -1075,13 +1079,16 @@ chain waits without skipping events, pass a matched event's own `cursor` as the 
 | `timeout_ms` | 1-120 000 |
 | Concurrent waits | 16; the 17th gets 429 `wait_limit_reached` |
 
-Waits are evaluated on one `wait-eval` thread, never on the host loop or an API worker. Each check
-takes the journal lock once for all waits and copies only handles: one state `Arc`, a status
-summary per distinct command ID (at most 16 waits × 28 leaves = 448), and at most 256 event
-`Arc`s; command IDs are hashed before the lock is taken. A finished wait then takes the lock once
-per distinct matched receipt, copying it exactly as `GET /v2/player/commands/ID` does, and a
-timeout once more for a binary search of the buffer. Replies are written from the shared state
-handle without copying the state. The committed
+Waits are evaluated on one `wait-eval` thread, never on the host loop or an API worker. Each
+check takes the journal lock once for all waits and copies only handles: one state `Arc`, a
+status summary per distinct command ID (at most 16 waits × 28 leaves = 448), and at most 256
+event `Arc`s; command IDs are hashed before the lock is taken. A wait that must read further back
+than 256 events takes the lock again for each further 256, with the API and host free between
+takes. A finished wait takes the lock once more: it copies its distinct matched receipts (at most
+28), each exactly as `GET /v2/player/commands/ID` does, and for a timeout finds the deadline's
+cursor by a binary search of the buffer. Replies are written from the shared state handle without
+copying the state, and sent in 64 KiB pieces; the wait keeps its slot until its reply has been
+read, so slow readers cannot hold more than 16 replies. The committed
 stress test holds 16 maximal waits against a 70 KB state and 1000 events/s and bounds cheap
 request latency, host-tick lateness and work, and `publish_state` at 5 ms each, and one journal
 take at 1 ms. That 5 ms is the bound under the test's setup (a debug build in the pinned
