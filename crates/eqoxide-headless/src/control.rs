@@ -622,7 +622,7 @@ impl Control {
         self.publish_outcome_inner(id, status, reason, detail, evidence, false)
     }
 
-    pub(crate) fn publish_parcel_buy_shop_end(&self, id: &str) -> Result<CommandReceipt, String> {
+    pub(crate) fn publish_parcel_buy_ambiguous(&self, id: &str) -> Result<CommandReceipt, String> {
         self.publish_outcome_inner(
             id, CommandStatus::Unknown, Some("attribution_ambiguous".into()), None, None, true,
         )
@@ -635,7 +635,7 @@ impl Control {
         reason: Option<String>,
         detail: Option<String>,
         evidence: Option<Value>,
-        parcel_buy_shop_end: bool,
+        parcel_buy_ambiguous: bool,
     ) -> Result<CommandReceipt, String> {
         if matches!(
             status,
@@ -696,7 +696,7 @@ impl Control {
         entry.receipt.updated_at_ms = now_ms;
         let next = entry.receipt.clone();
         if next.terminal {
-            self.retire_locked(&mut journal, id, parcel_buy_shop_end);
+            self.retire_locked(&mut journal, id, parcel_buy_ambiguous);
         }
         self.event_locked(&mut journal, json!({"kind":"command","command":next}));
         Ok(next)
@@ -764,7 +764,7 @@ impl Control {
     }
 
     /// A receipt just became terminal: it leaves the live set and joins the eviction queue.
-    fn retire_locked(&self, journal: &mut Journal, id: &str, parcel_buy_shop_end: bool) {
+    fn retire_locked(&self, journal: &mut Journal, id: &str, parcel_buy_ambiguous: bool) {
         if journal.live.remove(id) {
             journal.retained.push_back(id.to_owned());
             if let Some(entry) = journal.entries.get_mut(id) {
@@ -774,7 +774,7 @@ impl Control {
                     }
                     if request.operation.changes_inventory()
                         && !matches!(request.operation, Operation::InventoryMove { .. })
-                        && !(parcel_buy_shop_end && matches!(request.operation, Operation::Buy { .. }))
+                        && !(parcel_buy_ambiguous && matches!(request.operation, Operation::Buy { .. }))
                         && entry.receipt.status == CommandStatus::Unknown
                         && claim.inventory_send() != InventorySend::None
                         && journal.inventory_uncertainty.is_none()

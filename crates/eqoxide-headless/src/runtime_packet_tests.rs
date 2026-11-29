@@ -2985,8 +2985,12 @@ async fn confirm_v2_loot(session: &mut Session, loot: &mut LootFixture, corpse_i
 }
 
 fn receive_merchant_tabs(session: &mut Session, tabs: Option<u32>) {
+    receive_merchant_tabs_for(session, 8, tabs);
+}
+
+fn receive_merchant_tabs_for(session: &mut Session, merchant: u32, tabs: Option<u32>) {
     let mut reply = [0; 24];
-    reply[..4].copy_from_slice(&8u32.to_le_bytes());
+    reply[..4].copy_from_slice(&merchant.to_le_bytes());
     reply[8..12].copy_from_slice(&1u32.to_le_bytes());
     let len = if let Some(tabs) = tabs {
         reply[16..20].copy_from_slice(&tabs.to_le_bytes());
@@ -3011,6 +3015,8 @@ async fn shop_end_buy_refusal_requires_known_nonparcel_window_and_no_other_reque
         (Some(1), "ui-buy", "attribution_ambiguous"),
         (Some(1), "ui-sell", "attribution_ambiguous"),
         (Some(1), "shop-end", "attribution_ambiguous"),
+        (Some(1), "nonempty", "attribution_ambiguous"),
+        (Some(1), "different-merchant", "attribution_ambiguous"),
     ] {
         let mut session = Session::new().await;
         receive_merchant_tabs(&mut session, tabs);
@@ -3029,8 +3035,12 @@ async fn shop_end_buy_refusal_requires_known_nonparcel_window_and_no_other_reque
         if matches!(outstanding, "ui-buy" | "ui-sell") {
             receive_merchant_tabs(&mut session, tabs);
         }
+        if outstanding == "different-merchant" {
+            receive_merchant_tabs_for(&mut session, 9, Some(1));
+        }
+        let payload: &[u8] = if outstanding == "nonempty" { &[1] } else { &[] };
         receive_shop_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
-            OP_SHOP_END_CONFIRM, &[]);
+            OP_SHOP_END_CONFIRM, payload);
         let completion = session.host.completions.1.recv().await.unwrap();
         session.host.apply_completion(completion);
         session.assert_packets("buy", &[OP_SHOP_REQUEST, OP_SHOP_PLAYER_BUY]).await;
@@ -3039,7 +3049,7 @@ async fn shop_end_buy_refusal_requires_known_nonparcel_window_and_no_other_reque
             assert_transaction_block(&session, Value::Null);
         } else {
             session.assert_outcome("buy", Status::Unknown, expected);
-            let blocked = if tabs == Some(1) {
+            let blocked = if tabs == Some(1) && outstanding != "different-merchant" {
                 json!({"command":"buy","reason":expected})
             } else {
                 Value::Null
@@ -3145,8 +3155,13 @@ async fn an_unsent_claim_fenced_to_unknown_never_blocks_or_sends() {
 }
 
 async fn confirm_v2_buy(session: &mut Session, id: &str) {
+    confirm_v2_buy_with_tabs(session, id, 1).await;
+}
+
+async fn confirm_v2_buy_with_tabs(session: &mut Session, id: &str, tabs: u32) {
     session.dispatch(id, json!({"kind":"buy","slot":2,"quantity":1})).await;
     session.drain();
+    receive_merchant_tabs(session, Some(tabs));
     let mut echo = [0; 32];
     echo[..4].copy_from_slice(&8u32.to_le_bytes());
     echo[8..12].copy_from_slice(&2u32.to_le_bytes());
@@ -3160,6 +3175,7 @@ async fn confirm_v2_buy(session: &mut Session, id: &str) {
 
 async fn confirm_v2_sell(session: &mut Session, id: &str, slot: i16) {
     send_sell(session, id, slot).await;
+    receive_merchant_tabs(session, Some(1));
     assert_transaction_block(session, Value::Null);
     receive_sell_echo(session, 8, slot);
     session.host.update_knowledge(&session.gs);
@@ -3218,7 +3234,11 @@ async fn v2_only_loots_buys_and_sells_keep_transactions_open() {
     confirm_v2_buy(&mut session, "buy-3").await;
     confirm_v2_sell(&mut session, "sell-2", 24).await;
     parcel_buy_with_empty_shop_end(&mut session, Some(5)).await;
-    assert_transaction_block(&session, Value::Null);
+    retry_parcel_buy(&mut session, "later").await;
+    let item = inventory_resync_item(25, 24001);
+    receive_gameplay_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
+        OP_ITEM_PACKET, &item);
+    assert!(session.gs.inventory.iter().any(|item| item.slot == 25 && item.item_id == 24001));
     confirm_v2_loot(&mut session, &mut loot, 12).await;
 }
 
@@ -3408,14 +3428,166 @@ async fn late_parcel_echo_updates_inventory_without_revising_the_receipt() {
 async fn late_parcel_echo_never_confirms_a_later_same_key_buy() {
     let mut session = Session::new().await;
     parcel_buy_with_empty_shop_end(&mut session, Some(5)).await;
+    retry_parcel_buy(&mut session, "later").await;
+    // The first shared echo answered the old purchase or its retry. The remaining
+    // unidentified key must still guard a second retry.
+    retry_parcel_buy(&mut session, "later-again").await;
+    receive_parcel_buy_echo(&mut session);
+    assert_transaction_block(&session, Value::Null);
     receive_merchant_tabs(&mut session, Some(5));
-    session.dispatch("later", json!({"kind":"buy","slot":2,"quantity":1})).await;
+    confirm_v2_buy_with_tabs(&mut session, "after-uncontested-echo", 5).await;
+}
+
+async fn retry_parcel_buy(session: &mut Session, id: &str) {
+    receive_shop_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
+        OP_SHOP_END_CONFIRM, &[]);
+    receive_merchant_tabs(session, Some(5));
+    session.dispatch(id, json!({"kind":"buy","slot":2,"quantity":1})).await;
     session.drain();
-    for _ in 0..2 {
-        receive_parcel_buy_echo(&mut session);
-        session.host.control.poll_claims(Instant::now());
-        assert!(session.host.completions.1.try_recv().is_err(), "an echo incorrectly settled the later buy");
-        assert_eq!(session.host.control.command("later").unwrap().status, Status::Sent);
+    receive_merchant_tabs(session, Some(5));
+    receive_parcel_buy_echo(session);
+    let outcome = session.host.completions.1.recv().await.unwrap();
+    session.host.apply_completion(outcome);
+    session.assert_outcome(id, Status::Unknown, "attribution_ambiguous");
+    session.assert_packets(id, &[OP_SHOP_REQUEST, OP_SHOP_PLAYER_BUY]).await;
+    assert_transaction_block(session, Value::Null);
+}
+
+
+async fn open_shop_and_await(session: &mut Session, id: &str, merchant: u16, tabs: Option<u32>) {
+    session.gs.upsert_entity(make_entity(u32::from(merchant), "merchant", 0.0, 0.0, 0.0, true));
+    session.dispatch(id, json!({"kind":"merchant_open","entity_id":merchant})).await;
+    session.drain();
+    receive_merchant_tabs_for(session, merchant.into(), tabs);
+    let completion = session.host.completions.1.recv().await.unwrap();
+    session.host.apply_completion(completion);
+}
+
+#[tokio::test]
+async fn parcel_engagement_survives_regular_open_and_close_until_shop_end() {
+    for initial_tabs in [Some(5), None] {
+        for intervening_end in [false, true] {
+            let mut session = Session::new().await;
+            open_shop_and_await(&mut session, "parcel", 9, initial_tabs).await;
+            open_shop_and_await(&mut session, "regular", 8, Some(1)).await;
+            assert_eq!(session.host.control.command("regular").unwrap().status, Status::Confirmed);
+            session.dispatch("close", json!({"kind":"merchant_close"})).await;
+            session.drain();
+            session.assert_packets("close", &[OP_SHOP_REQUEST]).await;
+            receive_merchant_tabs(&mut session, Some(1)); // Native reopens the regular merchant.
+            session.host.update_knowledge(&session.gs);
+            if intervening_end {
+                receive_shop_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
+                    OP_SHOP_END_CONFIRM, &[]);
+                open_shop_and_await(&mut session, "regular-again", 8, Some(1)).await;
+            }
+            session.dispatch("buy", json!({"kind":"buy","slot":2,"quantity":1})).await;
+            session.drain();
+            receive_merchant_tabs(&mut session, Some(1));
+            receive_shop_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
+                OP_SHOP_END_CONFIRM, &[]);
+            let completion = session.host.completions.1.recv().await.unwrap();
+            session.host.apply_completion(completion);
+            if intervening_end {
+                session.assert_outcome("buy", Status::Refused, "server_refused");
+            } else {
+                session.assert_outcome("buy", Status::Unknown, "attribution_ambiguous");
+            }
+            assert_transaction_block(&session, Value::Null);
+        }
     }
-    session.assert_packets("later", &[OP_SHOP_REQUEST, OP_SHOP_PLAYER_BUY]).await;
+}
+
+#[tokio::test]
+async fn merchant_open_does_not_own_an_unanswered_closes_echo() {
+    let mut session = Session::new().await;
+    session.dispatch("close", json!({"kind":"merchant_close"})).await;
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.assert_packets("close", &[OP_SHOP_REQUEST]).await;
+
+    open_shop_and_await(&mut session, "open", 8, Some(1)).await;
+    session.assert_outcome("open", Status::Unknown, "attribution_ambiguous");
+    session.assert_packets("open", &[OP_SHOP_REQUEST]).await;
+    receive_merchant_tabs(&mut session, Some(1)); // The outstanding reply answers one more key.
+    open_shop_and_await(&mut session, "open-after-answers", 8, Some(1)).await;
+    assert_eq!(session.host.control.command("open-after-answers").unwrap().status, Status::Confirmed);
+    assert_transaction_block(&session, Value::Null);
+}
+
+#[tokio::test]
+async fn parcel_retry_key_clears_on_zone_change() {
+    let mut session = Session::new().await;
+    parcel_buy_with_empty_shop_end(&mut session, Some(5)).await;
+    session.gs.zone_epoch += 1;
+    session.host.epoch = session.gs.zone_epoch;
+    session.host.control.fence_zone(session.host.epoch).unwrap();
+    session.drain();
+    receive_merchant_tabs(&mut session, Some(5));
+    confirm_v2_buy_with_tabs(&mut session, "after-zone", 5).await;
+}
+
+#[tokio::test]
+async fn move_resync_can_be_attributed_again_in_a_new_zone() {
+    let mut session = Session::new().await;
+    session.dispatch("old", move_item(23, 24)).await;
+    session.drain();
+    settle_silent_move(&mut session, "old").await;
+    session.gs.zone_epoch += 1;
+    session.host.epoch = session.gs.zone_epoch;
+    session.host.control.fence_zone(session.host.epoch).unwrap();
+    session.drain();
+    session.dispatch("new-zone-move", move_item(24, 23)).await;
+    session.drain();
+    receive_move_resync(&mut session);
+    session.assert_outcome("new-zone-move", Status::Refused, "server_refused");
+}
+
+#[tokio::test]
+async fn answered_open_and_buy_prepare_allow_a_normal_buy_refusal() {
+    let mut session = Session::new().await;
+    open_shop_and_await(&mut session, "open", 8, Some(1)).await;
+    assert_eq!(session.host.control.command("open").unwrap().status, Status::Confirmed);
+    session.dispatch("buy", json!({"kind":"buy","slot":2,"quantity":1})).await;
+    session.drain();
+    receive_merchant_tabs(&mut session, Some(1));
+    receive_shop_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
+        OP_SHOP_END_CONFIRM, &[]);
+    let completion = session.host.completions.1.recv().await.unwrap();
+    session.host.apply_completion(completion);
+    session.assert_outcome("buy", Status::Refused, "server_refused");
+    assert_transaction_block(&session, Value::Null);
+}
+
+#[tokio::test]
+async fn merchant_open_does_not_own_a_later_overlapping_requests_echo() {
+    let mut session = Session::new().await;
+    session.dispatch("open", json!({"kind":"merchant_open","entity_id":8})).await;
+    session.drain();
+    assert!(session.host.command.request_merchant_trade(eqoxide_ipc::TradeCmd::Open(8)));
+    session.drain();
+    receive_merchant_tabs(&mut session, Some(1));
+    let completion = session.host.completions.1.recv().await.unwrap();
+    session.host.apply_completion(completion);
+    session.assert_outcome("open", Status::Unknown, "attribution_ambiguous");
+    session.assert_packets("open", &[OP_SHOP_REQUEST]).await;
+}
+
+#[tokio::test]
+async fn overlapping_scribe_or_give_resync_does_not_refuse_a_v2_move() {
+    for scribe in [false, true] {
+        let mut session = Session::new().await;
+        session.dispatch("move", move_item(23, 24)).await;
+        session.drain();
+        if scribe {
+            assert!(session.host.command.request_mem_spell(2, 202, 0, Some(23)));
+        } else {
+            tokio::time::sleep(Duration::from_millis(175)).await; // Give drains on the 150 ms cadence.
+            assert!(session.host.command.request_give(8, 23));
+        }
+        session.drain();
+        receive_move_resync(&mut session);
+        assert!(!session.host.control.command("move").unwrap().terminal, "scribe={scribe}");
+        settle_silent_move(&mut session, "move").await;
+    }
 }

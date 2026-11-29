@@ -146,8 +146,8 @@ struct Host {
 }
 impl Host {
     fn apply_completion(&mut self, done: Completion) {
-        if done.parcel_buy_shop_end {
-            let _ = self.control.publish_parcel_buy_shop_end(&done.id);
+        if done.parcel_buy_ambiguous {
+            let _ = self.control.publish_parcel_buy_ambiguous(&done.id);
         } else {
             let _ = self.control.publish_outcome_with_detail(&done.id, done.status, done.reason, done.detail, done.evidence);
         }
@@ -958,7 +958,7 @@ struct Completion {
     reason: Option<String>,
     detail: Option<String>,
     evidence: Option<Value>,
-    parcel_buy_shop_end: bool,
+    parcel_buy_ambiguous: bool,
 }
 type Completions = (
     tokio::sync::mpsc::UnboundedSender<Completion>,
@@ -984,7 +984,7 @@ async fn await_outcome<T: serde::Serialize>(
             let (reason, detail) = if is_code { (text, None) } else { ("server_refused".to_owned(), Some(text)) };
             return Completion {
                 id, status: Status::Refused, reason: Some(reason), detail, evidence: None,
-                parcel_buy_shop_end: false,
+                parcel_buy_ambiguous: false,
             };
         }
         Ok(Ok(ipc::CommandResult::Unconfirmed) | Err(_)) => (
@@ -1002,14 +1002,14 @@ async fn await_outcome<T: serde::Serialize>(
             Some("attribution_ambiguous".into()),
             None,
         ),
-        Ok(Ok(ipc::CommandResult::ParcelBuyShopEnd)) => {
+        Ok(Ok(ipc::CommandResult::ParcelBuyAmbiguous)) => {
             return Completion {
                 id, status: Status::Unknown, reason: Some("attribution_ambiguous".into()),
-                detail: None, evidence: None, parcel_buy_shop_end: true,
+                detail: None, evidence: None, parcel_buy_ambiguous: true,
             };
         }
     };
-    Completion { id, status, reason, detail: None, evidence, parcel_buy_shop_end: false }
+    Completion { id, status, reason, detail: None, evidence, parcel_buy_ambiguous: false }
 }
 
 fn load_collision(dir: &std::path::Path, zone: &str) -> Result<(Arc<Collision>, Value), String> {
