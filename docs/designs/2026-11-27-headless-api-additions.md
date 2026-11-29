@@ -235,7 +235,11 @@ These replace `outcome_timeout`, `no_correlated_server_receipt_relog_before_anot
 - A receipt that owes a completion cannot be evicted.
 - A refused operation owes none.
 - An interruption's completion (fence, death, lifecycle start, supersession) is written by the
-  host in the same tick as the cause, so no receipt waits for an event that never comes.
+  host in the same tick as the cause, so no receipt waits for an event that never comes. A
+  completion that must name a packet (goto's rest update after a stop, sit or camp, or a rest
+  deferred to landing) may trail its cause by a bounded wait; if the packet does not come, the
+  completion is written with that field null and `rest_update_missing` gives why (coordination,
+  2026-11-28).
 
 ## A3. Command identity and journal (central-6ly1.1)
 
@@ -430,8 +434,9 @@ A handled SIGTERM exits 0, so supervisors need no special case. The EXIT line di
   through the A6 path.
 - Geometry loads on a blocking task keyed by zone epoch. The host stays not Ready until the load
   for the current epoch finishes, and a result for an older epoch is discarded.
-- `move_for` and `goto` deadlines count accumulated physics time, with each step clamped to 50 ms,
-  so a stall cannot shorten movement.
+- `goto` deadlines count accumulated physics time, with each step clamped to 50 ms, so a stall
+  cannot shorten movement. `move_for` stays on the wall clock for now (central-6ly1.4 shipped
+  goto only); moving it is .11 work.
 - The attack lease moves from the host (`Host::attack_until` today) into the network owner, on its
   monotonic clock, so a host stall cannot leave the server swinging. This is named work for .7 and
   .11.
@@ -576,6 +581,12 @@ Behaviour:
   `seq` of the owned rest update, matchable to the wire packet, or null). The protocol has no
   acknowledgement of a client position (OP_ClientUpdate is unreliable), so no server-acknowledged
   position is claimed.
+- A server correction restarts the blocked window, so under continuous corrections a goto never
+  reports `blocked` and ends `timeout` with a high `corrections` count.
+- No rest update is sent while airborne (jumping or falling; a swimming or levitating body is not
+  airborne). A stop or goto end while airborne defers its owned rest to landing, and the
+  completion names that packet. Position updates continue as `moving` during the arc. A
+  zero-delta rest at a jump's apex would report a stop in mid-air (coordination, 2026-11-28).
 - At an obstacle: it keeps the straight line and the controller's existing collision. It slides
   along walls, steps up to STEP_UP, and auto-hops low barriers on its cooldown. It does not avoid
   ledges: it walks off and falls. In water it moves with the controller's surface swim. A server
