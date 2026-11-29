@@ -33,7 +33,14 @@ if [ -n "${FIXTURE_EXIT:-}" ]; then
 fi
 PORT=${FIXTURE_PORT:-18765}
 printf 'API_PORT=%s\n' "$PORT"
-trap 'exit_record signal_logout 0' TERM
+term() {
+    if [ -n "${FIXTURE_TERM_DELAY:-}" ]; then
+        sleep "$FIXTURE_TERM_DELAY"
+        sleep "$FIXTURE_HOLD_PIPE" &
+    fi
+    exit_record signal_logout 0
+}
+trap term TERM
 if [ "${FIXTURE_TIMEOUT:-}" != 1 ]; then
     printf 'EQOXIDE_READY {"api_port":%s,"session":"%s","zone_epoch":7}\n' "${FIXTURE_READY_PORT:-$PORT}" "${FIXTURE_SESSION:-start-session}"
 fi
@@ -291,7 +298,7 @@ fn a9_launch_default_directory_and_create_profile() {
 #[test]
 fn a9_launch_redacts_echoed_credentials() {
     let fixture = Fixture::new();
-    let reason = json!(PASSWORD).to_string();
+    let reason = json!(format!("failure for {PASSWORD}")).to_string();
     let launch = fixture.launch(
         "run",
         &[
@@ -304,8 +311,8 @@ fn a9_launch_redacts_echoed_credentials() {
     let secret = token(&fixture.dir("run"));
     no_secrets(&launch, &secret);
     no_secrets(&stop, &secret);
-    assert_eq!(output(&launch, 4)["reason"], "[redacted]");
-    assert_eq!(output(&stop, 4)["reason"], "[redacted]");
+    assert_eq!(output(&launch, 4)["reason"], "failure for [redacted]");
+    assert_eq!(output(&stop, 4)["reason"], "failure for [redacted]");
 }
 
 #[test]
@@ -345,7 +352,9 @@ fn a9_client_exit_codes_and_records_survive_launch_and_stop() {
         let dir = fixture.dir(status);
         let expected =
             json!({"status":status,"reason":null,"command_id":null,"observed":null,"clock_ms":19});
-        assert_eq!(output(&launch, code), expected);
+        let mut expected_launch = expected.clone();
+        expected_launch["dir"] = json!(dir);
+        assert_eq!(output(&launch, code), expected_launch);
         assert_eq!(file(&dir.join("exit.json")), expected);
         let stop = fixture.invoke(status, "stop", &[]);
         assert_eq!(output(&stop, code), expected);
@@ -680,7 +689,7 @@ async fn a9_numeric_password_does_not_corrupt_machine_fields() {
     assert_eq!(state["event_cursor"], "fresh-1234:2");
     assert_eq!(
         state["detail"],
-        json!(["[redacted]", "[redacted]", "[redacted]", "reading region 1234",
+        json!(["[redacted]", "[redacted]", "[redacted]", "reading region [redacted]",
                {"message":"[redacted]"}])
     );
     assert!(output(&command, 0)["id"]
@@ -760,7 +769,8 @@ fn a9_stop_waits_for_supervisor_record_after_child_reap() {
         "run",
         &[("FIXTURE_EXIT", "session_lost"), ("FIXTURE_CODE", "5")],
     );
-    let expected = output(&launch, 5);
+    let mut expected = output(&launch, 5);
+    expected.as_object_mut().unwrap().remove("dir");
     let dir = fixture.dir("run");
     fs::rename(dir.join("exit.json"), dir.join("delayed.json")).unwrap();
     let mut child = Command::new(&fixture.ctl)
@@ -815,4 +825,135 @@ fn a9_wait_exit_times_out_without_signaling() {
         "timed out waiting for the A6 exit record"
     );
     assert_eq!(output(&stop, 0)["status"], "signal_logout");
+}
+
+async fn real_router_fixture() -> (
+    Fixture,
+    eqoxide_headless::control::Control,
+    tokio::task::JoinHandle<()>,
+) {
+    let fixture = Fixture::new();
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    output(&fixture.launch("run", &[("FIXTURE_PORT", &port)]), 0);
+    let control = eqoxide_headless::control::Control::new(
+        "start-session".into(),
+        token(&fixture.dir("run")),
+        32,
+        128,
+    )
+    .unwrap();
+    control.publish_state(7, json!({"phase":"ready"})).unwrap();
+    control.set_ready(true);
+    let router = control.router();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (fixture, control, server)
+}
+
+#[tokio::test]
+async fn a9_scrubs_a_password_embedded_in_real_router_diagnostics() {
+    let (fixture, _control, server) = real_router_fixture().await;
+    let secret = token(&fixture.dir("run"));
+    let operation = json!({"heading":90,(PASSWORD):true}).to_string();
+    let result = fixture.call("run", "command", &["face", &operation]).await;
+    fixture.invoke("run", "stop", &[]);
+    server.abort();
+    let reply = output(&result, 4);
+    assert_eq!(reply["reason"], "invalid_operation");
+    assert!(reply["detail"]
+        .as_str()
+        .is_some_and(|text| text.contains("[redacted]")));
+    no_secrets(&result, &secret);
+}
+
+#[test]
+fn a9_keeps_a_machine_reason_that_equals_the_account_name() {
+    let fixture = Fixture::new();
+    write_private(
+        &fixture.dir("account.json"),
+        &json!({"username":"camp","password":PASSWORD}),
+    );
+    let reason = json!("camp").to_string();
+    let result = fixture.launch(
+        "run",
+        &[
+            ("FIXTURE_EXIT", "logout_incomplete"),
+            ("FIXTURE_CODE", "6"),
+            ("FIXTURE_REASON", &reason),
+        ],
+    );
+    let reply = output(&result, 6);
+    assert_eq!(reply["reason"], "camp");
+    assert_eq!(reply["dir"], json!(fixture.dir("run")));
+}
+
+#[tokio::test]
+async fn a9_journey_command_examples_pass_real_router_validation() {
+    use eqoxide_headless::control::CommandStatus;
+    let (fixture, control, server) = real_router_fixture().await;
+    let doc = include_str!("../../../docs/headless-qeynos2-journey.md");
+    let mut count = 0;
+    for line in doc.lines() {
+        let Some((_, command)) = line.split_once("$(command_id ").or_else(|| {
+            line.trim_start()
+                .strip_prefix("command_id ")
+                .map(|cmd| ("", cmd))
+        }) else {
+            continue;
+        };
+        let end = command
+            .find(|ch: char| ch.is_whitespace() || ch == ')')
+            .unwrap_or(command.len());
+        let kind = &command[..end];
+        let rest = command[end..].trim_start();
+        let operation = if let Some(quoted) = rest.strip_prefix('\'') {
+            Some(quoted.split_once('\'').unwrap().0.to_owned())
+        } else if kind == "target" {
+            assert!(rest.contains("'{entity_id:$id}'"));
+            Some(json!({"entity_id":17}).to_string())
+        } else {
+            None
+        };
+        let mut args = vec![kind];
+        args.extend(operation.as_deref());
+        let result = fixture.call("run", "command", &args).await;
+        let receipt = output(&result, 0);
+        assert_eq!(receipt["status"], "accepted", "{line}");
+        control.drain_actions();
+        control
+            .publish_outcome(
+                receipt["id"].as_str().unwrap(),
+                CommandStatus::AppliedLocal,
+                None,
+                Some(json!({"kind":"validation_fixture"})),
+            )
+            .unwrap();
+        count += 1;
+    }
+    assert_eq!(count, 13);
+    assert_eq!(
+        output(&fixture.invoke("run", "stop", &[]), 0)["status"],
+        "signal_logout"
+    );
+    server.abort();
+}
+
+#[test]
+fn a9_live_stop_gives_supervisor_grace_from_the_child_exit() {
+    let fixture = Fixture::new();
+    output(
+        &fixture.launch(
+            "run",
+            &[("FIXTURE_TERM_DELAY", "9.5"), ("FIXTURE_HOLD_PIPE", "0.8")],
+        ),
+        0,
+    );
+    let start = std::time::Instant::now();
+    let result = fixture.invoke("run", "stop", &[]);
+    println!("stop waited {:?} for late A6 record", start.elapsed());
+    assert_eq!(output(&result, 0)["status"], "signal_logout");
 }

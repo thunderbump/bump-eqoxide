@@ -102,7 +102,8 @@ supervisor starts the sibling executable with `api_port: 0`. It checks the bound
 against `EQOXIDE_READY`, saves readiness in `ready.json`, and saves the final `EQOXIDE_EXIT`
 record in `exit.json` and keeps client stderr in the private `client.stderr.log`. Launch prints the directory, bound port, session and initial zone epoch.
 The default launch deadline is 180000 ms. `--timeout-ms` overrides it. On timeout, the
-supervisor continues recording the run and the error includes its directory.
+supervisor continues recording the run and the error includes its directory. If startup ends
+with an A6 exit record, launch prints the record with an added `dir` field.
 
 Use `--dir DIR` on each of the following commands.
 
@@ -127,12 +128,13 @@ includes `id` and `resume`, an argument array such as `["--resume","ID"]`. Use t
 an uncertain transaction.
 
 `stop` checks both the recorded PID and its Linux process start time before signaling.
-It waits for the supervisor's exit record, with a one-second grace period if the verified child
-is already gone. `wait-exit` waits for the file through Linux filesystem notifications and
+After SIGTERM it allows up to 10 seconds for the verified child to exit. Once the child exits,
+or if it was already gone, it allows one more second for the supervisor's A6 record. `wait-exit` waits for the file through Linux filesystem notifications and
 never signals the client. Its timeout exits 4 with `timed out waiting for the A6 exit record`.
 The private run directory and all files stay on disk after stop, camp, and every other exit.
 It contains the account password and API token in `profile.json`. Remove the directory when
-you no longer need the run.
+you no longer need the run. CLI output redacts credential text inside diagnostics and preserves
+paths, identifiers, cursors, and reason codes.
 
 Every public subcommand prints one JSON object. The CLI exits 0 for a successful API response,
 including all four wait results. Local usage errors exit 2, a gone process with no applicable
@@ -461,12 +463,20 @@ Further waits return HTTP 429 `wait_limit_reached`.
   if any child is satisfied. Otherwise it stays pending while a child is pending, then
   reports a gap if any child has one or impossible if every child is impossible.
 
-The endpoint evaluates state publications and events in order. It snapshots shared data under
-the journal mutex and performs predicate evaluation and event scans outside it. An event leaf
-scans the initial retained events once and checks new events as they are published. The
-stress fixture fills the event buffer, drives 16 maximum-size waits concurrently, and requires
-a `publish_state` call to finish in under 5 ms. Only publications before the deadline can
-satisfy a wait.
+The endpoint parses, evaluates, and serializes wait replies on a dedicated thread. The host
+only enqueues shared references under the journal mutex. Work is limited to one frame per
+active wait per scheduler turn. Unchanged predicate inputs are coalesced, and the worker
+drains eligible publications in order, including ones published before the deadline that it
+reads afterward. A matching state that came and went can satisfy the wait. If the queue lost
+that publication, the wait reports a gap.
+
+The latency contract is **at most 5 ms each** for a cheap API request, host-tick lateness,
+and a `publish_state` call under the stress fixture's load. The fixture drives 16 maximum-size
+wait trees, a 70 KB state, a full 32,768-event buffer, and 1,000 events per second with a
+20 ms host tick. It prepares the synthetic states before timing and tests both one and
+two API workers with a separate TCP client. The
+standard `scripts/check-headless-crates` run executes these timing tests serially after the
+regular suite.
 
 Each result returns HTTP 200 with
 `result` (`satisfied`, `impossible`, `timeout` or `gap`), `at_ms`, `state`, `cursor`,
@@ -475,10 +485,15 @@ event payloads. Each entry has a JSON Pointer `path` to the leaf (the root is th
 string), plus `command` or `event`. An event match has its own `cursor`. Chain the next
 wait from that match's cursor to keep buffered events that arrived later. The top-level
 cursor names the newest event at evaluation. A gap adds `gap_after`, the exclusive cursor
-after which the buffer has lost events for the first leaf contributing the gap. The publication
-history retains the 512 most recent state or event updates. If a wait falls behind that history,
-it returns a gap with both `gap_after_revision` and `gap_after` from the last snapshot it captured.
-Malformed predicates and future cursors for the current session return 400 `invalid_predicate`.
+after which the buffer has lost events for the first leaf contributing the gap. A matched event
+remains matched after the event buffer rolls over. Event field comparisons use numeric values.
+
+The publication queue retains no frames while idle. While waits are active, it keeps at most
+512 frames and 32 MiB of conservatively charged retained data. Frames share state allocations.
+The producer drops frames when either bound is reached. If a wait falls behind that queue, it
+returns a gap with both `gap_after_revision` and `gap_after` from the last snapshot it captured.
+The request and the `within` operand must be JSON objects. Malformed predicates and future
+cursors for the current session return 400 `invalid_predicate`.
 
 ### Completions
 
@@ -813,10 +828,10 @@ HTTP errors without a new receipt are listed under [HTTP control](#http-control)
 [outcome-sell]: ../crates/eqoxide-net/src/action_loop.rs#L1316
 [outcome-shop-end]: ../crates/eqoxide-net/src/action_loop.rs#L1389
 [outcome-sell-expire]: ../crates/eqoxide-net/src/action_loop.rs#L1288
-[outcome-poll]: ../crates/eqoxide-headless/src/control.rs#L710
-[outcome-fence]: ../crates/eqoxide-headless/src/control.rs#L564
-[outcome-retire]: ../crates/eqoxide-headless/src/control.rs#L967
-[outcome-admission]: ../crates/eqoxide-headless/src/control.rs#L1291
+[outcome-poll]: ../crates/eqoxide-headless/src/control.rs#L724
+[outcome-fence]: ../crates/eqoxide-headless/src/control.rs#L578
+[outcome-retire]: ../crates/eqoxide-headless/src/control.rs#L981
+[outcome-admission]: ../crates/eqoxide-headless/src/control.rs#L1307
 [outcome-step]: ../crates/eqoxide-headless/src/runtime.rs#L609
 [outcome-supersede]: ../crates/eqoxide-headless/src/runtime.rs#L461
 [outcome-halt]: ../crates/eqoxide-headless/src/runtime.rs#L569

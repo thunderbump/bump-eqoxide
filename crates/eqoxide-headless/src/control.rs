@@ -376,6 +376,7 @@ struct Journal {
     closed: bool,
     revision: u64,
     state: Arc<Value>,
+    state_bytes: usize,
     entries: HashMap<String, Entry>,
     /// Non-terminal entries. Bounded by `LIVE_LIMIT` for ordinary work, together with `owing`.
     live: HashSet<String>,
@@ -417,9 +418,14 @@ struct Shared {
     journal: Mutex<Journal>,
     changed: watch::Sender<u64>,
     wait_changed: watch::Sender<u64>,
-    wait_slots: tokio::sync::Semaphore,
+    wait_slots: Arc<tokio::sync::Semaphore>,
+    wait_worker: wait::Worker,
+    #[cfg(test)]
+    wait_inline: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     wait_probe: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    wait_evaluations: std::sync::atomic::AtomicUsize,
 }
 
 /// Clones share one journal and one action queue. A command ID is never reusable in a session:
@@ -479,9 +485,14 @@ impl Control {
                 started,
                 changed,
                 wait_changed,
-                wait_slots: tokio::sync::Semaphore::new(wait::WAIT_LIMIT),
+                wait_slots: Arc::new(tokio::sync::Semaphore::new(wait::WAIT_LIMIT)),
+                wait_worker: wait::Worker::default(),
+                #[cfg(test)]
+                wait_inline: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 wait_probe: Mutex::new(None),
+                #[cfg(test)]
+                wait_evaluations: std::sync::atomic::AtomicUsize::new(0),
                 mutation: Mutex::new(()),
                 journal: Mutex::new(Journal {
                     zone_epoch: 0,
@@ -489,6 +500,7 @@ impl Control {
                     dead: false,
                     revision: 0,
                     state: Arc::new(json!({"phase":"starting","transactions_blocked_until_relog":false,"transactions_blocked_by":null})),
+                    state_bytes: 1024,
                     entries: HashMap::new(),
                     live: HashSet::new(),
                     owing: HashSet::new(),
@@ -523,7 +535,7 @@ impl Control {
             .route("/v2/player/packets", get(get_packets))
             .route(
                 "/v2/player/wait",
-                post(wait::post_wait).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+                post(wait::post_wait),
             )
             .layer(DefaultBodyLimit::max(16 * 1024))
             .layer(middleware::from_fn_with_state(self.clone(), authenticate))
@@ -546,6 +558,7 @@ impl Control {
         if !state.is_object() {
             return Err("state must be a JSON object".into());
         }
+        let state_bytes = wait::value_charge(&state);
         let _mutation = self.mutation();
         let mut journal = self.journal();
         if zone_epoch < journal.zone_epoch {
@@ -556,6 +569,7 @@ impl Control {
             journal.zone_epoch = zone_epoch;
         }
         journal.state = Arc::new(state);
+        journal.state_bytes = state_bytes;
         journal.revision += 1;
         self.publish_wait_frame(&mut journal, None, None);
         Ok(())
@@ -1000,7 +1014,7 @@ impl Control {
         while journal.retained.len() > self.shared.retain_capacity {
             let Some(old) = journal.retained.pop_front() else { break };
             if let Some(entry) = journal.entries.remove(&old) {
-                journal.wait_history.evicted.push(old.clone());
+                journal.wait_history.evicted(&old);
                 journal.tombstones.insert(digest(old.as_bytes()), Tombstone {
                     payload: entry.payload,
                     status: entry.receipt.status,
@@ -1035,9 +1049,11 @@ impl Control {
     fn publish_wait_frame(
         &self, journal: &mut Journal, event: Option<Arc<PlayerEvent>>, receipt: Option<Arc<CommandReceipt>>,
     ) {
-        let state = wait::StateSnapshot::capture(journal, self.now_ms());
-        let serial = journal.wait_history.push(state, event, receipt);
-        self.shared.wait_changed.send_replace(serial);
+        if journal.wait_history.active() {
+            let state = wait::StateSnapshot::capture(journal, self.now_ms());
+            let serial = journal.wait_history.push(state, event, receipt);
+            self.shared.wait_changed.send_replace(serial);
+        }
     }
 
     /// Fences touch only non-terminal receipts (design A2.2). Never-dispatched work is refused;
@@ -1442,6 +1458,19 @@ async fn get_command(
     control.lookup(&id).map(Json)
 }
 
+fn json_content_type(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<mime::Mime>().ok())
+        // Exactly the test axum's `Json` extractor applies: `application/json` or
+        // `application/*+json`, parameters parsed (quoted values included), lists rejected.
+        .is_some_and(|m| {
+            m.type_() == mime::APPLICATION
+                && (m.subtype() == mime::JSON || m.suffix().is_some_and(|s| s == mime::JSON))
+        })
+}
+
 /// The receipt, plus `event_cursor`: the newest cursor once the command was recorded, so a wait
 /// on its events can pass it as `after` and miss nothing.
 async fn put_command(
@@ -1454,17 +1483,7 @@ async fn put_command(
     if !valid_command_id(&id) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_command_id".into(), None));
     }
-    let json = request
-        .headers()
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<mime::Mime>().ok())
-        // Exactly the test axum's `Json` extractor applies: `application/json` or
-        // `application/*+json`, parameters parsed (quoted values included), lists rejected.
-        .is_some_and(|m| {
-            m.type_() == mime::APPLICATION
-                && (m.subtype() == mime::JSON || m.suffix().is_some_and(|s| s == mime::JSON))
-        });
+    let json = json_content_type(request.headers());
     if !json {
         return Err(ApiError(StatusCode::UNSUPPORTED_MEDIA_TYPE, "content_type_must_be_application_json".into(), None));
     }

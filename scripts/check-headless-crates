@@ -6,7 +6,7 @@ usage() {
   cat <<'EOF'
 Usage: scripts/check-headless-crates [--online]
 
-Runs protocol, networking, HTTP and geometry unit/doc tests in pinned Rust.
+Runs protocol, networking, HTTP and geometry tests, then timed wait tests serially in pinned Rust.
 Default: offline. --online permits Cargo to download missing locked dependencies.
 Requires Docker and the pinned image below, already present locally.
 EQOXIDE_CHECK_CACHE selects a private target and run-log directory; its target/ is
@@ -65,6 +65,7 @@ timeout --signal=TERM --kill-after=30s 900s \
   --workdir /source \
   -e TMPDIR=/work/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/work/target \
   -e CARGO_BUILD_JOBS=2 -e CARGO_BUILD_RUSTC_WRAPPER= -e RUSTFLAGS= -e CARGO_ENCODED_RUSTFLAGS= -e CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never \
-  "$image" cargo test "${cargo_options[@]}" \
-  -p eqoxide-protocol -p eqoxide-net -p eqoxide-http -p eqoxide-zone-geometry -p eqoxide-physics -p eqoxide-headless \
-  -- --test-threads=2 2>&1 | tee "$run_dir/output.log"
+  "$image" bash -ec '
+    cargo test "$@" -p eqoxide-protocol -p eqoxide-net -p eqoxide-http -p eqoxide-zone-geometry -p eqoxide-physics -p eqoxide-headless -- --test-threads=2
+    cargo test "$@" -p eqoxide-headless --lib a5_stress -- --ignored --test-threads=1 --nocapture
+  ' check-headless "${cargo_options[@]}" 2>&1 | tee "$run_dir/output.log"

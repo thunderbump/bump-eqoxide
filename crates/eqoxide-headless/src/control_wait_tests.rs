@@ -12,6 +12,10 @@ fn control(retain: usize, events: usize) -> Control {
         .unwrap();
     control.set_ready(true);
     control
+        .shared
+        .wait_inline
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    control
 }
 
 fn parse(until: Value) -> Option<Node> {
@@ -20,13 +24,12 @@ fn parse(until: Value) -> Option<Node> {
 
 fn evaluate(control: &Control, until: Value) -> Value {
     let mut node = parse(until).unwrap();
-    let (snapshot, _, commands) = initial_snapshot(control, &node);
+    let (snapshot, _, commands) = initial_snapshot(control, &node, false);
     // Unit fixtures never have enough events to require an async yield within the scanner.
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    rt.block_on(seed_events(control, &mut node, &snapshot))
-        .unwrap();
+    rt.block_on(seed_events(control, &mut node, &snapshot));
     evaluate_result(control, &mut node, &snapshot, &commands, None)
         .unwrap_or_else(|matches| timeout_response(control, &snapshot, matches))
 }
@@ -74,7 +77,9 @@ async fn http(control: Control, body: Value, auth: bool) -> (StatusCode, Value) 
         .await
         .unwrap();
     let status = response.status();
-    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
@@ -693,7 +698,7 @@ async fn a5_captures_event_boundary_before_reading_the_body() {
 #[tokio::test(start_paused = true)]
 async fn a5_caps_concurrent_waits_and_releases_cancelled_slots() {
     let control = control(2, 8);
-    let mut waits = (0..WAIT_LIMIT)
+    let mut waits = (0..16)
         .map(|_| {
             Box::pin(wait(
                 control.clone(),
@@ -792,4 +797,504 @@ async fn a5_replays_receipts_and_state_from_the_same_publication() {
     assert_eq!(response["result"], "satisfied");
     assert_eq!(response["matches"][0]["command"]["status"], "accepted");
     assert_eq!(response["state"]["phase"], "fleeting");
+}
+
+fn raw_wait(body: impl Into<Body>) -> Request<Body> {
+    Request::builder()
+        .method(Method::POST)
+        .uri("/v2/player/wait")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer token")
+        .body(body.into())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a5_body_limit_is_exactly_two_mib() {
+    let control = control(2, 8);
+    let mut body =
+        r#"{"timeout_ms":100,"until":{"state":{"pointer":"/phase","eq":"ready"}}}"#.to_owned();
+    body.extend(std::iter::repeat_n(' ', 2 * 1024 * 1024 - body.len()));
+    for (suffix, expected) in [("", StatusCode::OK), (" ", StatusCode::BAD_REQUEST)] {
+        let reply = control
+            .router()
+            .oneshot(raw_wait(format!("{body}{suffix}")))
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), expected);
+    }
+}
+
+#[tokio::test]
+async fn a5_wait_and_within_require_object_shapes() {
+    let control = control(2, 8);
+    for body in [
+        json!([100, {"state":{"pointer":"/phase","eq":"ready"}}]),
+        json!({"timeout_ms":100,"until":{"state":{"pointer":"/point","within":[[3,4],0]}}}),
+    ] {
+        assert_eq!(
+            http(control.clone(), body, true).await,
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"error":"invalid_predicate"})
+            )
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a5_drains_only_publications_before_the_deadline() {
+    let control = control(2, 8);
+    let mut waiter = Box::pin(wait(
+        control.clone(),
+        json!({"state":{"pointer":"/phase","eq":"fleeting"}}),
+        100,
+    ));
+    assert_pending(waiter.as_mut()).await;
+    tokio::time::advance(Duration::from_millis(99)).await;
+    control
+        .publish_state(1, json!({"phase":"fleeting"}))
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(2)).await;
+    control.publish_state(1, json!({"phase":"late"})).unwrap();
+    let (_, reply) = waiter.await;
+    assert_eq!(reply["result"], "satisfied");
+    assert_eq!(reply["state"]["phase"], "fleeting");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a5_matched_event_survives_buffer_rollover() {
+    let control = control(2, 2);
+    let predicate = json!({"all":[
+        {"event":{"kind":"hit"}},
+        {"state":{"pointer":"/phase","eq":"done"}}
+    ]});
+    let mut waiter = Box::pin(wait(control.clone(), predicate, 100));
+    assert_pending(waiter.as_mut()).await;
+    let cursor = control.publish_event(json!({"kind":"hit"}));
+    for _ in 0..8 {
+        control.publish_event(json!({"kind":"noise"}));
+    }
+    control.publish_state(1, json!({"phase":"done"})).unwrap();
+    let (_, reply) = waiter.await;
+    assert_eq!(reply["result"], "satisfied");
+    assert_eq!(reply["matches"][0]["cursor"], cursor);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a5_pending_event_that_keeps_up_survives_buffer_rollover() {
+    let control = control(2, 2);
+    let mut waiter = Box::pin(wait(control.clone(), json!({"event":{"kind":"hit"}}), 100));
+    assert_pending(waiter.as_mut()).await;
+    for _ in 0..8 {
+        control.publish_event(json!({"kind":"noise"}));
+    }
+    let cursor = control.publish_event(json!({"kind":"hit"}));
+    let (_, reply) = waiter.await;
+    assert_eq!(reply["result"], "satisfied");
+    assert_eq!(reply["matches"][0]["cursor"], cursor);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a5_seed_overrun_uses_composite_precedence_and_names_a_lost_event() {
+    for (until, result) in [
+        (
+            json!({"any":[{"state":{"pointer":"/phase","eq":"ready"}},
+                       {"event":{"kind":"missing"},"after":"session:0"}]}),
+            "satisfied",
+        ),
+        (
+            json!({"event":{"kind":"missing"},"after":"session:0"}),
+            "gap",
+        ),
+    ] {
+        let control = control(2, 257);
+        for _ in 0..257 {
+            control.publish_event(json!({"kind":"retained"}));
+        }
+        let mut waiter = Box::pin(wait(control.clone(), until, 100));
+        assert_pending(waiter.as_mut()).await;
+        for _ in 0..257 {
+            control.publish_event(json!({"kind":"overwrote"}));
+        }
+        let (_, reply) = waiter.await;
+        assert_eq!(reply["result"], result, "{reply}");
+        if result == "gap" {
+            assert_eq!(reply["gap_after"], "session:256");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a5_seed_scan_stops_at_the_deadline() {
+    let control = control(2, 1024);
+    for _ in 0..1023 {
+        control.publish_event(json!({"kind":"not_yet"}));
+    }
+    control.publish_event(json!({"kind":"match"}));
+    let mut waiter = Box::pin(wait(
+        control,
+        json!({"event":{"kind":"match"},"after":"session:0"}),
+        10,
+    ));
+    assert_pending(waiter.as_mut()).await;
+    tokio::time::advance(Duration::from_millis(11)).await;
+    assert_eq!(waiter.await.1["result"], "timeout");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a5_coalescing_keeps_transient_relevant_states() {
+    let control = control(2, 8);
+    let mut waiter = Box::pin(wait(
+        control.clone(),
+        json!({"state":{"pointer":"/phase","eq":"fleeting"}}),
+        100,
+    ));
+    assert_pending(waiter.as_mut()).await;
+    for _ in 0..64 {
+        control.publish_event(json!({"kind":"irrelevant"}));
+    }
+    control
+        .publish_state(1, json!({"phase":"fleeting"}))
+        .unwrap();
+    for _ in 0..64 {
+        control.publish_event(json!({"kind":"irrelevant"}));
+    }
+    control.publish_state(1, json!({"phase":"gone"})).unwrap();
+    assert_eq!(waiter.await.1["result"], "satisfied");
+    // The initial snapshot and the matching state need evaluation. Noise does not.
+    assert_eq!(
+        control
+            .shared
+            .wait_evaluations
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a5_queue_is_literally_512_frames_and_overflow_does_not_wait_for_readers() {
+    for (frames, result) in [(512, "satisfied"), (513, "gap")] {
+        let control = control(2, 8);
+        let mut waiter = Box::pin(wait(
+            control.clone(),
+            json!({"state":{"pointer":"/phase","eq":"fleeting"}}),
+            100,
+        ));
+        assert_pending(waiter.as_mut()).await;
+        control
+            .publish_state(1, json!({"phase":"fleeting"}))
+            .unwrap();
+        for _ in 1..frames {
+            let now = std::time::Instant::now();
+            control.publish_state(1, json!({"phase":"gone"})).unwrap();
+            assert!(now.elapsed() <= Duration::from_millis(5));
+        }
+        assert_eq!(waiter.await.1["result"], result);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a5_replay_observes_receipt_eviction() {
+    let control = control(1, 8);
+    admit(&control, "old");
+    settle(&control, "old");
+    let mut waiter = Box::pin(wait(
+        control.clone(),
+        json!({"all":[
+            {"command":"old","terminal":true},
+            {"state":{"pointer":"/phase","eq":"done"}}
+        ]}),
+        100,
+    ));
+    assert_pending(waiter.as_mut()).await;
+    admit(&control, "new");
+    settle(&control, "new");
+    control.publish_state(1, json!({"phase":"done"})).unwrap();
+    assert_eq!(waiter.await.1["result"], "impossible");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a5_zone_epoch_fence_is_a_publication() {
+    let control = control(2, 8);
+    let mut waiter = Box::pin(wait(
+        control.clone(),
+        json!({"state":{"pointer":"/zone_epoch","eq":2}}),
+        100,
+    ));
+    assert_pending(waiter.as_mut()).await;
+    control.fence_zone(2).unwrap();
+    assert_eq!(waiter.await.1["result"], "satisfied");
+}
+
+#[tokio::test]
+async fn a5_event_numbers_compare_by_value() {
+    let control = control(2, 8);
+    control.publish_event(json!({"kind":"amount","amount":90.0}));
+    let reply = wait(
+        control,
+        json!({"event":{"kind":"amount","amount":90},"after":"session:0"}),
+        100,
+    )
+    .await;
+    assert_eq!(reply.1["result"], "satisfied");
+}
+
+fn large_state(tick: u64) -> Value {
+    let entities: Vec<_> = (0..256)
+        .map(|id| {
+            json!({
+                "id":id,"name":format!("a_mob{id:03}"),"npc":true,"dead":false,
+                "position":[id as f64 * 1.5,2.0,3.0],"distance":id,"heading":12.5,
+                "equipment":[0,0,0,0,0,0,0,0,tick],"hp_pct":100,"level":5,"los":true,
+                "los_source":"local_native_static_geometry"
+            })
+        })
+        .collect();
+    let items: Vec<_> = (0..80)
+        .map(|id| {
+            json!({
+                "slot":id,"item_id":1000+id,"name":format!("Item {id}"),"charges":1,
+                "stack":1,"bag":null,"flags":{"lore":false,"nodrop":false},"price":10
+            })
+        })
+        .collect();
+    json!({"phase":"ready","padding":"x".repeat(3800),"tick":tick,"nearby":{"entities":entities},"inventory":{"items":items,"revision":tick}})
+}
+
+#[tokio::test(start_paused = true)]
+async fn a5_history_bounds_retained_bytes_and_releases_idle_history() {
+    let control = control(2, 8);
+    let state = large_state(0);
+    let size = state.to_string().len();
+    for _ in 0..600 {
+        control.publish_state(1, state.clone()).unwrap();
+    }
+    assert_eq!(control.journal().wait_history.bytes, 0);
+    assert!(control.journal().wait_history.frames.is_empty());
+
+    let mut waiter = Box::pin(wait(
+        control.clone(),
+        json!({"state":{"pointer":"/phase","eq":"missing"}}),
+        100,
+    ));
+    assert_pending(waiter.as_mut()).await;
+    for _ in 0..90 {
+        control.publish_state(1, state.clone()).unwrap();
+    }
+    {
+        let journal = control.journal();
+        let history = &journal.wait_history;
+        println!("serialized state {size} bytes, idle retained 0 bytes, active retained {} bytes across {} frames",
+            history.bytes, history.frames.len());
+        assert!((1..=32 * 1024 * 1024).contains(&history.bytes));
+        assert!(
+            history.frames.len() < 90,
+            "the byte limit must bind before the frame limit"
+        );
+    }
+    assert_eq!(waiter.await.1["result"], "gap");
+    assert_eq!(control.journal().wait_history.bytes, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "timed fixture, run serially by scripts/check-headless-crates"]
+async fn a5_stress_parse_does_not_delay_a_queued_state_request() {
+    let control = control(2, 8);
+    control
+        .shared
+        .wait_inline
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let body = format!(
+        r#"{{"timeout_ms":30000,"until":{{"state":{{"pointer":"/unused","eq":[{}0]}}}}}}"#,
+        "0,".repeat(1_000_000),
+    );
+    assert!(body.len() < 2 * 1024 * 1024);
+    tokio::spawn(async move {
+        let other_router = control.router();
+        let other = Request::builder()
+            .uri("/v2/player/state")
+            .header("authorization", "Bearer token")
+            .body(Body::empty())
+            .unwrap();
+        let started = std::time::Instant::now();
+        let queued_state = tokio::spawn(async move {
+            let reply = other_router.oneshot(other).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            started.elapsed()
+        });
+        let mut waiter = Box::pin(control.router().oneshot(raw_wait(body)));
+        assert_pending(waiter.as_mut()).await;
+        let elapsed = queued_state.await.unwrap();
+        println!("one worker, queued GET while parsing near 2 MiB: {elapsed:?}");
+        assert!(elapsed <= Duration::from_millis(5));
+    })
+    .await
+    .unwrap();
+}
+
+async fn probe_tcp_and_host(workers: usize) {
+    use std::{
+        io::{Read, Write},
+        sync::atomic::{AtomicBool, Ordering},
+    };
+    let control = control(2, 32_768);
+    control.shared.wait_inline.store(false, Ordering::Relaxed);
+    let state = large_state(0);
+    let state_size = state.to_string().len();
+    assert!((65_000..=75_000).contains(&state_size), "{state_size}");
+    // Construct synthetic game data before measurement. The measured host task publishes
+    // the snapshots on its 20 ms interval alongside the event producer.
+    let publications: Vec<_> = (0..50).map(large_state).collect();
+    control.publish_state(1, state.clone()).unwrap();
+    for i in 0..32_768 {
+        control.publish_event(json!({"kind":"hit","n":i}));
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = control.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut until =
+        maximal_predicate(json!({"state":{"pointer":"","eq":{"never_a_whole_state":true}}}));
+    until["all"][0]["all"][0]["all"][0] = json!({"state":{"pointer":"","eq":control.state()}});
+    // Keep the complete comparison pending even if a snapshot happens to equal the first leaf.
+    let usual = Bytes::from(json!({"timeout_ms":30000,"until":until}).to_string());
+    until["all"][0]["all"][0]["all"][1] =
+        json!({"state":{"pointer":"/unused","eq":vec![0; 965_000]}});
+    let large = Bytes::from(json!({"timeout_ms":30000,"until":until}).to_string());
+    assert!(
+        (1_900_000..=2 * 1024 * 1024).contains(&large.len()),
+        "{}",
+        large.len()
+    );
+    let mut waits = tokio::task::JoinSet::new();
+    for _ in 0..14 {
+        let (router, body) = (control.router(), usual.clone());
+        waits.spawn(async move { router.oneshot(raw_wait(body)).await.unwrap() });
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while control.journal().wait_history.readers != 14 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = stop.clone();
+    let (measured, measurements) = oneshot::channel();
+    let client = std::thread::spawn(move || {
+        let mut latency = Vec::new();
+        while !stopping.load(Ordering::Acquire) {
+            let start = std::time::Instant::now();
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream.write_all(b"GET /v2/player/commands/nope HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer token\r\nconnection: close\r\n\r\n").unwrap();
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).unwrap();
+            assert!(reply.starts_with(b"HTTP/1.1 404"));
+            latency.push(start.elapsed());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        measured.send(latency).unwrap();
+    });
+
+    let host = tokio::spawn({
+        let control = control.clone();
+        async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(20));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut late = Vec::new();
+            let mut publish = Vec::new();
+            for (tick, state) in publications.into_iter().enumerate() {
+                let due = interval.tick().await;
+                late.push(Instant::now().saturating_duration_since(due));
+                for _ in 0..20 {
+                    control.publish_event(json!({"kind":"hit","n":tick}));
+                }
+                let start = std::time::Instant::now();
+                control.publish_state(1, state).unwrap();
+                publish.push(start.elapsed());
+            }
+            (late, publish)
+        }
+    });
+    // Exercise heavy body admission while the same runtime drives the host and cheap requests.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    for _ in 0..2 {
+        let (router, body) = (control.router(), large.clone());
+        waits.spawn(async move { router.oneshot(raw_wait(body)).await.unwrap() });
+    }
+    let (late, publish) = host.await.unwrap();
+    let active = control.journal().wait_history.readers;
+    stop.store(true, Ordering::Release);
+    let latency = measurements.await.unwrap();
+    client.join().unwrap();
+    waits.shutdown().await;
+    server.abort();
+
+    let bound = Duration::from_millis(5);
+    let max = |samples: &[Duration]| *samples.iter().max().unwrap();
+    println!("{workers} workers, 16 waits, {state_size} B state, 1000 events/s: TCP max {:?} ({} samples), host late max {:?}, publish_state max {:?}",
+        max(&latency), latency.len(), max(&late), max(&publish));
+    assert_eq!(active, 16, "requests must be pending under load");
+    assert!(latency.len() >= 30);
+    assert!(max(&latency) <= bound, "cheap TCP request exceeded 5 ms");
+    assert!(max(&late) <= bound, "host tick exceeded 5 ms lateness");
+    assert!(max(&publish) <= bound, "publish_state exceeded 5 ms");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "timed fixture, run serially by scripts/check-headless-crates"]
+async fn a5_stress_tcp_and_host_on_one_worker() {
+    probe_tcp_and_host(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "timed fixture, run serially by scripts/check-headless-crates"]
+async fn a5_stress_tcp_and_host_on_two_workers() {
+    probe_tcp_and_host(2).await;
+}
+
+#[test]
+fn a5_whole_state_comparison_borrows_the_snapshot() {
+    let control = control(2, 8);
+    control.publish_state(1, large_state(0)).unwrap();
+    let snapshot = StateSnapshot::capture(&control.journal(), control.now_ms());
+    let expected = snapshot.view("session").into_value();
+    STATE_MATERIALIZATIONS.set(0);
+    let view = snapshot.view("session");
+    assert!(view.matches("", &StateTest::Eq(expected)));
+    assert_eq!(STATE_MATERIALIZATIONS.get(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a5_seed_rollover_preserves_leaves_that_can_still_read_their_range() {
+    let control = control(2, 300);
+    for index in 1..=300 {
+        let kind = match index {
+            1 => "prefix",
+            291 => "suffix",
+            _ => "old",
+        };
+        control.publish_event(json!({"kind":kind}));
+    }
+    let mut waiter = Box::pin(wait(
+        control.clone(),
+        json!({"all":[
+            {"event":{"kind":"prefix"},"after":"session:0"},
+            {"event":{"kind":"suffix"},"after":"session:280"}
+        ]}),
+        100,
+    ));
+    assert_pending(waiter.as_mut()).await;
+    for _ in 0..270 {
+        control.publish_event(json!({"kind":"noise"}));
+    }
+    let (_, reply) = waiter.await;
+    assert_eq!(reply["result"], "satisfied");
+    assert_eq!(reply["matches"][0]["cursor"], "session:1");
+    assert_eq!(reply["matches"][1]["cursor"], "session:291");
 }

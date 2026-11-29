@@ -48,8 +48,10 @@ impl Credentials {
     fn redact_fields(&self, body: &mut Value, diagnostic: bool) {
         match body {
             Value::String(text) if diagnostic => {
-                if [&self.token, &self.account.password, &self.account.username].contains(&&*text) {
-                    *text = "[redacted]".into();
+                for credential in [&self.token, &self.account.password, &self.account.username] {
+                    if !credential.is_empty() {
+                        *text = text.replace(credential, "[redacted]");
+                    }
                 }
             }
             Value::Array(values) => values
@@ -57,25 +59,28 @@ impl Credentials {
                 .for_each(|value| self.redact_fields(value, diagnostic)),
             Value::Object(fields) => {
                 for (key, value) in fields {
-                    self.redact_fields(
-                        value,
-                        diagnostic
-                            || matches!(
-                                key.as_str(),
-                                "username"
-                                    | "password"
-                                    | "control_token"
-                                    | "error"
-                                    | "detail"
-                                    | "reason"
-                                    | "observed"
-                            ),
-                    );
+                    let redact = match key.as_str() {
+                        "dir" | "path" | "id" | "command_id" | "cursor" | "event_cursor"
+                        | "gap_after" | "code" | "status" | "result" | "session" | "resume" => {
+                            false
+                        }
+                        "error" | "reason" | "observed" => !value.as_str().is_some_and(is_code),
+                        "detail" | "message" | "diagnostic" => true,
+                        _ => diagnostic,
+                    };
+                    self.redact_fields(value, redact);
                 }
             }
             _ => {}
         }
     }
+}
+
+fn is_code(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
 pub(super) struct Run {
@@ -177,6 +182,7 @@ pub(super) fn launch(mut args: Arguments) -> Result<Reply> {
         spawn_supervisor(&dir).map_err(|_| local_error("cannot start supervisor"))?;
     let mut reply = await_ready(&dir, &mut supervisor, Duration::from_millis(timeout_ms))
         .unwrap_or_else(|reply| reply);
+    reply.body["dir"] = json!(dir);
     credentials.redact(&mut reply.body);
     Ok(reply)
 }
@@ -357,13 +363,17 @@ pub(super) fn supervise(dir: PathBuf) -> u8 {
     result.unwrap_or(4)
 }
 
-fn supervise_child(dir: &Path, binary: &Path) -> io::Result<u8> {
-    check_dir(dir)?;
-    let log = OpenOptions::new()
+fn create_client_log(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(dir.join("client.stderr.log"))?;
+        .open(path)
+}
+
+fn supervise_child(dir: &Path, binary: &Path) -> io::Result<u8> {
+    check_dir(dir)?;
+    let log = create_client_log(&dir.join("client.stderr.log"))?;
     log.set_permissions(Permissions::from_mode(0o600))?;
     let mut child = Command::new(binary)
         .arg("--profile")
@@ -458,13 +468,37 @@ pub(super) fn stop(dir: &Path) -> Result<Reply> {
     {
         return Err(local_error("cannot signal target process"));
     }
-    wait_for_exit(dir, Duration::from_secs(10))?.ok_or_else(|| {
-        if running(dir) {
-            exit_timeout()
-        } else {
-            gone()
+    if !wait_for_child(&pidfd, Duration::from_secs(10))? {
+        return Err(exit_timeout());
+    }
+    wait_for_exit(dir, Duration::from_secs(1))?.ok_or_else(gone)
+}
+
+fn wait_for_child(pidfd: &OwnedFd, timeout: Duration) -> Result<bool> {
+    let start = Instant::now();
+    let mut child = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Ok(false);
         }
-    })
+        // SAFETY: poll borrows one initialized descriptor for the duration of this call.
+        let ready = unsafe { libc::poll(&mut child, 1, poll_millis(remaining)) };
+        if ready > 0 {
+            return Ok(true);
+        }
+        if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return Err(local_error("cannot wait for target process"));
+        }
+    }
+}
+
+fn poll_millis(remaining: Duration) -> i32 {
+    (remaining.as_millis() + 1).min(i32::MAX as u128) as i32
 }
 
 fn exit_timeout() -> Reply {
@@ -496,7 +530,7 @@ fn wait_for_exit(dir: &Path, timeout: Duration) -> Result<Option<Reply>> {
         if remaining.is_zero() {
             return Ok(None);
         }
-        let millis = (remaining.as_millis() + 1).min(i32::MAX as u128) as i32;
+        let millis = poll_millis(remaining);
         // SAFETY: poll borrows one initialized pollfd, whose descriptor remains live.
         let ready = unsafe { libc::poll(&mut pending, 1, millis) };
         if ready == 0 && start.elapsed() >= timeout {
@@ -602,4 +636,32 @@ fn proc_start_time(pid: u32) -> io::Result<u64> {
         .and_then(|tail| tail.split_ascii_whitespace().nth(22 - 3))
         .and_then(|ticks| ticks.parse().ok())
         .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a9_client_log_is_created_private_before_chmod() {
+        const CHILD: &str = "EQOXIDE_TEST_LOG_CREATION";
+        if std::env::var_os(CHILD).is_some() {
+            // Check the creation helper before the supervisor adjusts for a restrictive umask.
+            let dir = tempfile::tempdir().unwrap();
+            let file = create_client_log(&dir.path().join("stderr.log")).unwrap();
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            return;
+        }
+        let status = Command::new("sh")
+            .args(["-c", "umask 000; exec \"$@\"", "private-log-test"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local::tests::a9_client_log_is_created_private_before_chmod",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 }

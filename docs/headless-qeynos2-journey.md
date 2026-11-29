@@ -47,10 +47,10 @@ through fixtures. The following steps use the dry route and an observed nearby N
 the injected cases.
 
 ```bash
-completed "$(command_id goto '{"x":296,"y":329}')" arrived >/dev/null
-completed "$(command_id goto '{"x":270,"y":329}')" arrived >/dev/null
-completed "$(command_id goto '{"x":270,"y":366}')" arrived >/dev/null
-completed "$(command_id goto '{"x":340,"y":366}')" arrived >/dev/null
+completed "$(command_id goto '{"x":296,"y":329,"timeout_ms":8000}')" arrived >/dev/null
+completed "$(command_id goto '{"x":270,"y":329,"timeout_ms":8000}')" arrived >/dev/null
+completed "$(command_id goto '{"x":270,"y":366,"timeout_ms":8000}')" arrived >/dev/null
+completed "$(command_id goto '{"x":340,"y":366,"timeout_ms":8000}')" arrived >/dev/null
 completed "$(command_id face '{"heading":90}')" heading_sent >/dev/null
 
 # On clear ground, exercise a short manual movement lease.
