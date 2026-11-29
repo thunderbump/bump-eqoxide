@@ -322,8 +322,11 @@ goto's own limit. A held request is parked on a reply channel and costs no API w
   - `within` takes `{"point":[x,y]|[x,y,z],"radius"}`, and uses 2-D distance when the point has two
     coordinates.
   - A missing pointer or a type mismatch makes the comparison false, except for `exists`.
-  - The pointer reads the object `GET /v2/player/state` returns, metadata included. The root
-    pointer is refused.
+  - The pointer reads the object `GET /v2/player/state` returns, including `session`,
+    `zone_epoch` and `revision`. The root pointer is refused, and so are the keys computed when
+    the state is read (`event_cursor`, `clock_ms`, `transactions_blocked_until_relog`,
+    `transactions_blocked_by`), which no deadline can date.
+  - Orderings (`lt`, `le`, `gt`, `ge`) take a number.
 
 ### What a leaf can miss
 
@@ -335,7 +338,9 @@ goto's own limit. A held request is parked on a reply channel and costs no API w
   status only.
 - **Event leaves** read the event buffer from their cursor and miss nothing it still holds.
   Before answering `timeout`, the wait reads every event published before the deadline. Nothing
-  published after the deadline counts.
+  published after the deadline counts: events, receipt changes, state publications and zone
+  fences are compared with the deadline to the nanosecond on the control clock. A state leaf
+  with no state seen from before the deadline stays undecided.
 
 ### Leaf states
 
@@ -352,8 +357,9 @@ Each leaf is `satisfied`, `pending`, `impossible` or `gap`.
   - a completion whose `result` differs from the requested one;
   - `completed` on a terminal command that owes no completion and has none;
   - an event `after` from another session.
-- **Gap:** events after the leaf's cursor were evicted before it read them. The response gives
-  `gap_after`.
+- **Gap:** events after the leaf's cursor were evicted before it read them (the wait cannot
+  date evicted events, so this holds even if they all came after the deadline). The response
+  gives `gap_after`.
 - **400:** an event `after` from this session's future.
 
 ### Composite nodes and limits
@@ -373,7 +379,7 @@ Each leaf is `satisfied`, `pending`, `impossible` or `gap`.
 | Node | `satisfied` | `impossible` | `gap` | `pending` |
 | --- | --- | --- | --- | --- |
 | `all` | Every child satisfied | Any child impossible | No child impossible, any child gap | Otherwise |
-| `any` | Any child satisfied | Every child impossible | Nothing satisfied or pending, any child gap | Otherwise |
+| `any` | Any child satisfied | Every child impossible | Nothing satisfied or pending, any child gap; at expiry, nothing satisfied and any child gap | Otherwise |
 
 ### Evaluation and response
 
@@ -382,14 +388,19 @@ Each leaf is `satisfied`, `pending`, `impossible` or `gap`.
   publications between checks are one check.
 - Each check takes the journal lock once for every active wait and copies only handles: one
   state `Arc`, a status summary per distinct command ID (at most 16 x 28), and at most 256 event
-  `Arc`s. Command IDs are hashed before the lock is taken. Matched receipts are copied in one
-  more short take per finished wait. Nothing is freed, scanned beyond that, or allocated in bulk
+  `Arc`s. Command IDs are hashed before the lock is taken. A wait reading further back takes one
+  more lock per further 256 events. A finished wait takes the lock once more to copy its
+  distinct matched receipts (at most 28, each as `GET` does) and, for a timeout, to find the
+  deadline's cursor by binary search. Nothing is freed, scanned beyond that, or allocated in bulk
   under the lock.
+- A wait keeps its slot until its reply has been read, so at most 16 replies exist at once.
 - The response is
   `{"result":"satisfied"|"timeout"|"impossible"|"gap","at_ms","state":{...},"matches":[...],"cursor","detail"}`,
   plus `notes` and `unknown_commands` on a timeout and `gap_after` on a gap.
-  - Each entry of `matches` is `{"path","command"}` or `{"path","event","cursor"}` for a satisfied
-    leaf.
+  - Each entry of `matches` is `{"path","command","status"}` or `{"path","event","cursor"}` for a
+    satisfied leaf. `status` is the status that satisfied it; `command` is the receipt when the
+    reply was built (an evicted one as `{"id","status","reason","expired":true}`).
+  - A `timeout`'s `cursor` and `state.event_cursor` stop at the deadline.
   - The top-level `cursor` is the newest event cursor at evaluation. To chain waits without
     skipping buffered events, pass the matched event's own `cursor` as the next `after`, not the
     top-level one.
