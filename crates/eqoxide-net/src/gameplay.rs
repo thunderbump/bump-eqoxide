@@ -324,14 +324,12 @@ pub(crate) fn observe_gameplay_packet(action_loop: &mut ActionLoop, s: &EqStream
     action_loop.check_attack_target(gs);
 }
 
-/// How long after an unacked defensive close a late reply to a timed-out open is still taken as
-/// possible (the transport delivers up to about 30 s late; see `ECHO_QUARANTINE`).
-const LOOT_REPLY_AMBIGUOUS: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// Settle shop evidence for a packet once the inventory and merchant views are synced.
-pub(crate) fn observe_shop_after_sync(action_loop: &mut ActionLoop, s: &EqStream, gs: &GameState, packet: &AppPacket) {
+pub(crate) fn observe_shop_after_sync(action_loop: &mut ActionLoop, s: &mut EqStream, gs: &GameState, packet: &AppPacket) {
     if matches!(packet.opcode, OP_SHOP_PLAYER_BUY | OP_SHOP_PLAYER_SELL | OP_SHOP_END_CONFIRM | OP_SHOP_REQUEST) {
         action_loop.observe_shop_packet(s, gs, packet);
+    } else if matches!(packet.opcode, OP_ITEM_PACKET | OP_DELETE_ITEM) {
+        action_loop.observe_move_resync(s, gs, packet);
     }
 }
 
@@ -340,12 +338,19 @@ pub(crate) fn apply_gameplay_packet(s: &EqStream, gs: &mut GameState, packet: &A
     let loot_response = (packet.opcode == OP_MONEY_ON_CORPSE && !gs.loot_confirmed
         && !gs.loot_reply_ambiguous())
         .then(|| gs.loot_command_id.clone()).flatten();
+    let ambiguous_open = packet.opcode == OP_MONEY_ON_CORPSE && gs.loot_reply_ambiguous()
+        && gs.loot_session_active && !gs.loot_confirmed && gs.loot_defensive_close_at.is_none()
+        && gs.loot_command_id.is_some() && packet.payload.len() >= 20 && packet.payload[0] != 6;
     apply_packet(gs, packet);
+    if ambiguous_open {
+        s.fence_loot_execution("attribution_ambiguous");
+    }
     if let Some(owner) = loot_response {
         if gs.loot_confirmed || !gs.loot_session_active {
             s.own_inbound(Some(&owner), packet.trace_n);
         }
     }
+    if gs.loot_command_id.is_none() { s.open_loot_execution(None); }
 }
 
 pub(crate) fn drain_loot_packets(
@@ -368,13 +373,15 @@ pub(crate) fn drain_loot_packets(
             s.send_app_packet_with_command(OP_END_LOOT_REQUEST, &corpse_id.to_le_bytes(), gs.loot_command_id.as_ref());
             if gs.loot_confirmed {
                 gs.loot_end_requested_at = Some(std::time::Instant::now());
+            } else if gs.loot_reply_ambiguous() {
+                gs.loot_defensive_close_at = Some(std::time::Instant::now());
             } else {
                 apply_loot_open_timeout(gs, corpse_id);
             }
         }
     }
     if let Some(request) = (!fenced).then(|| corpse_loot.next_request(gs, std::time::Instant::now())).flatten() {
-        s.send_app_packet_with_command(OP_LOOT_ITEM, &request, gs.loot_command_id.as_ref());
+        s.send_inventory_packets(&[(OP_LOOT_ITEM, &request)], gs.loot_command_id.as_ref());
     }
 
     // ── Auto-loot ──────────────────────────────────────────────────────────
@@ -397,8 +404,12 @@ pub(crate) fn drain_loot_packets(
             let request = gs.pending_loot.pop_front().expect("Open selects the front corpse");
             debug_assert_eq!(request.corpse_id, corpse_id);
             gs.loot_command_id = request.command_id;
+            if !s.send_inventory_packets(&[(OP_LOOT_REQUEST, &corpse_id.to_le_bytes())], gs.loot_command_id.as_ref()) {
+                gs.loot_command_id = None;
+                gs.loot_queued_at = gs.pending_loot.front().map(|_| std::time::Instant::now());
+                return;
+            }
             s.open_loot_execution(gs.loot_command_id.as_ref());
-            s.send_app_packet_with_command(OP_LOOT_REQUEST, &corpse_id.to_le_bytes(), gs.loot_command_id.as_ref());
             gs.loot_session_active = true;
             gs.loot_confirmed = false;
             gs.loot_current_corpse = Some(corpse_id);
@@ -469,7 +480,7 @@ pub(crate) fn drain_loot_packets(
             gs.loot_confirmed = false;
             gs.loot_defensive_close_at = None;
             if std::mem::take(&mut gs.loot_open_unanswered) {
-                gs.loot_reply_ambiguous_until = Some(std::time::Instant::now() + LOOT_REPLY_AMBIGUOUS);
+                gs.loot_reply_unattributed = true;
             }
             tracing::warn!(
                 "EQ: auto-loot: defensive OP_EndLootRequest for corpse_id={:?} never acked — giving up, resuming queue",
@@ -478,6 +489,7 @@ pub(crate) fn drain_loot_packets(
             gs.loot_queued_at = gs.pending_loot.front().map(|_| std::time::Instant::now());
         }
     }
+    if gs.loot_command_id.is_none() { s.open_loot_execution(None); }
 }
 
 /// Run the graphical client's gameplay phase.
@@ -639,12 +651,7 @@ async fn gameplay_loop(
                 }
             }
 
-            // A3 Migration 1 (#448): resolve an awaited merchant buy on its RESOLVING packet, AFTER
-            // `apply_packet` and the inventory and merchant syncs, so `gs` and the v1 views already
-            // hold the receipt (coin deducted, item name in the ware list). The OP_ShopPlayerBuy echo
-            // (correlated on merchant/slot) → `Resolved(BuyOk)`; the OP_ShopEndConfirm refusal →
-            // `Refused`. Insufficient funds sends NEITHER — that buy stays parked and resolves to
-            // `Unconfirmed` via the HTTP timeout. A v2 sell settles on OP_ShopPlayerSell the same way.
+            // Settle shop and move receipts after applying packets and syncing their views.
             observe_shop_after_sync(&mut action_loop, s, &gs, &packet);
             match packet.opcode {
                 // A3 Migration 2 (#448); verify-transfer (#486): OP_FinishTrade ends the trade SESSION
@@ -1072,8 +1079,6 @@ async fn gameplay_loop(
         action_loop.fulfill_cast(&gs);
 
         action_loop.tick_after_priority(s, &mut gs, priority_attack);
-        if gs.loot_command_id.is_none() { s.open_loot_execution(None); }
-
         publish_snapshot(&gs, &game_state_snapshot, &net_health);
 
         sleep(Duration::from_millis(10)).await;

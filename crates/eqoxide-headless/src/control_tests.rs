@@ -228,66 +228,73 @@ fn identity_space_and_safety_reserves() {
         "a known ID is still answered when every limit is reached");
 }
 
+fn admit_kind(control: &Control, id: &str, kind: Value) -> (StatusCode, CommandReceipt, String) {
+    control.admit(id.into(), request(kind)).unwrap()
+}
+
 #[test]
-fn busy_refusal_is_retained_and_priority_commands_bypass_busy() {
+fn same_kind_refusal_is_retained_and_unrelated_commands_are_admitted() {
     let control = control(10, 20);
-    control
-        .admit("chat".into(), request(json!({"kind":"say","text":"hello"})))
-        .unwrap();
-    let (_, receipt, _) = control
-        .admit("sit".into(), request(json!({"kind":"sit"})))
-        .unwrap();
-    assert_eq!(receipt.status, CommandStatus::Refused);
-    assert_eq!(receipt.reason.as_deref(), Some("busy"));
-    control
-        .admit("off".into(), request(json!({"kind":"attack_off"})))
-        .unwrap();
-    let actions = control.drain_actions();
-    assert_eq!(
-        actions.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
-        vec!["off", "chat"]
-    );
-    control
-        .publish_outcome(
-            "chat",
-            CommandStatus::Sent,
-            None,
-            Some(json!({"kind":"network_queue_accepted"})),
-        )
-        .unwrap();
-    assert_eq!(
-        control
-            .admit("stand".into(), request(json!({"kind":"stand"})))
-            .unwrap()
-            .1
-            .reason
-            .as_deref(),
-        Some("busy")
-    );
-    control
-        .publish_outcome(
-            "chat",
-            CommandStatus::Unknown,
-            Some("no_delivery_receipt".into()),
-            None,
-        )
-        .unwrap();
-    assert_eq!(
-        control
-            .admit("sit".into(), request(json!({"kind":"sit"})))
-            .unwrap()
-            .1
-            .status,
-        CommandStatus::Refused
-    );
-    assert_eq!(
-        control
-            .admit("stand-new".into(), request(json!({"kind":"stand"})))
-            .unwrap()
-            .1
-            .status,
-        CommandStatus::Accepted
-    );
+    let say = json!({"kind":"say","text":"hello"});
+    let target = json!({"kind":"target","entity_id":7});
+    let tell = json!({"kind":"tell","recipient":"Pad","text":"hello"});
+    for (kind, operation) in [("say", say.clone()), ("target", target), ("tell", tell)] {
+        assert_eq!(admit_kind(&control, kind, operation.clone()).0, StatusCode::ACCEPTED);
+        control.publish_outcome(kind, CommandStatus::Sent, None, Some(json!({"kind":"sent"}))).unwrap();
+        let (code, receipt, _) = admit_kind(&control, &format!("{kind}-again"), operation);
+        assert_eq!((code, receipt.reason.as_deref()), (StatusCode::CONFLICT, Some("busy_same_kind")));
+    }
+    for (id, kind) in [("sit", "sit"), ("sit-again", "sit"), ("off", "attack_off")] {
+        assert_eq!(admit_kind(&control, id, json!({"kind":kind})).0, StatusCode::ACCEPTED);
+    }
+    control.publish_outcome("say", CommandStatus::Unknown, Some("no_server_receipt_in_protocol".into()), None).unwrap();
+    assert_eq!(admit_kind(&control, "say-again", say.clone()).1.status, CommandStatus::Refused);
+    assert_eq!(admit_kind(&control, "say-new", say).0, StatusCode::ACCEPTED);
+}
+
+#[test]
+fn merchant_and_inventory_classes_each_gate_buy_and_sell() {
+    let merchant_ops = [
+        json!({"kind":"merchant_open","entity_id":7}), json!({"kind":"merchant_close"}),
+        json!({"kind":"buy","slot":1,"quantity":1}), json!({"kind":"sell","slot":23,"quantity":1}),
+    ];
+    let inventory_ops = [
+        merchant_ops[2].clone(), merchant_ops[3].clone(),
+        json!({"kind":"inventory_move","from_slot":23,"to_slot":24,"quantity":1}),
+        json!({"kind":"loot","entity_id":7}),
+    ];
+    for live in &merchant_ops {
+        for next in &merchant_ops {
+            let control = control(10, 20);
+            assert_eq!(admit_kind(&control, "live", live.clone()).0, StatusCode::ACCEPTED);
+            assert_eq!(admit_kind(&control, "next", next.clone()).1.reason.as_deref(), Some("busy_merchant"));
+        }
+    }
+    for (from, live) in inventory_ops.iter().enumerate() {
+        for (to, next) in inventory_ops.iter().enumerate() {
+            if from < 2 && to < 2 { continue; }
+            let control = control(10, 20);
+            assert_eq!(admit_kind(&control, "live", live.clone()).0, StatusCode::ACCEPTED);
+            assert_eq!(admit_kind(&control, "next", next.clone()).1.reason.as_deref(), Some("busy_inventory"));
+        }
+    }
+}
+
+#[test]
+fn lifecycle_preserves_claimed_work_and_priority_and_cancels_unclaimed_work() {
+    let control = control(10, 20);
+    for (id, kind) in [("queued", "sit"), ("claimed", "stand"), ("camp", "camp")] {
+        assert_eq!(admit_kind(&control, id, json!({"kind":kind})).0, StatusCode::ACCEPTED);
+    }
+    control.mark_dispatched("claimed").unwrap();
+    control.start_lifecycle("camp");
+    assert_eq!(control.command("queued").unwrap().reason.as_deref(), Some("lifecycle_pending"));
+    assert_eq!(control.command("claimed").unwrap().status, CommandStatus::Accepted);
+    assert_eq!(admit_kind(&control, "ordinary", json!({"kind":"sit"})).1.reason.as_deref(), Some("lifecycle_pending"));
+    assert_eq!(admit_kind(&control, "camp-2", json!({"kind":"camp"})).1.reason.as_deref(), Some("lifecycle_pending"));
+    assert_eq!(admit_kind(&control, "off", json!({"kind":"attack_off"})).0, StatusCode::ACCEPTED);
+    assert_eq!(admit_kind(&control, "stop", json!({"kind":"stop"})).0, StatusCode::ACCEPTED);
+    assert_eq!(admit_kind(&control, "toggle", json!({"kind":"say","text":"/camp"})).0, StatusCode::ACCEPTED);
 }
 
 #[test]
@@ -1130,4 +1137,25 @@ async fn state_before_the_first_publication_reports_no_transaction_block() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(state["transactions_blocked_until_relog"], false, "{state}");
     assert_eq!(state.get("transactions_blocked_by"), Some(&Value::Null), "{state}");
+}
+
+#[test]
+fn inventory_fence_during_send_waits_for_transport_and_retains_the_cause() {
+    let control = control(10, 20);
+    let buy = json!({"kind":"buy","slot":2,"quantity":1});
+    assert_eq!(admit_kind(&control, "first", buy.clone()).0, StatusCode::ACCEPTED);
+    let action = control.drain_actions().pop().unwrap();
+    action.claim.try_claim(4, Instant::now()).unwrap();
+    assert!(action.claim.begin_inventory_send());
+    control.set_ready(false);
+    assert_eq!(control.command("first").unwrap().status, CommandStatus::Unknown);
+    assert_eq!(control.state()["transactions_blocked_until_relog"], false);
+    assert_eq!(control.state()["transactions_blocked_by"], Value::Null);
+    control.set_ready(true);
+    assert_eq!(admit_kind(&control, "during-send", buy.clone()).1.reason.as_deref(), Some("busy_inventory"));
+    action.claim.packet(1);
+    action.claim.accept_inventory_send();
+    assert_eq!(control.state()["transactions_blocked_until_relog"], true);
+    assert_eq!(control.state()["transactions_blocked_by"], json!({"command":"first","reason":"not_ready"}));
+    assert_eq!(admit_kind(&control, "after-send", buy).1.reason.as_deref(), Some("busy_inventory"));
 }

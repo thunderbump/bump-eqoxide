@@ -165,6 +165,24 @@ pub mod testkit {
         packet.trace_n
     }
 
+    pub fn try_inventory_send(stream: &mut EqStream, opcode: u16, id: &str) -> bool {
+        stream.send_inventory_packets(&[(opcode, &[])], Some(&id.into()))
+    }
+
+    pub fn expire_pending_move(action_loop: &mut ActionLoop) {
+        action_loop.expire_pending_move_for_fixture();
+    }
+
+    pub fn inventory_resync_item(slot: u16, item: u32) -> Vec<u8> {
+        let mut blob = crate::item::test_fixtures::fixture();
+        blob[26..28].copy_from_slice(&slot.to_le_bytes());
+        let body = blob.windows(5).position(|bytes| bytes == b"IT63\0").unwrap() + 6;
+        blob[body..body + 4].copy_from_slice(&item.to_le_bytes());
+        let mut payload = 0x67u32.to_le_bytes().to_vec();
+        payload.extend(blob);
+        payload
+    }
+
     #[derive(Default)]
     pub struct LootFixture(crate::corpse_loot::CorpseLoot);
 

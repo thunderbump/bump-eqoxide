@@ -1,7 +1,7 @@
 //! Single-writer command admission. The CPU host owns execution and physical deadlines.
 //! Bind the returned router to a loopback listener; do not mount legacy mutation routes.
 
-use eqoxide_command::{ClaimSlot, ClaimState};
+use eqoxide_command::{ClaimSlot, ClaimState, InventorySend};
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{Request, StatusCode},
@@ -94,6 +94,24 @@ impl Operation {
         matches!(self, Self::Camp) || self.is_camp_toggle()
     }
 
+    fn uses_merchant(&self) -> bool {
+        matches!(self, Self::MerchantOpen { .. } | Self::MerchantClose | Self::Buy { .. } | Self::Sell { .. })
+    }
+
+    fn changes_inventory(&self) -> bool {
+        matches!(self, Self::Buy { .. } | Self::Sell { .. } | Self::InventoryMove { .. } | Self::Loot { .. })
+    }
+
+    fn reply_kind(&self) -> Option<&'static str> {
+        match self {
+            // The target drain also sends a consider. There is no separate v2 consider operation.
+            Self::Target { .. } => Some("target"),
+            Self::Say { .. } if !self.is_camp_toggle() => Some("say"),
+            Self::Tell { .. } => Some("tell"),
+            _ => None,
+        }
+    }
+
     pub(crate) fn allowed_while_dead(&self) -> bool {
         self.is_priority() || self.spans_fences()
     }
@@ -167,12 +185,9 @@ pub enum CommandStatus {
 }
 
 impl CommandStatus {
-    fn busy(self) -> bool {
-        matches!(self, Self::Accepted | Self::Sent)
-    }
     /// A terminal receipt is never rewritten (central-6ly1.7, design A2.2).
     pub fn terminal(self) -> bool {
-        !self.busy()
+        !matches!(self, Self::Accepted | Self::Sent)
     }
 }
 
@@ -232,12 +247,6 @@ struct Entry {
     event_cursor: String,
 }
 
-impl Entry {
-    fn is_priority(&self) -> bool {
-        self.request.as_ref().is_some_and(|r| r.operation.is_priority())
-    }
-}
-
 /// Evidence on every refused `attack_off`: no `OP_AutoAttack 0` was sent for it.
 pub fn attack_off_not_sent() -> Value {
     json!({"kind":"attack_off_not_sent","packets":[]})
@@ -248,6 +257,12 @@ struct Tombstone {
     payload: [u8; 16],
     status: CommandStatus,
     reason: Option<String>,
+}
+
+struct InventoryUncertainty {
+    command: String,
+    reason: String,
+    claim: Arc<ClaimSlot>,
 }
 
 struct Journal {
@@ -261,6 +276,9 @@ struct Journal {
     entries: HashMap<String, Entry>,
     /// Non-terminal entries. Bounded by `LIVE_LIMIT` for ordinary work.
     live: HashSet<String>,
+    inventory_uncertainty: Option<InventoryUncertainty>,
+    // Loot can still take items after its opening receipt is terminal.
+    terminal_loot: Option<Arc<ClaimSlot>>,
     /// Terminal entries in the order they became terminal; the front is evicted first.
     retained: VecDeque<String>,
     tombstones: HashMap<[u8; 16], Tombstone>,
@@ -356,6 +374,8 @@ impl Control {
                     state: json!({"phase":"starting","transactions_blocked_until_relog":false,"transactions_blocked_by":null}),
                     entries: HashMap::new(),
                     live: HashSet::new(),
+                    inventory_uncertainty: None,
+                    terminal_loot: None,
                     retained: VecDeque::new(),
                     tombstones: HashMap::new(),
                     identities: 0,
@@ -505,6 +525,12 @@ impl Control {
         object.insert("event_cursor".into(), json!(self.cursor(journal.sequence)));
         // The clock at read time, so no `*_at_ms` in a receipt or event can be newer than it.
         object.insert("clock_ms".into(), json!(self.now_ms()));
+        let blocked = journal.inventory_uncertainty.as_ref()
+            .filter(|block| block.claim.inventory_send() == InventorySend::Accepted);
+        object.insert("transactions_blocked_until_relog".into(), json!(blocked.is_some()));
+        object.insert("transactions_blocked_by".into(), json!(blocked.map(|block| {
+            json!({"command":block.command,"reason":block.reason})
+        })));
         state
     }
 
@@ -593,6 +619,24 @@ impl Control {
         detail: Option<String>,
         evidence: Option<Value>,
     ) -> Result<CommandReceipt, String> {
+        self.publish_outcome_inner(id, status, reason, detail, evidence, false)
+    }
+
+    pub(crate) fn publish_parcel_buy_shop_end(&self, id: &str) -> Result<CommandReceipt, String> {
+        self.publish_outcome_inner(
+            id, CommandStatus::Unknown, Some("attribution_ambiguous".into()), None, None, true,
+        )
+    }
+
+    fn publish_outcome_inner(
+        &self,
+        id: &str,
+        status: CommandStatus,
+        reason: Option<String>,
+        detail: Option<String>,
+        evidence: Option<Value>,
+        parcel_buy_shop_end: bool,
+    ) -> Result<CommandReceipt, String> {
         if matches!(
             status,
             CommandStatus::Sent | CommandStatus::AppliedLocal | CommandStatus::Confirmed
@@ -610,8 +654,15 @@ impl Control {
             return Err("refused/unknown outcomes require a reason".into());
         }
         let _mutation = self.mutation();
-        let claim = self.journal().entries.get(id).and_then(|entry| entry.claim.clone());
+        let (claim, inventory) = self.journal().entries.get(id).map_or((None, false), |entry| {
+            (entry.claim.clone(), entry.request.as_ref().is_some_and(|req| req.operation.changes_inventory()))
+        });
         let packets = claim.map(|claim| {
+            if status == CommandStatus::Unknown && inventory {
+                // A timeout can reach the journal while a claimed loot is still waiting to open.
+                // Seal an unsent execution before releasing the class to its next member.
+                return claim.try_cancel("cancelled").1;
+            }
             if status == CommandStatus::Refused {
                 claim.cancel_unclaimed("cancelled");
             }
@@ -645,7 +696,7 @@ impl Control {
         entry.receipt.updated_at_ms = now_ms;
         let next = entry.receipt.clone();
         if next.terminal {
-            self.retire_locked(&mut journal, id);
+            self.retire_locked(&mut journal, id, parcel_buy_shop_end);
         }
         self.event_locked(&mut journal, json!({"kind":"command","command":next}));
         Ok(next)
@@ -689,14 +740,16 @@ impl Control {
             .or_else(|| journal.tombstones.get(&digest(id.as_bytes())).map(|t| t.status))
     }
 
-    /// The receipt reason survives eviction along with its final status.
-    pub(crate) fn receipt_reason(&self, id: &str) -> Option<String> {
-        let journal = self.journal();
-        if let Some(entry) = journal.entries.get(id) {
-            entry.receipt.reason.clone()
-        } else {
-            journal.tombstones.get(&digest(id.as_bytes())).and_then(|tomb| tomb.reason.clone())
-        }
+    #[cfg(test)]
+    pub(crate) fn mark_inventory_sent_for_test(&self, id: &str) {
+        let claim = self.journal().entries[id].claim.clone().unwrap();
+        assert!(claim.begin_inventory_send());
+        claim.accept_inventory_send();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_inventory_block_for_test(&self) {
+        self.journal().inventory_uncertainty = None;
     }
 
     fn lookup(&self, id: &str) -> Result<CommandReceipt, ApiError> {
@@ -711,12 +764,28 @@ impl Control {
     }
 
     /// A receipt just became terminal: it leaves the live set and joins the eviction queue.
-    fn retire_locked(&self, journal: &mut Journal, id: &str) {
+    fn retire_locked(&self, journal: &mut Journal, id: &str, parcel_buy_shop_end: bool) {
         if journal.live.remove(id) {
             journal.retained.push_back(id.to_owned());
             if let Some(entry) = journal.entries.get_mut(id) {
-                entry.request = None;
-                entry.claim = None;
+                if let (Some(request), Some(claim)) = (entry.request.take(), entry.claim.take()) {
+                    if matches!(request.operation, Operation::Loot { .. }) && claim.loot_active() {
+                        journal.terminal_loot = Some(claim.clone());
+                    }
+                    if request.operation.changes_inventory()
+                        && !matches!(request.operation, Operation::InventoryMove { .. })
+                        && !(parcel_buy_shop_end && matches!(request.operation, Operation::Buy { .. }))
+                        && entry.receipt.status == CommandStatus::Unknown
+                        && claim.inventory_send() != InventorySend::None
+                        && journal.inventory_uncertainty.is_none()
+                    {
+                        journal.inventory_uncertainty = Some(InventoryUncertainty {
+                            command: id.to_owned(),
+                            reason: entry.receipt.reason.clone().expect("unknown receipt has a reason"),
+                            claim,
+                        });
+                    }
+                }
             }
         }
         while journal.retained.len() > self.shared.retain_capacity {
@@ -825,7 +894,7 @@ impl Control {
         };
         entry.receipt.updated_at_ms = self.now_ms();
         let receipt = entry.receipt.clone();
-        self.retire_locked(&mut journal, id);
+        self.retire_locked(&mut journal, id, false);
         self.event_locked(&mut journal, json!({"kind":"command","command":receipt}));
     }
 
@@ -855,6 +924,30 @@ impl Control {
         entry.receipt.updated_at_ms = self.now_ms();
         let receipt = entry.receipt.clone();
         self.event_locked(journal, json!({"kind":"command","command":receipt}));
+    }
+
+    fn conflict(journal: &Journal, operation: &Operation) -> Option<&'static str> {
+        if operation.is_priority() {
+            return None;
+        }
+        let live = || journal.live.iter().filter_map(|id| {
+            journal.entries.get(id)?.request.as_ref().map(|req| &req.operation)
+        });
+        if operation.uses_merchant() && live().any(Operation::uses_merchant) {
+            Some("busy_merchant")
+        } else if operation.changes_inventory()
+            && (journal.inventory_uncertainty.is_some()
+                || journal.terminal_loot.as_ref().is_some_and(|claim| claim.loot_active())
+                || live().any(Operation::changes_inventory))
+        {
+            Some("busy_inventory")
+        } else if operation.reply_kind().is_some_and(|kind| live().any(|op| op.reply_kind() == Some(kind))) {
+            Some("busy_same_kind")
+        } else if !operation.is_camp_toggle() && live().any(Operation::spans_fences) {
+            Some("lifecycle_pending")
+        } else {
+            None
+        }
     }
 
     /// PUT processing in the frozen order of design A3: validate the ID, answer a known ID, run
@@ -938,26 +1031,8 @@ impl Control {
             Some("not_ready".to_owned())
         } else if journal.dead && !request.operation.allowed_while_dead() {
             Some("dead".to_owned())
-        } else if !safety
-            && journal.live.iter().any(|live| {
-                journal.entries.get(live).is_some_and(|e| {
-                    // A2.4: an `attack` never blocks another `attack`; the later one is a lease
-                    // renewal, admitted while the attack that turned attack on is still live.
-                    let renewal = matches!(request.operation, Operation::Attack { .. })
-                        && e.request.as_ref().is_some_and(|r| matches!(r.operation, Operation::Attack { .. }));
-                    // A2.4 puts `attack` in its own class: an originating attack stays `sent`
-                    // until its first attributed swing, and must not block other work meanwhile.
-                    let live_attack = e.receipt.status == CommandStatus::Sent
-                        && e.request.as_ref().is_some_and(|r| matches!(r.operation, Operation::Attack { .. }));
-                    !e.is_priority() && e.receipt.status.busy() && !renewal && !live_attack
-                        && !(request.operation.is_camp_toggle()
-                            && e.request.as_ref().is_some_and(|r| r.operation.spans_fences()))
-                })
-            })
-        {
-            Some("busy".to_owned())
         } else {
-            None
+            Self::conflict(&journal, &request.operation).map(str::to_owned)
         };
         let status = if refusal.is_some() {
             CommandStatus::Refused
@@ -1010,7 +1085,7 @@ impl Control {
         if status != CommandStatus::Accepted {
             // Terminal at birth: straight into the eviction queue, never live.
             journal.live.insert(id.clone());
-            self.retire_locked(&mut journal, &id);
+            self.retire_locked(&mut journal, &id, false);
         }
         Ok((
             if status == CommandStatus::Accepted {

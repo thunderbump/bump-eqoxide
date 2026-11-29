@@ -1,4 +1,4 @@
-use std::{sync::Mutex, time::{Duration, Instant}};
+use std::{sync::{Mutex, atomic::{AtomicBool, AtomicU8, Ordering}}, time::{Duration, Instant}};
 
 pub const DISPATCH_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -9,6 +9,14 @@ pub enum ClaimState {
     Sending,
     Done,
     Cancelled(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum InventorySend {
+    None,
+    InProgress,
+    Accepted,
 }
 
 #[derive(Debug)]
@@ -24,6 +32,8 @@ pub struct ClaimSlot {
     epoch: u64,
     deadline: Instant,
     progress: Mutex<Progress>,
+    inventory_send: AtomicU8,
+    loot_active: AtomicBool,
 }
 
 impl ClaimSlot {
@@ -36,6 +46,8 @@ impl ClaimSlot {
                 packets: Vec::new(),
                 follow_ups_stopped: false,
             }),
+            inventory_send: AtomicU8::new(InventorySend::None as u8),
+            loot_active: AtomicBool::new(false),
         }
     }
 
@@ -91,6 +103,39 @@ impl ClaimSlot {
 
     pub fn follow_ups_stopped(&self) -> bool {
         self.progress.lock().unwrap().follow_ups_stopped
+    }
+
+    /// Serialize the first inventory send with a fence. A won send must run through reliable
+    /// transport acceptance, without holding a claim lock across socket I/O.
+    pub fn begin_inventory_send(&self) -> bool {
+        let progress = self.progress.lock().unwrap();
+        if progress.follow_ups_stopped || !matches!(progress.state, ClaimState::Claimed | ClaimState::Sending) {
+            return false;
+        }
+        if self.inventory_send() == InventorySend::None {
+            self.inventory_send.store(InventorySend::InProgress as u8, Ordering::Release);
+        }
+        true
+    }
+
+    pub fn accept_inventory_send(&self) {
+        self.inventory_send.store(InventorySend::Accepted as u8, Ordering::Release);
+    }
+
+    pub fn inventory_send(&self) -> InventorySend {
+        match self.inventory_send.load(Ordering::Acquire) {
+            0 => InventorySend::None,
+            1 => InventorySend::InProgress,
+            _ => InventorySend::Accepted,
+        }
+    }
+
+    pub fn loot_active(&self) -> bool {
+        self.loot_active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_loot_active(&self, active: bool) {
+        self.loot_active.store(active, Ordering::Release);
     }
 
     /// Called after the transport accepted an owned packet.

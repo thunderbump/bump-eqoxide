@@ -172,7 +172,9 @@ impl ActionTracker {
     pub fn set_loot_execution(&self, command: Option<&str>) {
         let mut state = self.0.lock().unwrap();
         let next = command.and_then(|command| state.claims.get(command)).and_then(Weak::upgrade);
+        if let Some(next) = &next { next.set_loot_active(true); }
         if let Some(previous) = std::mem::replace(&mut state.active_loot, next) {
+            previous.set_loot_active(false);
             previous.finish();
         }
     }

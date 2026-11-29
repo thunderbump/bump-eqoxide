@@ -130,6 +130,9 @@ pub enum CommandResult<T> {
     /// The resolving packet arrived, but another outstanding request of the same kind could
     /// explain it equally well (design A2.1: both are then `unknown`). → HTTP 202.
     Ambiguous,
+    /// An empty shop end for a tagged buy with a Parcel tab or unknown tabs. The echo is
+    /// still potentially outstanding, but v2 records this particular uncertainty without a relog block.
+    ParcelBuyShopEnd,
 }
 
 /// The honest receipt of a confirmed merchant buy (A3 Migration 1, #448) — the `T` in

@@ -79,7 +79,7 @@
 //!    already removed its field — that is the eventual end state, NOT what a Wave-2 domain does.)
 
 mod claim;
-pub use claim::{ClaimSlot, ClaimState, DISPATCH_TIMEOUT};
+pub use claim::{ClaimSlot, ClaimState, InventorySend, DISPATCH_TIMEOUT};
 mod actions;
 // `Action` is public because `refuse_drained`'s callers live in eqoxide-net — see `actions.rs`.
 pub use actions::{Action, ActionTracker, ActionContext, ActionRecord};
