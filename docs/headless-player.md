@@ -62,7 +62,8 @@ SIGINT, SIGTERM and SIGHUP request normal logout. SIGTERM is the fast logout for
 fixtures. Before the first Ready, a signal ends startup with `signal_logout` and
 `observed: "before_ready"`. A second signal during logout forces exit. The logout deadline is
 8 seconds. If it expires, `logout_incomplete` carries `reason: "camp"` or `reason: "signal"`.
-The watchdog can report the exit and stop the process while the host is blocked in map I/O.
+Zone geometry loads off the host loop, so a slow or blocked map read does not delay a signal or a
+logout. The watchdog still reports the exit and stops the process if the host loop itself stalls.
 
 `camp` starts the ordinary approximately 30-second camp before logout. Its command ID appears
 in the `camped` exit record. `camp_timer_completed_logout_sent` means the client handed the logout
@@ -71,6 +72,17 @@ packet to the transport. RoF2 provides no logout acknowledgement.
 A zone-entry failure before Ready is `login_failed` with `reason: "zone_entry"`. After Ready,
 a failed zone change publishes `zone_failed`. If it loses the session, the client exits.
 A server disconnect, GM kick or 15 seconds of link silence can also end the session.
+
+A zone's geometry loads on its own thread while the host loop keeps running (see
+[Geometry loading](#geometry-loading)). A load that has not returned within 60 seconds
+(`MAP_LOAD_DEADLINE`) fails the zone the same way, with `reason: "map_load_timeout"`:
+- before Ready, the exit is `login_failed` with `reason: "map_load_timeout"`;
+- after Ready, the host publishes `zone_failed` with `reason: "map_load_timeout"` and the exit is
+  `session_lost` with `reason: "map_load_timeout"`.
+
+The client exits at once in both cases and sends no logout, as for `internal_error`. A map read
+that is still blocked does not keep the process alive. A load that fails with an error rather than
+timing out leaves `geometry` unavailable with its reason, and the session stays not ready.
 
 | Exit code | Status |
 | --- | --- |
@@ -82,6 +94,28 @@ A server disconnect, GM kick or 15 seconds of link silence can also end the sess
 | 5 | `session_lost` |
 | 6 | `logout_incomplete`, `signal_forced` |
 | 7 | `never_ready` |
+
+### Timers
+
+Every timer that can end a session or hold it not ready. Each is a named constant, except the
+two network-owner literals noted in the table.
+
+| Timer | Code | Value | Starts | When it expires |
+| --- | --- | --- | --- | --- |
+| Network tick age | `READY_TICK_AGE_LIMIT_MS` (`runtime.rs`, `host_ready`) | 500 ms | The network owner's last gameplay tick | Not ready, so commands are fenced `not_ready`; readiness returns with the next tick |
+| Link age | `READY_LINK_AGE_LIMIT_MS` (`runtime.rs`, `host_ready`) | 15 s | The last inbound datagram | Not ready, as above |
+| Link silence | literal in `session_loss` (`eqoxide-net/src/gameplay.rs`) | 15 s | The last inbound datagram | `session_lost` with `reason: "link_silence"` |
+| Ready timeout | `ready_timeout_ms` (profile), default `DEFAULT_READY_TIMEOUT_MS` (`profile.rs`) | 120 s | Bind | `never_ready`, unless the first Ready was announced |
+| Login timeout | literal in `is_timed_out` (`eqoxide-net/src/login.rs`) | 120 s | The start of the login flow | `login_failed` |
+| Zone-entry handshake | `ZONE_ENTRY_HANDSHAKE_DEADLINE` (`eqoxide-net/src/gameplay.rs`) | 30 s | The zone-in handshake | Before Ready, `login_failed` with `reason: "zone_entry"`. After Ready, `zone_failed`, then the session's loss |
+| Map load | `MAP_LOAD_DEADLINE` (`runtime.rs`) | 60 s | The host starting a zone's geometry load | Before Ready, `login_failed` with `reason: "map_load_timeout"`. After Ready, `zone_failed` with the same reason, then `session_lost` with `reason: "map_load_timeout"` |
+| Camp | `CAMP_DURATION` (`eqoxide-net/src/gameplay.rs`) | 30 s | The camp packet's send | Logout is handed to the transport, then `camped` |
+| Logout deadline | `LOGOUT_DEADLINE` (`process.rs`) | 8 s | A signal's logout, or a camp's logout | `logout_incomplete` with `reason: "signal"` or `"camp"` |
+| Emergency logout | `LOGOUT_DEADLINE` (`process.rs`) | 8 s | A network-owner panic | `network_panic` |
+
+The host loop ticks every 20 ms. Each physics step counts at most 50 ms of a longer gap (design
+A7). Command-level timers are separate: the 2 s claim deadline, a `move_for` lease, a goto's
+`timeout_ms` and a wait's `timeout_ms`. Each ends one command, never the session.
 
 ## Local control CLI
 
@@ -500,6 +534,12 @@ dead-man lease of at most 2 s: it must end that long after its claim even if the
 the body never runs on after a caller goes silent. Its shipped timing is also part of the routine
 census. A goto lasts up to 120 s, and its rules measure movement, which happens only on physics
 steps. A host stall therefore neither shortens a goto nor ends it `blocked` (design A7).
+
+The body moves by physics time, and each step counts at most 50 ms. A stall during a `move_for`
+therefore shortens the distance it covers: its lease still ends on time, but the stalled time moved
+nothing. This is deliberate, and `move_for` will not move to physics time (central-6ly1.11 F11).
+A script that needs a distance should use `goto`. Zone geometry loading was the main source of
+such stalls, and it now runs off the host loop (see [Geometry loading](#geometry-loading)).
 
 #### `goto`
 
@@ -944,6 +984,28 @@ follows:
 - `self_echo`: 32 echoes;
 - `combat`: 512 records;
 - `death`: reported when two deaths fall between two ticks.
+
+### Geometry loading
+
+The host loads a zone's geometry once the server's `OP_NewZone` for it has arrived: the native map,
+its digest, the collision build and the region map. The load runs on its own thread, so the host
+loop keeps ticking during it. State is still published, signals and a camp already under way are
+still handled, and the API still answers. While the load runs:
+- `geometry` is `{"status":"unavailable","reason":"loading_geometry"}` and the phase is `not_ready`;
+- there is no collision and no body is placed, so no command moves or turns the body. Admission
+  refuses `move_for`, `goto`, `face` and `jump` with `not_ready`, as it refuses every non-safety
+  command while not ready. Stop and `attack_off` are still admitted;
+- a command admitted before the load began is settled when it begins, as at any readiness or zone
+  fence. A queued command for the departed zone ends `refused` / `zone_epoch_changed`. One queued
+  in the same zone ends `refused` / `not_ready`. A running `move_for` or goto ends `interrupted`,
+  with `reason: "zone_entry"` on a zone change and `not_ready` otherwise.
+
+The result is installed only for the zone and zone epoch it was started for. If the zone changes
+while a load runs, that load is abandoned and the new zone's load starts once its `OP_NewZone`
+arrives. A late result for the departed zone is never installed, even for a zone-in to the same
+zone. If the load has not returned within `MAP_LOAD_DEADLINE` (60 s), the session ends with
+`map_load_timeout` (see [Build and launch](#build-and-launch)). A session that has begun logging
+out, or whose network session ended, abandons its load, and that load's deadline no longer applies.
 
 ### Self-position updates
 

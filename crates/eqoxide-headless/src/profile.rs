@@ -18,8 +18,11 @@ pub struct Profile {
     pub control_token: String,
     pub maps_dir: PathBuf,
 }
+/// The `ready_timeout_ms` a profile gets when it names none: from bind to the first Ready.
+pub(crate) const DEFAULT_READY_TIMEOUT_MS: u64 = 120_000;
+
 fn default_ready_timeout_ms() -> u64 {
-    120_000
+    DEFAULT_READY_TIMEOUT_MS
 }
 
 #[derive(Deserialize)]

@@ -1434,14 +1434,19 @@ fn position_send_json(
 }
 /// Whether the session may run ordinary commands, apart from process shutdown and a terminal
 /// network outcome, which the run loop checks itself.
+/// Readiness holds only while the network owner's last gameplay tick is younger than this.
+const READY_TICK_AGE_LIMIT_MS: u64 = 500;
+/// Readiness holds only while the last inbound datagram is younger than this.
+const READY_LINK_AGE_LIMIT_MS: u64 = 15_000;
+
 fn host_ready(gs: &GameState, host: &Host, col_loaded: bool, tick_age: u64, link_age: u64, dropped: bool) -> bool {
     gs.player_id != 0
         && gs.player_pos_known
         && !gs.world.zone_in_failed
         && host.body.is_some()
         && col_loaded
-        && tick_age < 500
-        && link_age < 15000
+        && tick_age < READY_TICK_AGE_LIMIT_MS
+        && link_age < READY_LINK_AGE_LIMIT_MS
         && !dropped
         // Range checks measure from the last published position, so none can run before one.
         && host.published_position.is_some()
