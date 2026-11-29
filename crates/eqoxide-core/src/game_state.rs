@@ -4274,8 +4274,12 @@ pub(crate) mod tests {
         gs.loot_last_activity = Some(std::time::Instant::now());
         assert!(gs.loot_reply_ambiguous());
 
-        // Age the loot activity past the old 30-second deadline without sleeping.
-        gs.loot_last_activity = Some(std::time::Instant::now() - std::time::Duration::from_secs(3600));
+        // Age every loot timestamp a timer could key on past the old 30-second deadline.
+        let hour_ago = std::time::Instant::now() - std::time::Duration::from_secs(3600);
+        gs.loot_last_activity = Some(hour_ago);
+        gs.loot_defensive_close_at = Some(hour_ago);
+        gs.loot_end_requested_at = Some(hour_ago);
+        gs.loot_queued_at = Some(hour_ago);
         assert!(gs.loot_reply_ambiguous());
         gs.loot_last_activity = None;
         assert!(gs.loot_reply_ambiguous());
