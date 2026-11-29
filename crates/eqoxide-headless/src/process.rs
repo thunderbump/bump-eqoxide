@@ -242,6 +242,19 @@ impl Process {
         state.network_event.clone()
     }
 
+    /// Record a host-decided timeout, unless the session is already ending another way: a
+    /// recorded network outcome, or a logout or emergency logout that has begun. Decided under
+    /// the process lock, which a signal's logout is also started under, so neither can slip in
+    /// between the check and the record. Returns whether the timeout was recorded.
+    pub(crate) fn host_timeout(&self, exit: &Exit, lifecycle: &HeadlessLifecycle) -> bool {
+        let mut state = self.state();
+        if state.network_exit.is_some() || lifecycle.logout().is_some() || lifecycle.panic_started().is_some() {
+            return false;
+        }
+        Exit::consider(&mut state.host_exit, exit.clone());
+        true
+    }
+
     pub(crate) fn host_ending(&self, exit: &Exit) {
         Exit::consider(&mut self.state().host_exit, exit.clone());
     }

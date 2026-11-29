@@ -213,6 +213,12 @@ impl HeadlessLifecycle {
     fn begin_logout(&self, start: LogoutStart) {
         self.logout.lock().unwrap().get_or_insert(start);
     }
+
+    /// The logout a completed camp timer begins, for host tests that have no network owner.
+    #[cfg(feature = "test-fixtures")]
+    pub fn camp_logout_for_test(&self, at: Instant, command_id: Option<Arc<str>>) {
+        self.begin_logout(LogoutStart { initiator: LogoutInitiator::Camp, at, command_id });
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
