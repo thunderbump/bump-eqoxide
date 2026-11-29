@@ -229,7 +229,8 @@ These replace `outcome_timeout`, `no_correlated_server_receipt_relog_before_anot
 ### A2.6 Completion
 
 - `completion` is `{"result","at_ms",...}`, written once, for operations whose registry row
-  declares one.
+  declares one. While it is owed the receipt shows `completion_pending: true` (coordination,
+  2026-11-28), so a script can tell terminal-and-running from terminal-and-done.
 - A `command_completed` event carries the same object, the command ID and the event cursor.
 - A receipt that owes a completion cannot be evicted.
 - A refused operation owes none.
@@ -518,7 +519,7 @@ native-server run, requested through coordination.
 | --- | --- | --- | --- | --- | --- |
 | `move_for` | – | `applied_local` | Local | `expired`, `stopped`, `superseded`, `interrupted` | Shipped. Completion is new |
 | `stop` | – | `applied_local` | Local | – | Shipped |
-| `goto` | .4 | `applied_local` | Local | `arrived`, `blocked`, `timeout`, `stopped`, `superseded`, `interrupted` | Semantics in B3 |
+| `goto` | .4 | `applied_local` | Local | `arrived`, `arrived_z_mismatch`, `blocked`, `timeout`, `stopped`, `superseded`, `interrupted` | Semantics in B3 |
 | `face` | .4 | `applied_local` | Local; the heading update is an owned deferred send | `heading_sent` with sequence and `n`, `superseded` or `interrupted` | Native rebroadcasts a heading-only change to other clients, so the live test checks it from a second headless client's `nearby[].heading`. Proposed in place of the server-log wording of the .4 AC |
 | `jump` | .4 | `applied_local` | Local | – | Needs `on_ground`, not `in_water`, not sitting. Allowed while moving |
 | `attack_off` | – | `applied_local` | Local; owns its `OP_AutoAttack` packet | – | Row 14 |
@@ -561,17 +562,33 @@ Behaviour:
 - Each step evaluates, in this order:
   1. `arrived`: the 2-D distance is at most `tolerance`, and, when `z` was given, `|dz|` is at most
      `z_tolerance`.
-  2. `blocked`: over the last 1000 ms of physics time, the distance to the goal fell by less than
-     0.5, measured in 2-D. This is first evaluated 1000 ms after start. Arrival in 2-D with `|dz|`
-     out of tolerance is reported as `blocked` at that first evaluation.
-  3. `timeout`.
+  2. `arrived_z_mismatch`: the 2-D distance is at most `tolerance` but `|dz|` exceeds
+     `z_tolerance` (only when `z` was given). It ends at once (coordination, 2026-11-28).
+  3. `blocked`: over the last 1000 ms of physics time, the distance to the goal fell by less than
+     0.5, measured in 2-D. This is first evaluated 1000 ms after start. The window and threshold are
+     constants, not parameters.
+  4. `timeout`.
+- Already within tolerance at claim: `applied_local`, then completion `arrived` at once; whether a
+  rest update is sent then is declared in the docs.
+- Every completion carries `final_position` (local), `distance_2d`, `dz`, `elapsed_ms`,
+  `corrections` (server corrections adopted during the goto), `fell` (left the ground by more than
+  STEP_UP), `server_position` (state's, with source and time, or null) and `rest_update` (`n`,
+  `seq` of the owned rest update, matchable to the wire packet, or null). The protocol has no
+  acknowledgement of a client position (OP_ClientUpdate is unreliable), so no server-acknowledged
+  position is claimed.
+- At an obstacle: it keeps the straight line and the controller's existing collision. It slides
+  along walls, steps up to STEP_UP, and auto-hops low barriers on its cooldown. It does not avoid
+  ledges: it walks off and falls. In water it moves with the controller's surface swim. A server
+  correction mid-goto does not end it. A dead end shows as `blocked` within about 1 s of no
+  progress. There is no pathfinding.
 - `stopped`, `superseded` and `interrupted` (with `reason` `sit`, `dead`, `zone_entry`,
   `not_ready` or `camp`) end it.
 
 ### `face`
 
-- Takes exactly one of `heading` (degrees counter-clockwise from north, as in state) or
-  `entity_id`.
+- Takes exactly one of `heading` (degrees in [0, 360), 0 = north, counter-clockwise: the
+  convention state reports, `eqoxide_core::coord::eq_heading`) or `entity_id`. With `entity_id`
+  the heading is computed once at claim time from current positions; it does not track.
 - During `goto` or `move_for` it is refused with `moving`. A newer `face` supersedes an older one,
   which completes `superseded`. So does a movement command that starts while the heading update is
   waiting for a correction, so a deferred heading cannot race new movement. The completion result for a sent heading is `heading_sent`.
