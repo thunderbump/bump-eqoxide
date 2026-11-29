@@ -75,14 +75,25 @@ A server disconnect, GM kick or 15 seconds of link silence can also end the sess
 
 A zone's geometry loads on its own thread while the host loop keeps running (see
 [Geometry loading](#geometry-loading)). A load that has not returned within 60 seconds
-(`MAP_LOAD_DEADLINE`) fails the zone the same way, with `reason: "map_load_timeout"`:
-- before Ready, the exit is `login_failed` with `reason: "map_load_timeout"`;
+(`MAP_LOAD_DEADLINE`) fails the zone the same way, with `reason: "map_load_timeout"`. So does a
+zone change that finds 4 abandoned loads still blocked (`MAP_LOAD_OUTSTANDING_LIMIT`), at once:
+- before Ready, the exit is `login_failed` with `reason: "map_load_timeout"`. This happens only
+  when the load's deadline falls before the ready timeout (`ready_timeout_ms`, measured from bind).
+  Otherwise `never_ready` comes first;
 - after Ready, the host publishes `zone_failed` with `reason: "map_load_timeout"` and the exit is
   `session_lost` with `reason: "map_load_timeout"`.
 
-The client exits at once in both cases and sends no logout, as for `internal_error`. A map read
-that is still blocked does not keep the process alive. A load that fails with an error rather than
-timing out leaves `geometry` unavailable with its reason, and the session stays not ready.
+The client exits at once in both cases and sends no logout, as for `internal_error`. After Ready,
+the character therefore stays in the world until the server drops it; part A of central-6ly1.11
+will send a logout first. A map read that is still blocked does not keep the process alive. The
+timeout never cuts off a logout that has begun (signal or camp), and never replaces a network
+outcome already recorded: either of those ends the session instead.
+
+A load that panics, or whose thread cannot start, is `internal_error` at once, before or after
+Ready. A load that fails with an error (an unreadable or invalid map) leaves `geometry` unavailable
+with its reason, and the session stays not ready. Before Ready the ready timeout then ends it with
+`never_ready`. After Ready nothing ends it until a signal, a camp or a network loss. This is a
+known limit that part A of central-6ly1.11 removes.
 
 | Exit code | Status |
 | --- | --- |
@@ -97,8 +108,8 @@ timing out leaves `geometry` unavailable with its reason, and the session stays 
 
 ### Timers
 
-Every timer that can end a session or hold it not ready. Each is a named constant, except the
-two network-owner literals noted in the table.
+Every timer that can end a session or hold it not ready, and one count that acts like a timer.
+Each is a named constant, except the two network-owner literals noted in the table.
 
 | Timer | Code | Value | Starts | When it expires |
 | --- | --- | --- | --- | --- |
@@ -108,7 +119,8 @@ two network-owner literals noted in the table.
 | Ready timeout | `ready_timeout_ms` (profile), default `DEFAULT_READY_TIMEOUT_MS` (`profile.rs`) | 120 s | Bind | `never_ready`, unless the first Ready was announced |
 | Login timeout | literal in `is_timed_out` (`eqoxide-net/src/login.rs`) | 120 s | The start of the login flow | `login_failed` |
 | Zone-entry handshake | `ZONE_ENTRY_HANDSHAKE_DEADLINE` (`eqoxide-net/src/gameplay.rs`) | 30 s | The zone-in handshake | Before Ready, `login_failed` with `reason: "zone_entry"`. After Ready, `zone_failed`, then the session's loss |
-| Map load | `MAP_LOAD_DEADLINE` (`runtime.rs`) | 60 s | The host starting a zone's geometry load | Before Ready, `login_failed` with `reason: "map_load_timeout"`. After Ready, `zone_failed` with the same reason, then `session_lost` with `reason: "map_load_timeout"` |
+| Map load | `MAP_LOAD_DEADLINE` (`runtime.rs`) | 60 s | The host starting a zone's geometry load | Before Ready, `login_failed` with `reason: "map_load_timeout"` (if the ready timeout has not already ended it). After Ready, `zone_failed` with the same reason, then `session_lost` with `reason: "map_load_timeout"`. Not while a logout runs |
+| Blocked loads (a count, not a time) | `MAP_LOAD_OUTSTANDING_LIMIT` (`runtime.rs`) | 4 loads | Each load abandoned by a zone change, a rename or a failed zone entry while its map read is still blocked | At the 4th still blocked, the same as the map-load deadline, at once |
 | Camp | `CAMP_DURATION` (`eqoxide-net/src/gameplay.rs`) | 30 s | The camp packet's send | Logout is handed to the transport, then `camped` |
 | Logout deadline | `LOGOUT_DEADLINE` (`process.rs`) | 8 s | A signal's logout, or a camp's logout | `logout_incomplete` with `reason: "signal"` or `"camp"` |
 | Emergency logout | `LOGOUT_DEADLINE` (`process.rs`) | 8 s | A network-owner panic | `network_panic` |
@@ -990,22 +1002,35 @@ follows:
 The host loads a zone's geometry once the server's `OP_NewZone` for it has arrived: the native map,
 its digest, the collision build and the region map. The load runs on its own thread, so the host
 loop keeps ticking during it. State is still published, signals and a camp already under way are
-still handled, and the API still answers. While the load runs:
+still handled, and the API still answers. While the first load, or a zone change's load, runs:
 - `geometry` is `{"status":"unavailable","reason":"loading_geometry"}` and the phase is `not_ready`;
 - there is no collision and no body is placed, so no command moves or turns the body. Admission
   refuses `move_for`, `goto`, `face` and `jump` with `not_ready`, as it refuses every non-safety
   command while not ready. Stop and `attack_off` are still admitted;
-- a command admitted before the load began is settled when it begins, as at any readiness or zone
-  fence. A queued command for the departed zone ends `refused` / `zone_epoch_changed`. One queued
-  in the same zone ends `refused` / `not_ready`. A running `move_for` or goto ends `interrupted`,
-  with `reason: "zone_entry"` on a zone change and `not_ready` otherwise.
+- a command admitted before the zone change is settled by its fence: a queued command ends
+  `refused` / `zone_epoch_changed`, and a running `move_for` or goto ends `interrupted` /
+  `zone_entry`.
 
-The result is installed only for the zone and zone epoch it was started for. If the zone changes
-while a load runs, that load is abandoned and the new zone's load starts once its `OP_NewZone`
-arrives. A late result for the departed zone is never installed, even for a zone-in to the same
-zone. If the load has not returned within `MAP_LOAD_DEADLINE` (60 s), the session ends with
-`map_load_timeout` (see [Build and launch](#build-and-launch)). A session that has begun logging
-out, or whose network session ended, abandons its load, and that load's deadline no longer applies.
+A reload within the same zone epoch (the zone name changes without a zone change) keeps the
+previous collision and its `geometry` until the new one is installed, so the body is never without
+collision. As before geometry moved off the loop, the reload's start ends a running `move_for` or
+goto `interrupted` / `not_ready`, without a rest update, and a command queued then ends `refused` /
+`not_ready`. Commands are admitted again from the next tick and move on the previous collision until
+the swap.
+
+A result is installed only for the zone it was started for, checked against the latest snapshot
+when the result arrives: the same zone epoch, the same non-empty zone name, and no failed zone
+entry. When the zone changes or is renamed while a load runs, that load is abandoned. The new
+zone's load starts once its `OP_NewZone` arrives. A late result for the departed zone is never
+installed, not even for one tick, and not even for a zone-in to the same zone. A zone entry that
+fails after `OP_NewZone` clears the zone name without a new epoch. Its load is abandoned and
+`geometry` becomes `{"status":"unavailable","reason":"zone_entry_failed"}`.
+
+A load that has not returned within `MAP_LOAD_DEADLINE` (60 s) ends the session with
+`map_load_timeout`, even if its result arrives in the same tick: past the deadline a result is no
+longer read. 4 abandoned loads whose reads are still blocked (`MAP_LOAD_OUTSTANDING_LIMIT`) do the
+same at once (see [Build and launch](#build-and-launch)). A session that has begun logging out, or
+whose network session ended, abandons its load, and that load's deadline no longer applies.
 
 ### Self-position updates
 
