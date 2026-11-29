@@ -68,6 +68,8 @@ pub(super) struct WaitHub {
     permits: Arc<Semaphore>,
     worker: OnceLock<mpsc::Sender<Job>>,
     longest_take_ns: AtomicU64,
+    /// Signalled when a wait's handler goes away, so the worker frees its slot at once.
+    cancelled: Arc<tokio::sync::Notify>,
 }
 
 impl WaitHub {
@@ -76,6 +78,7 @@ impl WaitHub {
             permits: Arc::new(Semaphore::new(WAIT_LIMIT)),
             worker: OnceLock::new(),
             longest_take_ns: AtomicU64::new(0),
+            cancelled: Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
@@ -93,8 +96,8 @@ struct Job {
     /// The event sequence when the wait was registered: an event leaf without `after` starts here.
     start: u64,
     deadline: Instant,
-    /// `deadline` on the control clock, for cutting off what was published after it.
-    deadline_ms: u64,
+    /// `deadline` on the control clock in nanoseconds, for cutting off what came after it.
+    deadline_ns: u64,
     reply: oneshot::Sender<Result<Vec<u8>, ApiError>>,
     _permit: OwnedSemaphorePermit,
 }
@@ -379,7 +382,8 @@ impl Node {
                 outcome
             }
             Self::State(pointer, test) => {
-                if test.matches(view.state_value(pointer).as_ref()) {
+                // No state from before the deadline is known: undecided, not false.
+                if view.state.is_some() && test.matches(view.state_value(pointer).as_deref()) {
                     Outcome::Satisfied
                 } else {
                     Outcome::Pending
@@ -498,9 +502,13 @@ impl EventLeaf {
 #[derive(Clone)]
 struct Summary {
     status: CommandStatus,
-    updated_at_ms: u64,
+    /// Control-clock nanoseconds of the last status change.
+    status_ns: u64,
     completion_pending: bool,
+    /// The completion's result and when it was written.
     completion: Option<(Option<String>, u64)>,
+    /// When it was admitted (0 for an evicted receipt, admitted long before).
+    admitted_ns: u64,
 }
 
 /// One journal take, shared by every waiter in a wake.
@@ -508,7 +516,9 @@ struct Snapshot {
     session: String,
     event_cursor: String,
     state: Arc<Value>,
-    state_at_ms: u64,
+    state_at_ns: u64,
+    /// When the lock was taken: every event after `sequence` was published after it.
+    taken_ns: u64,
     zone_epoch: u64,
     revision: u64,
     sequence: u64,
@@ -516,7 +526,7 @@ struct Snapshot {
     clock_ms: u64,
     commands: HashMap<String, Summary>,
     /// Events after `floor`, oldest first, at most `EVENT_TAKE`.
-    events: Vec<(u64, Arc<PlayerEvent>)>,
+    events: Vec<(u64, u64, Arc<PlayerEvent>)>,
     oldest: Option<u64>,
     /// Some events after the last one taken were left for the next take.
     more: bool,
@@ -525,13 +535,15 @@ struct Snapshot {
 /// A snapshot as one waiter sees it: what was published after its deadline is hidden.
 struct View<'a> {
     snapshot: &'a Snapshot,
-    /// The state to evaluate: the snapshot's, or the last one published before the deadline.
-    state: &'a Value,
-    deadline_ms: Option<u64>,
+    /// The newest state this waiter has seen that was published before its deadline. `None`
+    /// when every state it has seen came later: its state leaves then stay pending.
+    state: Option<&'a Value>,
+    deadline_ns: u64,
 }
 
 impl View<'_> {
-    fn state_value(&self, pointer: &str) -> Option<Value> {
+    /// Borrowed from the state: a pointer never copies the subtree it names.
+    fn state_value(&self, pointer: &str) -> Option<std::borrow::Cow<'_, Value>> {
         let top = pointer[1..].split('/').next().unwrap_or("");
         if METADATA.contains(&top) {
             let s = self.snapshot;
@@ -543,18 +555,19 @@ impl View<'_> {
             meta.insert("clock_ms".into(), json!(s.clock_ms));
             meta.insert("transactions_blocked_until_relog".into(), json!(!s.blocked.is_null()));
             meta.insert("transactions_blocked_by".into(), s.blocked.clone());
-            return Value::Object(meta).pointer(pointer).cloned();
+            return Value::Object(meta).pointer(pointer).cloned().map(std::borrow::Cow::Owned);
         }
-        self.state.pointer(pointer).cloned()
+        self.state?.pointer(pointer).map(std::borrow::Cow::Borrowed)
     }
 
     fn command(&self, id: &str, test: &CommandTest) -> Outcome {
+        // An ID admitted after the deadline is undecided here too: its status was set after it.
         let Some(summary) = self.snapshot.commands.get(id) else {
-            // Not yet submitted, or never: wait for it (the timeout names it).
+            // Not submitted yet, or never: wait for it (the timeout names it).
             return Outcome::Pending;
         };
-        // A change made after the deadline does not count.
-        if self.deadline_ms.is_some_and(|deadline| summary.updated_at_ms > deadline) {
+        // A status set after the deadline does not count.
+        if summary.status_ns > self.deadline_ns {
             return Outcome::Pending;
         }
         let terminal = summary.status.terminal();
@@ -572,8 +585,8 @@ impl View<'_> {
                 if terminal { Outcome::Satisfied } else { Outcome::Pending }
             }
             CommandTest::Completed(want) => match &summary.completion {
-                Some((result, at_ms)) => {
-                    if self.deadline_ms.is_some_and(|deadline| *at_ms > deadline) {
+                Some((result, at_ns)) => {
+                    if *at_ns > self.deadline_ns {
                         Outcome::Pending
                     } else if want.as_ref().is_none_or(|want| result.as_deref() == Some(want.as_str())) {
                         Outcome::Satisfied
@@ -599,17 +612,19 @@ impl View<'_> {
         if leaf.gap {
             return Outcome::Gap;
         }
-        // Events after this leaf's position were evicted before it read them.
+        // Events after this leaf's position were evicted before it read them. The wait cannot
+        // date them, so some may have come before the deadline.
         if self.snapshot.oldest.is_some_and(|oldest| oldest > leaf.next.saturating_add(1)) {
             leaf.gap = true;
             return Outcome::Gap;
         }
-        for (sequence, event) in &self.snapshot.events {
+        for (sequence, at_ns, event) in &self.snapshot.events {
             if *sequence <= leaf.next {
                 continue;
             }
-            if self.deadline_ms.is_some_and(|deadline| event.at_ms > deadline) {
-                break;
+            // Read through the deadline: nothing later counts.
+            if *at_ns > self.deadline_ns {
+                return Outcome::Pending;
             }
             leaf.next = *sequence;
             if leaf.matches(event) {
@@ -637,6 +652,7 @@ fn gather(shared: &Shared, ids: &[(String, [u8; 16])], floor: Option<u64>) -> Sn
             shared.journal.lock().unwrap_or_else(|poison| poison.into_inner());
         // Hold time only: waiting for the host to release the lock is not work under it.
         let started = std::time::Instant::now();
+        let taken_ns = shared.started.elapsed().as_nanos() as u64;
         let blocked = journal
             .inventory_uncertainty
             .as_ref()
@@ -648,41 +664,45 @@ fn gather(shared: &Shared, ids: &[(String, [u8; 16])], floor: Option<u64>) -> Sn
                 let receipt = &entry.receipt;
                 Some(Summary {
                     status: receipt.status,
-                    updated_at_ms: receipt.updated_at_ms,
+                    status_ns: entry.status_ns,
                     completion_pending: receipt.completion_pending == Some(true),
                     completion: receipt.completion.as_ref().map(|c| {
-                        (
-                            c.get("result").and_then(Value::as_str).map(str::to_owned),
-                            c.get("at_ms").and_then(Value::as_u64).unwrap_or(0),
-                        )
+                        (c.get("result").and_then(Value::as_str).map(str::to_owned), entry.completed_ns)
                     }),
+                    admitted_ns: entry.admitted_ns,
                 })
             } else {
+                // An evicted receipt keeps its final status, its time and its completion result.
                 journal.tombstones.get(digest).map(|tombstone| Summary {
                     status: tombstone.status,
-                    updated_at_ms: 0,
+                    status_ns: tombstone.status_ns,
                     completion_pending: false,
-                    completion: None,
+                    completion: tombstone
+                        .completion
+                        .as_ref()
+                        .map(|(result, at_ns)| (Some(result.to_string()), *at_ns)),
+                    admitted_ns: 0,
                 })
             });
         }
-        let oldest = journal.events.front().map(|(sequence, _)| *sequence);
+        let oldest = journal.events.front().map(|(sequence, _, _)| *sequence);
         let mut events = Vec::new();
         let mut more = false;
         if let Some(floor) = floor {
             // The ring is ordered by sequence: skip to the floor without visiting older events.
-            let first = journal.events.partition_point(|(sequence, _)| *sequence <= floor);
+            let first = journal.events.partition_point(|(sequence, _, _)| *sequence <= floor);
             let available = journal.events.len() - first;
             let take = available.min(EVENT_TAKE);
             events.reserve_exact(take);
-            events.extend(journal.events.range(first..first + take).map(|(s, e)| (*s, e.clone())));
+            events.extend(journal.events.range(first..first + take).map(|(s, t, e)| (*s, *t, e.clone())));
             more = available > take;
         }
         let snapshot = Snapshot {
             session: String::new(),
             event_cursor: String::new(),
             state: journal.state.clone(),
-            state_at_ms: journal.state_at_ms,
+            state_at_ns: journal.state_at_ns,
+            taken_ns,
             zone_epoch: journal.zone_epoch,
             revision: journal.revision,
             sequence: journal.sequence,
@@ -707,23 +727,66 @@ fn gather(shared: &Shared, ids: &[(String, [u8; 16])], floor: Option<u64>) -> Sn
     snapshot
 }
 
-/// The full receipts of matched command leaves, for the reply. One short take per finished wait,
-/// cloning at most `MAX_NODES` receipts.
+/// The receipts of matched command leaves, for the reply: one short take per distinct matched
+/// receipt, each cloning that receipt exactly as `GET /v2/player/commands/ID` does, and nothing
+/// else. Serialization happens after the lock is released. An evicted receipt is rendered from its
+/// tombstone as `{"id","status","reason","expired":true}`.
 fn matched_receipts(shared: &Shared, matches: &mut [Value]) {
-    if !matches.iter().any(|m| m.get("command_id").is_some()) {
+    let mut ids: Vec<String> = matches
+        .iter()
+        .filter_map(|m| m.get("command_id")?.as_str().map(str::to_owned))
+        .collect();
+    if ids.is_empty() {
         return;
     }
-    let receipts: Vec<Option<Value>> = {
-        let journal = shared.journal.lock().unwrap_or_else(|poison| poison.into_inner());
-        matches.iter().map(|m| {
-            let id = m.get("command_id")?.as_str()?;
-            journal.entries.get(id).and_then(|entry| serde_json::to_value(&entry.receipt).ok())
-        }).collect()
-    };
-    for (entry, receipt) in matches.iter_mut().zip(receipts) {
-        if let (Some(object), Some(receipt)) = (entry.as_object_mut(), receipt) {
+    ids.sort();
+    ids.dedup();
+    let digests: Vec<[u8; 16]> = ids.iter().map(|id| super::digest(id.as_bytes())).collect();
+    enum Found {
+        Receipt(super::CommandReceipt),
+        Expired(CommandStatus, Option<String>),
+    }
+    let found: Vec<Option<Found>> = ids
+        .iter()
+        .zip(&digests)
+        .map(|(id, digest)| {
+            let journal = shared.journal.lock().unwrap_or_else(|poison| poison.into_inner());
+            let started = std::time::Instant::now();
+            let found = match journal.entries.get(id) {
+                Some(entry) => Some(Found::Receipt(entry.receipt.clone())),
+                None => journal
+                    .tombstones
+                    .get(digest)
+                    .map(|tomb| Found::Expired(tomb.status, tomb.reason.clone())),
+            };
+            shared
+                .wait
+                .longest_take_ns
+                .fetch_max(started.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+            found
+        })
+        .collect();
+    let rendered: HashMap<&str, Value> = ids
+        .iter()
+        .zip(found)
+        .filter_map(|(id, found)| {
+            let value = match found? {
+                Found::Receipt(receipt) => serde_json::to_value(&receipt).ok()?,
+                Found::Expired(status, reason) => {
+                    json!({"id":id,"status":status,"reason":reason,"expired":true})
+                }
+            };
+            Some((id.as_str(), value))
+        })
+        .collect();
+    for entry in matches.iter_mut() {
+        let Some(object) = entry.as_object_mut() else { continue };
+        let Some(id) = object.get("command_id").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        if let Some(receipt) = rendered.get(id.as_str()) {
             object.remove("command_id");
-            object.insert("command".into(), receipt);
+            object.insert("command".into(), receipt.clone());
         }
     }
 }
@@ -731,80 +794,115 @@ fn matched_receipts(shared: &Shared, matches: &mut [Value]) {
 struct Waiter {
     node: Node,
     deadline: Instant,
-    deadline_ms: u64,
+    deadline_ns: u64,
+    /// The newest state seen that was published before the deadline (a handle, not a copy).
+    seen: Option<Arc<Value>>,
     reply: Option<oneshot::Sender<Result<Vec<u8>, ApiError>>>,
     _permit: OwnedSemaphorePermit,
     has_state: bool,
     has_level_status: bool,
 }
 
-/// The worker keeps the last state it saw from before a given time, for deadline evaluation.
-struct StateMemo {
-    state: Arc<Value>,
-    at_ms: u64,
-}
-
 fn cursor(shared: &Shared, sequence: u64) -> String {
     format!("{}:{sequence}", shared.session)
 }
 
-fn full_state(shared: &Shared, snapshot: &Snapshot, state: &Value) -> Value {
-    let mut out = state.clone();
-    if let Some(object) = out.as_object_mut() {
-        object.insert("session".into(), json!(shared.session));
-        object.insert("zone_epoch".into(), json!(snapshot.zone_epoch));
-        object.insert("revision".into(), json!(snapshot.revision));
-        object.insert("event_cursor".into(), json!(cursor(shared, snapshot.sequence)));
-        object.insert("clock_ms".into(), json!(snapshot.clock_ms));
-        object.insert("transactions_blocked_until_relog".into(), json!(!snapshot.blocked.is_null()));
-        object.insert("transactions_blocked_by".into(), snapshot.blocked.clone());
+/// The state as `GET /v2/player/state` shows it, written straight from the shared handle: the
+/// journal's metadata replaces or joins the host's keys, in the same sorted order, with no copy.
+struct StateReply<'a> {
+    state: &'a Value,
+    meta: std::collections::BTreeMap<&'static str, Value>,
+}
+
+impl serde::Serialize for StateReply<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let Value::Object(fields) = self.state else {
+            return self.state.serialize(serializer);
+        };
+        let mut map = serializer.serialize_map(None)?;
+        let mut meta = self.meta.iter().peekable();
+        for (key, value) in fields {
+            while let Some((name, extra)) = meta.next_if(|(name, _)| **name < key.as_str()) {
+                map.serialize_entry(name, extra)?;
+            }
+            match meta.next_if(|(name, _)| **name == key.as_str()) {
+                Some((name, extra)) => map.serialize_entry(name, extra)?,
+                None => map.serialize_entry(key, value)?,
+            }
+        }
+        for (name, extra) in meta {
+            map.serialize_entry(name, extra)?;
+        }
+        map.end()
     }
-    out
+}
+
+fn state_reply<'a>(shared: &Shared, snapshot: &Snapshot, sequence: u64, state: &'a Value) -> StateReply<'a> {
+    let meta = [
+        ("session", json!(shared.session)),
+        ("zone_epoch", json!(snapshot.zone_epoch)),
+        ("revision", json!(snapshot.revision)),
+        ("event_cursor", json!(cursor(shared, sequence))),
+        ("clock_ms", json!(snapshot.clock_ms)),
+        ("transactions_blocked_until_relog", json!(!snapshot.blocked.is_null())),
+        ("transactions_blocked_by", snapshot.blocked.clone()),
+    ]
+    .into_iter()
+    .collect();
+    StateReply { state, meta }
 }
 
 fn reply_body(
     shared: &Shared,
     result: &str,
     snapshot: &Snapshot,
+    sequence: u64,
     state: &Value,
     matches: Vec<Value>,
     extra: Map<String, Value>,
 ) -> Vec<u8> {
-    let mut body = json!({
-        "result": result,
-        "at_ms": snapshot.clock_ms,
-        "state": full_state(shared, snapshot, state),
-        "matches": matches,
-        "cursor": cursor(shared, snapshot.sequence),
-        "detail": Value::Null,
-    });
-    if let Some(object) = body.as_object_mut() {
-        object.extend(extra);
+    #[derive(serde::Serialize)]
+    #[serde(untagged)]
+    enum Field<'a> {
+        Json(Value),
+        State(StateReply<'a>),
     }
+    let mut body: std::collections::BTreeMap<String, Field<'_>> = extra
+        .into_iter()
+        .map(|(key, value)| (key, Field::Json(value)))
+        .collect();
+    body.insert("result".into(), Field::Json(json!(result)));
+    body.insert("at_ms".into(), Field::Json(json!(snapshot.clock_ms)));
+    body.insert("state".into(), Field::State(state_reply(shared, snapshot, sequence, state)));
+    body.insert("matches".into(), Field::Json(Value::Array(matches)));
+    body.insert("cursor".into(), Field::Json(json!(cursor(shared, sequence))));
+    body.insert("detail".into(), Field::Json(Value::Null));
     serde_json::to_vec(&body).unwrap_or_default()
 }
 
-fn unknown_commands(node: &Node, snapshot: &Snapshot) -> Vec<String> {
+fn unknown_commands(node: &Node, snapshot: &Snapshot, deadline_ns: u64) -> Vec<String> {
     let mut ids = HashSet::new();
     node.commands(&mut ids);
     let mut unknown: Vec<String> = ids
         .into_iter()
-        .filter(|id| !snapshot.commands.contains_key(*id))
+        .filter(|id| snapshot.commands.get(*id).is_none_or(|s| s.admitted_ns > deadline_ns))
         .map(str::to_owned)
         .collect();
     unknown.sort();
     unknown
 }
 
-fn finish(shared: &Shared, waiter: &mut Waiter, snapshot: &Snapshot, state: &Value, now: Instant) -> bool {
+/// A waiter times out only on a snapshot taken after its deadline, which therefore holds
+/// everything published up to it.
+fn finish(shared: &Shared, waiter: &mut Waiter, snapshot: &Snapshot) -> bool {
+    if snapshot.state_at_ns <= waiter.deadline_ns {
+        waiter.seen = Some(snapshot.state.clone());
+    }
     let mut matches = Vec::new();
-    let view = View {
-        snapshot,
-        state,
-        deadline_ms: (now >= waiter.deadline).then_some(waiter.deadline_ms),
-    };
+    let view = View { snapshot, state: waiter.seen.as_deref(), deadline_ns: waiter.deadline_ns };
     let outcome = waiter.node.evaluate(&view, "/until", &mut matches);
-    let expired = now >= waiter.deadline;
+    let expired = snapshot.taken_ns >= waiter.deadline_ns;
     let (result, mut extra) = match outcome {
         Outcome::Satisfied => ("satisfied", Map::new()),
         Outcome::Impossible => ("impossible", Map::new()),
@@ -820,7 +918,7 @@ fn finish(shared: &Shared, waiter: &mut Waiter, snapshot: &Snapshot, state: &Val
         Outcome::Pending
             if expired
                 && (!snapshot.more
-                    || snapshot.events.last().is_some_and(|(_, e)| e.at_ms > waiter.deadline_ms)) =>
+                    || snapshot.events.last().is_some_and(|(_, at_ns, _)| *at_ns > waiter.deadline_ns)) =>
         {
             ("timeout", Map::new())
         }
@@ -834,7 +932,7 @@ fn finish(shared: &Shared, waiter: &mut Waiter, snapshot: &Snapshot, state: &Val
         if waiter.has_level_status {
             notes.push(json!(STATUS_NOTE));
         }
-        let unknown = unknown_commands(&waiter.node, snapshot);
+        let unknown = unknown_commands(&waiter.node, snapshot, waiter.deadline_ns);
         if !unknown.is_empty() {
             notes.push(json!(format!("no command with id {} was submitted before the deadline", unknown.join(", "))));
             extra.insert("unknown_commands".into(), json!(unknown));
@@ -844,10 +942,35 @@ fn finish(shared: &Shared, waiter: &mut Waiter, snapshot: &Snapshot, state: &Val
         }
     }
     matched_receipts(shared, &mut matches);
+    // The state it was decided against; with none from before the deadline, the newest.
+    let state = waiter.seen.clone().unwrap_or_else(|| snapshot.state.clone());
+    // A timeout's cursors stop at the deadline, so the next wait chained from them reads every
+    // event this one did not.
+    let sequence = if result == "timeout" {
+        deadline_sequence(shared, waiter.deadline_ns)
+    } else {
+        snapshot.sequence
+    };
     if let Some(reply) = waiter.reply.take() {
-        let _ = reply.send(Ok(reply_body(shared, result, snapshot, state, matches, extra)));
+        let _ = reply.send(Ok(reply_body(shared, result, snapshot, sequence, &state, matches, extra)));
     }
     true
+}
+
+/// The newest event sequence published at or before `deadline_ns`: one short take, a binary
+/// search of the ring (ordered by time as well as sequence). If the ring no longer holds an
+/// event from before the deadline, the one before its oldest: everything up to it is gone, so a
+/// wait chained from it reports `gap` rather than skipping anything.
+fn deadline_sequence(shared: &Shared, deadline_ns: u64) -> u64 {
+    let journal = shared.journal.lock().unwrap_or_else(|poison| poison.into_inner());
+    let started = std::time::Instant::now();
+    let after = journal.events.partition_point(|(_, at_ns, _)| *at_ns <= deadline_ns);
+    let sequence = match after.checked_sub(1) {
+        Some(index) => journal.events[index].0,
+        None => journal.events.front().map_or(journal.sequence, |(oldest, _, _)| oldest - 1),
+    };
+    shared.wait.longest_take_ns.fetch_max(started.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+    sequence
 }
 
 impl Node {
@@ -879,12 +1002,13 @@ fn spawn_worker(shared: &Arc<Shared>) -> mpsc::Sender<Job> {
     let weak = Arc::downgrade(shared);
     let events = shared.changed.subscribe();
     let states = shared.state_changed.subscribe();
+    let cancelled = shared.wait.cancelled.clone();
     std::thread::Builder::new()
         .name("wait-eval".into())
         .spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build();
             if let Ok(runtime) = runtime {
-                runtime.block_on(worker(weak, rx, events, states));
+                runtime.block_on(worker(weak, rx, events, states, cancelled));
             }
         })
         .expect("spawn wait-eval thread");
@@ -896,9 +1020,9 @@ async fn worker(
     mut jobs: mpsc::Receiver<Job>,
     mut events: tokio::sync::watch::Receiver<u64>,
     mut states: tokio::sync::watch::Receiver<u64>,
+    cancelled: Arc<tokio::sync::Notify>,
 ) {
     let mut waiters: Vec<Waiter> = Vec::new();
-    let mut memo: Option<StateMemo> = None;
     // Command ids and their digests, rebuilt only when a wait joins or leaves.
     let mut ids: Option<Vec<(String, [u8; 16])>> = None;
     loop {
@@ -915,6 +1039,15 @@ async fn worker(
             },
             changed = events.changed() => if changed.is_err() { return },
             changed = states.changed() => if changed.is_err() { return },
+            // A handler went away: free its slot now, with no journal take.
+            _ = cancelled.notified() => {
+                let before = waiters.len();
+                waiters.retain(|waiter| waiter.reply.as_ref().is_some_and(|reply| !reply.is_closed()));
+                if waiters.len() != before {
+                    ids = None;
+                }
+                continue;
+            }
             _ = async {
                 match next_deadline {
                     Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -931,34 +1064,19 @@ async fn worker(
                 ids = None;
             }
             if waiters.is_empty() {
-                memo = None;
                 break;
             }
             let floor = waiters.iter().filter_map(|w| w.node.event_floor()).min();
             let snapshot = gather(&strong, ids.get_or_insert_with(|| command_ids(&waiters)), floor);
             let before = waiters.len();
-            let now = Instant::now();
-            // Keep the newest state for deadline evaluation of later waiters.
-            let previous = memo.take();
             waiters.retain_mut(|waiter| {
-                // A waiter past its deadline sees the last state published before it.
-                let state: &Value = if now >= waiter.deadline && snapshot.state_at_ms > waiter.deadline_ms {
-                    match &previous {
-                        Some(memo) if memo.at_ms <= waiter.deadline_ms => &memo.state,
-                        _ => &snapshot.state,
-                    }
-                } else {
-                    &snapshot.state
-                };
                 let done = waiter.reply.as_ref().is_none_or(|reply| reply.is_closed())
-                    || finish(&strong, waiter, &snapshot, state, now);
+                    || finish(&strong, waiter, &snapshot);
                 !done
             });
             if waiters.len() != before {
                 ids = None;
             }
-            memo = Some(StateMemo { state: snapshot.state.clone(), at_ms: snapshot.state_at_ms });
-            drop(previous);
             if !snapshot.more {
                 break;
             }
@@ -977,7 +1095,8 @@ fn accept(shared: &Weak<Shared>, waiters: &mut Vec<Waiter>, mut job: Job) {
             has_level_status: node.has_level_status(),
             node,
             deadline: job.deadline,
-            deadline_ms: job.deadline_ms,
+            deadline_ns: job.deadline_ns,
+            seen: None,
             reply: Some(std::mem::replace(&mut job.reply, oneshot::channel().0)),
             _permit: job._permit,
         }),
@@ -1031,18 +1150,25 @@ async fn run_wait(control: Control, request: Request<axum::body::Body>) -> Resul
         .and_then(|v| v.get("timeout_ms").and_then(Value::as_u64))
         .filter(|ms| (1..=MAX_TIMEOUT_MS).contains(ms))
         .ok_or_else(invalid_predicate)?;
-    let start = shared
-        .journal
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .sequence;
+    let (start, registered_ns) = {
+        let journal = shared.journal.lock().unwrap_or_else(|poison| poison.into_inner());
+        (journal.sequence, shared.started.elapsed().as_nanos() as u64)
+    };
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let deadline_ms = shared.started.elapsed().as_millis() as u64 + timeout_ms;
+    let deadline_ns = registered_ns + timeout_ms * 1_000_000;
     let sender = shared.wait.worker.get_or_init(|| spawn_worker(shared));
     let (reply, response) = oneshot::channel();
     sender
-        .try_send(Job { body, start, deadline, deadline_ms, reply, _permit: permit })
+        .try_send(Job { body, start, deadline, deadline_ns, reply, _permit: permit })
         .map_err(|_| wait_limit())?;
+    // If this handler is dropped (the client went away), the worker frees the slot at once.
+    struct Cancel(Arc<tokio::sync::Notify>);
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+    let _cancel = Cancel(shared.wait.cancelled.clone());
     // The handler is parked on the reply: a long wait costs no worker thread.
     response
         .await

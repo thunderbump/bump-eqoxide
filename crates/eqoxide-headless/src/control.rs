@@ -335,6 +335,12 @@ struct Entry {
     mailbox_busy: bool,
     /// The newest event cursor right after this command's admission event, for replays.
     event_cursor: String,
+    /// Control-clock nanoseconds of the last status change and of the completion, so a wait
+    /// can tell exactly whether either happened before its deadline.
+    status_ns: u64,
+    completed_ns: u64,
+    /// When it was admitted: a wait names an ID admitted after its deadline as unknown.
+    admitted_ns: u64,
 }
 
 /// One owned position update in the packet trace (central-6ly1.4).
@@ -357,6 +363,10 @@ struct Tombstone {
     payload: [u8; 16],
     status: CommandStatus,
     reason: Option<String>,
+    /// For a wait on an evicted ID: when the final status was set, and the completion's result
+    /// and time if it had one.
+    status_ns: u64,
+    completion: Option<(Box<str>, u64)>,
 }
 
 struct InventoryUncertainty {
@@ -375,7 +385,8 @@ struct Journal {
     /// Shared so a reader can take the handle under the lock and copy outside it.
     state: Arc<Value>,
     /// Control clock when `state` was published, so a wait can ignore what came after its deadline.
-    state_at_ms: u64,
+    /// Control-clock nanoseconds of the last state publication.
+    state_at_ns: u64,
     entries: HashMap<String, Entry>,
     /// Non-terminal entries. Bounded by `LIVE_LIMIT` for ordinary work, together with `owing`.
     live: HashSet<String>,
@@ -395,7 +406,8 @@ struct Journal {
     priority: VecDeque<String>,
     ordinary: VecDeque<String>,
     sequence: u64,
-    events: VecDeque<(u64, Arc<PlayerEvent>)>,
+    /// `(sequence, control-clock nanoseconds, event)`, oldest first.
+    events: VecDeque<(u64, u64, Arc<PlayerEvent>)>,
 }
 
 /// At most this many receipts may be non-terminal or owe a completion when an ordinary command is
@@ -486,7 +498,7 @@ impl Control {
                     ready: false,
                     dead: false,
                     revision: 0,
-                    state_at_ms: 0,
+                    state_at_ns: 0,
                     state: Arc::new(json!({"phase":"starting","transactions_blocked_until_relog":false,"transactions_blocked_by":null})),
                     entries: HashMap::new(),
                     live: HashSet::new(),
@@ -534,6 +546,10 @@ impl Control {
         self.shared.started.elapsed().as_millis() as u64
     }
 
+    fn now_ns(&self) -> u64 {
+        self.shared.started.elapsed().as_nanos() as u64
+    }
+
     /// Publication replaces client knowledge atomically. The host supplies field provenance.
     /// Changing epoch fences queued/in-flight commands; the host must also stop physical actions.
     /// A publication is not an event: it never wakes an event long-poll (central-6ly1.1).
@@ -554,7 +570,7 @@ impl Control {
         // host never pays for freeing a large state while holding the journal.
         let previous = std::mem::replace(&mut journal.state, Arc::new(state));
         journal.revision += 1;
-        journal.state_at_ms = self.now_ms();
+        journal.state_at_ns = self.now_ns();
         let revision = journal.revision;
         drop(journal);
         drop(_mutation);
@@ -822,6 +838,7 @@ impl Control {
         let completion = Value::Object(fields);
         entry.receipt.completion = Some(completion.clone());
         entry.receipt.completion_pending = Some(false);
+        entry.completed_ns = self.now_ns();
         if journal.owing.remove(id) {
             journal.retained.push_back(id.to_owned());
             self.evict_locked(&mut journal);
@@ -898,6 +915,7 @@ impl Control {
         entry.receipt.evidence = evidence;
         entry.receipt.detail = detail;
         entry.receipt.updated_at_ms = now_ms;
+        entry.status_ns = self.now_ns();
         if owes_completion {
             entry.receipt.completion_pending = Some(true);
         }
@@ -1024,10 +1042,15 @@ impl Control {
         while journal.retained.len() > self.shared.retain_capacity {
             let Some(old) = journal.retained.pop_front() else { break };
             if let Some(entry) = journal.entries.remove(&old) {
+                let completion = entry.receipt.completion.as_ref().and_then(|completion| {
+                    Some((completion.get("result")?.as_str()?.into(), entry.completed_ns))
+                });
                 journal.tombstones.insert(digest(old.as_bytes()), Tombstone {
                     payload: entry.payload,
                     status: entry.receipt.status,
                     reason: entry.receipt.reason,
+                    status_ns: entry.status_ns,
+                    completion,
                 });
             }
         }
@@ -1043,6 +1066,7 @@ impl Control {
         let at_ms = self.now_ms();
         journal.events.push_back((
             journal.sequence,
+            self.now_ns(),
             Arc::new(PlayerEvent {
                 cursor: cursor.clone(),
                 at_ms,
@@ -1126,6 +1150,7 @@ impl Control {
             Self::with_packets(entry.receipt.evidence.take(), packets)
         };
         entry.receipt.updated_at_ms = self.now_ms();
+        entry.status_ns = self.now_ns();
         let receipt = entry.receipt.clone();
         self.retire_locked(&mut journal, id, false);
         self.event_locked(&mut journal, json!({"kind":"command","command":receipt}));
@@ -1155,6 +1180,7 @@ impl Control {
         entry.receipt.status = CommandStatus::Sent;
         entry.receipt.evidence = Self::with_packets(None, &packets[..1]);
         entry.receipt.updated_at_ms = self.now_ms();
+        entry.status_ns = self.now_ns();
         let receipt = entry.receipt.clone();
         self.event_locked(journal, json!({"kind":"command","command":receipt}));
     }
@@ -1325,6 +1351,9 @@ impl Control {
                 payload,
                 receipt: receipt.clone(),
                 event_cursor: String::new(),
+                status_ns: self.now_ns(),
+                completed_ns: 0,
+                admitted_ns: self.now_ns(),
             },
         );
         let cursor = self.event_locked(&mut journal, json!({"kind":"command","command":receipt}));
@@ -1357,12 +1386,12 @@ impl Control {
             let gap = journal
                 .events
                 .front()
-                .is_some_and(|(first, _)| after < first.saturating_sub(1));
+                .is_some_and(|(first, _, _)| after < first.saturating_sub(1));
             let handles: Vec<Arc<PlayerEvent>> = journal
                 .events
                 .iter()
-                .filter(|(seq, _)| *seq > after)
-                .map(|(_, e)| e.clone())
+                .filter(|(seq, _, _)| *seq > after)
+                .map(|(_, _, e)| e.clone())
                 .collect();
             (handles, journal.sequence, gap)
         };

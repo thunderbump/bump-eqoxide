@@ -195,7 +195,8 @@ A command ID is never reusable in a session, including an ID refused at admissio
 - The newest 65 536 terminal receipts that owe no completion are kept in full. A receipt that
   still owes a completion is never evicted (see [Completions](#completions)).
 - An older ID answers GET and an identical PUT with 410 `command_id_expired` and its final
-  `status` and `reason`. It never runs again.
+  `status` and `reason`. It never runs again. Its tombstone also keeps when that status was set
+  and its completion's `result`, for a wait on it.
 - A session issues at most 1 048 576 identities. Past that, a new ID gets 503
   `session_id_space_exhausted`. `stop` and `attack_off` each keep a reserve of 1024 more, then get
   503 `safety_reserve_exhausted`.
@@ -1025,20 +1026,29 @@ no API worker, so a two-minute wait does not slow other routes.
   whose `result` differs is also `impossible`, as is `completed` on a terminal receipt that owes
   no completion.
 - *An unknown command ID keeps waiting:* the command may be submitted after the wait starts. If
-  the wait times out, `unknown_commands` lists every ID the journal never knew, and `notes` names
-  them. An evicted receipt is not unknown: its tombstone keeps the final status, so `status` and
-  `terminal` are decided from it, and `completed` is `impossible` (a receipt that owes a
-  completion is never evicted, so an evicted one has none to come).
+  the wait times out, `unknown_commands` lists every ID not admitted before the deadline, and
+  `notes` names them. An evicted receipt is not unknown: it keeps its final status, when it was
+  set, and its completion's `result`, so every command leaf is decided from it exactly as from the
+  full receipt. A matched evicted receipt appears in `matches` as
+  `{"id","status","reason","expired":true}`.
 - *Event leaves are cursor-based.* An event leaf with `after` reads every event after that cursor.
   Without `after` it starts at the newest event when the wait is registered, after the body is
-  read. An event the host publishes before then is not seen. To wait for a command's events, pass
-  the `event_cursor` of its PUT response (also in `ctl command` output) as `after`; that cursor is
-  taken when the command is recorded, before any of its events. If the buffer has evicted events
-  after a leaf's position, the result is `gap` and `gap_after` gives the cursor to resume from
-  after rereading state. An `after` from another session is `impossible`; one from this session's
-  future is 400.
+  read. An event the host publishes before then is not seen. To wait for a command's later
+  events, pass the `event_cursor` of its PUT response (also in `ctl command` output) as `after`:
+  that is the cursor of the command's own admission event, so every event after admission
+  counts. To include the admission event itself, pass a cursor read before the PUT. If the buffer
+  has evicted events after a leaf's position before the wait read them, the result is `gap` (the
+  wait cannot tell whether they came before its deadline), and `gap_after` gives the cursor to
+  resume from after rereading state. An `after` from another session is `impossible`; one from
+  this session's future is 400.
 - Nothing published after the deadline counts, and no event published before it is skipped:
-  the wait reads the whole buffer up to the deadline before it answers `timeout`.
+  the wait reads the whole buffer up to the deadline before it answers `timeout`. Events,
+  receipt changes and state publications are compared with the deadline to the nanosecond on the
+  control clock. A state leaf for which the wait saw no state published before the deadline (a
+  very short timeout) stays undecided, so the result is `timeout`.
+- A `timeout`'s `cursor` and `state.event_cursor` stop at the deadline, so a wait chained from
+  them reads every later event. Other results carry the newest cursor.
+- A client that goes away frees its wait at once.
 
 | Node | `satisfied` | `impossible` | `gap` | otherwise |
 | --- | --- | --- | --- | --- |
@@ -1048,7 +1058,8 @@ no API worker, so a two-minute wait does not slow other routes.
 **Response.** HTTP 200 with
 `{"result":"satisfied"|"timeout"|"impossible"|"gap","at_ms","state","matches","cursor","detail"}`
 plus `notes` and `unknown_commands` on a timeout and `gap_after` on a gap. `state` is the full
-state the predicate was decided against. Each `matches` entry is `{"path","command"}` with the
+state the predicate was decided against: the newest one published before the deadline, or the
+newest one if the wait saw none from before it. Each `matches` entry is `{"path","command"}` with the
 receipt, or `{"path","event","cursor"}`. The top-level `cursor` is the newest event cursor; to
 chain waits without skipping events, pass a matched event's own `cursor` as the next `after`.
 
@@ -1067,7 +1078,10 @@ chain waits without skipping events, pass a matched event's own `cursor` as the 
 Waits are evaluated on one `wait-eval` thread, never on the host loop or an API worker. Each check
 takes the journal lock once for all waits and copies only handles: one state `Arc`, a status
 summary per distinct command ID (at most 16 waits × 28 leaves = 448), and at most 256 event
-`Arc`s; command IDs are hashed before the lock is taken. The committed
+`Arc`s; command IDs are hashed before the lock is taken. A finished wait then takes the lock once
+per distinct matched receipt, copying it exactly as `GET /v2/player/commands/ID` does, and a
+timeout once more for a binary search of the buffer. Replies are written from the shared state
+handle without copying the state. The committed
 stress test holds 16 maximal waits against a 70 KB state and 1000 events/s and bounds cheap
 request latency, host-tick lateness and work, and `publish_state` at 5 ms each, and one journal
 take at 1 ms. That 5 ms is the bound under the test's setup (a debug build in the pinned
