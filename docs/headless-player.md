@@ -136,11 +136,14 @@ caller silence. A new `attack` while attack is on renews the lease: it sends not
 **Attack receipts.** The `attack` that turns attack on stays `sent` until its first attributed swing. It then becomes `confirmed`, with evidence `{"kind":"attributed_swing","target_entity":N,"target_command":<the target command that set it, or null>,"combat_id":N,"packets":[<the on>,<the swing>]}`. Only one swing counts. It is the first inbound `OP_Damage` that:
 - comes from self;
 - lands on the target the network owner bound when it sent the on, in the same zone;
-- is a weapon swing: damage type 0, 1, 4 or 36 (blunt, slashing, hand to hand, piercing; eqemu:common/eq_constants.h@cd66dd0a6:824) and no spell. A miss counts. A damage shield (244–249), archery and special attacks such as a kick or bash do not;
-- arrived at least 400 ms after the server ACKed the on. The server ACKs on receipt but rolls swings before it handles that frame's packets (eqemu:zone/client_process.cpp@cd66dd0a6:406), so an earlier swing can belong to the previous attack; once the on is handled, the first swing is at least `Combat:MinHastedDelay`, 400 ms, away (eqemu:zone/attack.cpp@cd66dd0a6:6738);
-- is not a riposte counter-hit. Native sends self's counter-hit first and the target's riposte notice (`DMG_RIPOSTED`, damage -3, target to self) right after it (eqemu:zone/attack.cpp@cd66dd0a6:2389-2408). So a qualifying swing is held for 250 ms, and a riposte notice in that time discards it.
+- is a weapon swing: damage type 0, 1, 4 or 36 (blunt, slashing, hand to hand, piercing; eqemu:common/eq_constants.h@cd66dd0a6:824) and no spell. A damage shield (244–249), archery and special attacks such as a kick or bash do not count;
+- is a hit or a miss. A blocked, parried or dodged swing is real too but does not count: a spell damage shield's feedback can reach the wire as self to target, type 0, no spell, damage -4, which reads as a dodge (eqemu:zone/attack.cpp@cd66dd0a6:3404);
+- arrived at least 400 ms after the server's cumulative ACK of the on. An OutOfOrder ACK does not count: the on is then waiting behind a gap. The server ACKs on receipt but rolls swings before it handles that frame's packets (eqemu:zone/client_process.cpp@cd66dd0a6:406), so a swing arriving soon after the ACK can belong to the previous attack. 400 ms is a margin over that one-frame lag, not a native bound: the attack timer can fire on the first frame after the on (`SetAttackTimer` does not restart a timer that is already enabled, eqemu:zone/attack.cpp@cd66dd0a6:6663), so the real first swing is often passed over and a later one confirms;
+- is not near a cast: no `OP_CastSpell` sent from 1 s before the on onwards, none in progress, none ended in the last second. An SPA 193 skill attack sends weapon damage types with no spell ID (eqemu:zone/special_attacks.cpp@cd66dd0a6:2622);
+- arrived with no inbound sequence gap seen since the on was sent. A packet delivered across a gap may be a retransmission, so its arrival time says nothing about when the server sent it;
+- is not a riposte counter-hit. Native sends self's counter-hit first and the target's riposte notice (`DMG_RIPOSTED`, damage -3, target to self) right after it (eqemu:zone/attack.cpp@cd66dd0a6:2389-2408). So a qualifying swing is held for 250 ms, and a riposte notice, or an inbound gap that could hide one, in that time discards it.
 
-The evidence window ends if the target changes, or the bound spawn ID no longer names the spawn it named when the on was sent (it died, or the ID was reused). The attack then ends `unknown` / `no_server_evidence_within_window`. Attack itself stays on until its lease or an off ends it: the window ends, not the attack. A later legacy on does not bind a new target to it.
+The evidence window ends, checked after every inbound packet, if the target changes or the bound spawn ID no longer names the spawn it named when the on was sent (it was deleted, died, or the ID was reused). A held swing goes with it. A legacy (v1 or UI) on sent while the attack still waits for its swing also ends the window, since the server may have acted on that on instead. The attack then ends `unknown` / `no_server_evidence_within_window`. Attack itself stays on until its lease or an off ends it: the window ends, not the attack.
 
 If attack ends first (lease expiry, sit, a halt, zone change), the attack ends `unknown` with `no_server_evidence_within_window`. An explicit `attack_off` before any swing ends it `unknown` / `superseded_by_safety_command`. A renewal is never confirmed, and `target` stays `sent` → `unknown` (`OP_TargetMouse` gets no reply): the confirming swing is the evidence that the target took.
 
@@ -227,8 +230,9 @@ confirmation. Readiness loss, death or zone departure stops loot item takes and 
 cleanup close. A tagged loot request still waiting to open is dropped on death. Confirmed loot evidence names `action: "loot"` and comes from the reply to the
 execution that opened the corpse. Buy and merchant-open confirmation use the correlated server
 echo. An empty `OP_ShopEndConfirm` cannot identify a tagged buy and leaves it `unknown`.
-`target` still sends `OP_TargetMouse`. It and an ordinary attack start end `unknown` with
-`no_server_receipt_in_protocol` after their sends.
+`target` still sends `OP_TargetMouse` and ends `unknown` with `no_server_receipt_in_protocol`
+after its send. An attack that turns attack on waits for its first attributed swing (see
+Attack receipts).
 An elapsed receipt deadline, including a loot open timeout or the
 network's six-second merchant evidence window, reports
 `unknown` with `no_server_evidence_within_window`. A live merchant wait abandoned before its deadline
@@ -244,9 +248,14 @@ process provides no exactly-once guarantee across a crash.
 - A merchant receipt and the snapshot with its inventory or merchant change travel on separate
   channels. A confirmed receipt can precede publication of the new revision.
 - **Unattributable loot and buy replies** (central-6ly1.7 P1 and P3). Their replies carry no request token, so these end `unknown` / `attribution_ambiguous` and never `confirmed`:
-  - a v2 `loot` answered (opened or refused) within 30 s after a legacy (v1 or UI) open timed out and its defensive close timed out too. That open's late reply would look the same. If the server acks the defensive close, it has already sent any reply to the open, so there is no window;
-  - a v2 `buy` whose echo matches a UI buy of the same merchant and slot sent in the last 30 s and not yet answered by its own echo.
-  The reply is then not listed as the command's evidence.
+  - a v2 `loot` answered (opened or refused) within 30 s after an earlier open (legacy or v2) timed out and its defensive close timed out too. That open's late reply would look the same (design A2.1). If the server acks the defensive close, or the late reply arrives during it, nothing of that open is still in flight, so there is no window. A zone change ends the window;
+  - a v2 `buy` whose echo matches a UI buy of the same merchant and slot sent in this zone and not yet answered by its own echo, or whose `OP_ShopEndConfirm` arrives while any UI buy is unanswered. A late echo has no time bound, so a UI buy stays unanswered until its echo or a zone change. A silently refused UI buy (lore conflict, no room, level) therefore leaves later v2 buys of that merchant and slot `unknown` for the rest of the zone.
+  The reply is then not listed as the command's evidence. Ambiguity is judged when the reply arrives.
+- **Attack attribution under packet loss** (central-6ly1.7). The client cannot close two cases, both of which need a lost packet at the end of a burst (tail loss), where no later packet exposes a gap:
+  - a swing the server sent just before it handled the on is lost and resent more than 400 ms after the on's ACK;
+  - a riposte notice is lost while its counter-hit arrives, and the resend comes after the 250 ms hold.
+  - the zone server stalls for more than 400 ms between receiving the on and its next `Client::Process`, and a swing of the previous attack comes in that stall.
+  In each case the attack can be `confirmed` by a swing it did not cause. A first swing that kills the target ends the window instead (the deletion is seen first), so that attack ends `unknown`.
 - The explicit v2 `respawn`, `cross_zone`, `face` and `goto` operations arrive with their
   own operation work. The existing automatic crossing and v1 respawn retain their behavior.
 - The transport currently always retains a reliable app packet in its retransmit window.

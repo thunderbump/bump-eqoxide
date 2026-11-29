@@ -320,9 +320,10 @@ pub(crate) fn observe_gameplay_packet(action_loop: &mut ActionLoop, s: &EqStream
     if packet.opcode == OP_DAMAGE {
         action_loop.observe_damage(s, gs, packet.trace_n);
     }
+    action_loop.check_attack_target(gs);
 }
 
-/// How long after an unacked defensive close a late reply to an untagged open is still taken as
+/// How long after an unacked defensive close a late reply to a timed-out open is still taken as
 /// possible (the transport delivers up to about 30 s late; see `ECHO_QUARANTINE`).
 const LOOT_REPLY_AMBIGUOUS: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -459,7 +460,7 @@ pub(crate) fn drain_loot_packets(
             gs.loot_session_active = false;
             gs.loot_confirmed = false;
             gs.loot_defensive_close_at = None;
-            if std::mem::take(&mut gs.loot_untagged_open_unanswered) {
+            if std::mem::take(&mut gs.loot_open_unanswered) {
                 gs.loot_reply_ambiguous_until = Some(std::time::Instant::now() + LOOT_REPLY_AMBIGUOUS);
             }
             tracing::warn!(
@@ -1807,7 +1808,8 @@ fn apply_loot_open_timeout(gs: &mut GameState, corpse_id: u32) {
     gs.loot_last_activity = None;
     gs.loot_end_requested_at = None;
     gs.loot_defensive_close_at = Some(std::time::Instant::now());
-    gs.loot_untagged_open_unanswered = gs.loot_command_id.is_none();
+    // Any open, legacy or v2: its late reply carries no corpse ID either (design A2.1).
+    gs.loot_open_unanswered = true;
     let msg = format!(
         "Loot failed — no response from the server opening corpse_id={}",
         corpse_id

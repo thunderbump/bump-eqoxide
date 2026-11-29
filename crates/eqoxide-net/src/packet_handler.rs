@@ -3319,10 +3319,28 @@ fn loot_refusal_reason(response: u8) -> Option<&'static str> {
 /// OP_MoneyOnCorpse that legitimately arrives on an already-`loot_confirmed` session (see below).
 /// Gating on `loot_confirmed` would swallow that legit same-session trailer as "stale" and — worse —
 /// mask the existing regression tests that prove LootAll(6) is not treated as a refusal (#414 review).
+/// A tagged loot's reply is judged ambiguous when it arrives (coordination, P1), so a later
+/// settlement cannot see a window that has since closed.
+fn loot_reply_ack(
+    gs: &GameState,
+    corpse_id: u32,
+    command_id: Option<std::sync::Arc<str>>,
+    ack: impl FnOnce(Option<std::sync::Arc<str>>) -> ServerAck,
+) -> ServerAck {
+    match command_id {
+        Some(command) if gs.loot_reply_ambiguous() => ServerAck::LootAmbiguous { corpse_id, command },
+        command_id => ack(command_id),
+    }
+}
+
 fn apply_money_on_corpse(gs: &mut GameState, payload: &[u8]) {
     // MoneyOnCorpse_Struct: response(u8) + 3×pad + platinum(u32) + gold(u32) + silver(u32) + copper(u32)
     if payload.len() < 20 { return; }
     if !gs.loot_session_active || gs.loot_defensive_close_at.is_some() {
+        if gs.loot_defensive_close_at.is_some() {
+            // The unanswered open's own reply, late: nothing of it is still in flight.
+            gs.loot_open_unanswered = false;
+        }
         tracing::info!(
             "EQ: stale OP_MoneyOnCorpse discarded (session_active={}, confirmed={}, \
              defensive_close_pending={}, current_corpse={:?}) — not applied to any session (#414)",
@@ -3347,7 +3365,7 @@ fn apply_money_on_corpse(gs: &mut GameState, payload: &[u8]) {
         gs.loot_last_activity = None;
         gs.loot_end_requested_at = None;
         if let Some(corpse_id) = corpse_id {
-            gs.push_ack(ServerAck::LootRefused { corpse_id, command_id, reason });
+            gs.push_ack(loot_reply_ack(gs, corpse_id, command_id, |command_id| ServerAck::LootRefused { corpse_id, command_id, reason }));
         }
         let msg = format!("Loot refused: {reason}");
         gs.log_msg("loot", &msg);
@@ -3362,7 +3380,7 @@ fn apply_money_on_corpse(gs: &mut GameState, payload: &[u8]) {
     // Normal(1) / Normal2(3) / LootAll(6) — the server accepted the request.
     if let Some(corpse_id) = gs.loot_current_corpse {
         if command_id.is_none() || !gs.loot_confirmed {
-            gs.push_ack(ServerAck::LootOpened { corpse_id, command_id });
+            gs.push_ack(loot_reply_ack(gs, corpse_id, command_id, |command_id| ServerAck::LootOpened { corpse_id, command_id }));
         }
     }
     gs.loot_confirmed = true;
@@ -3456,7 +3474,7 @@ fn apply_loot_complete(gs: &mut GameState) {
         gs.loot_confirmed = false;
         gs.loot_defensive_close_at = None;
         // The server handles packets in order, so it sent any reply to the open before this.
-        gs.loot_untagged_open_unanswered = false;
+        gs.loot_open_unanswered = false;
         tracing::info!(
             "EQ: defensive OP_EndLootRequest acked for corpse_id={:?} — lock released, resuming queue (#414)",
             corpse_id

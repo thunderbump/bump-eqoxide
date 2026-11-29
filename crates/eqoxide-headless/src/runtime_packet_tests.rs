@@ -8,7 +8,7 @@ use eqoxide_net::{
     action_loop::ActionLoop,
     packet_telemetry::SessionTrace,
     protocol::*,
-    testkit::{ack_all_reliable, age_attack_candidate, drain_gameplay_commands, receive_gameplay_packet, settle_attack_evidence, settle_attack_evidence_now, receive_shop_packet, test_stream_with_peer, LootFixture},
+    testkit::{ack_all_reliable, age_attack_candidate, note_inbound_gap, out_of_order_ack_all, drain_gameplay_commands, receive_gameplay_packet, settle_attack_evidence, settle_attack_evidence_now, receive_shop_packet, test_stream_with_peer, LootFixture},
     transport::{with_packet_trace, EqStream},
 };
 use serde_json::{json, Value};
@@ -2011,6 +2011,8 @@ async fn only_an_attributable_swing_confirms_an_attack() {
         session.hit(7, 1, 30, MELEE, 9);   // a kick
         session.hit(7, 1, 2, MELEE, 9);    // not a weapon type
         session.hit(7, 1, kind, MELEE, -9); // an unknown result
+        session.hit(7, 1, 0, 0, -4);       // a spell damage shield's feedback reads as a dodge
+        session.hit(7, 1, kind, MELEE, -1); // an avoided swing is not counted either
         session.settle();
         assert_eq!(session.attack_status(), Status::Sent, "type {kind}");
 
@@ -2046,6 +2048,140 @@ async fn a_riposte_counter_hit_is_not_attributed() {
     let receipt = session.host.control.command("attack").unwrap();
     assert_eq!(receipt.status, Status::Confirmed, "{receipt:?}");
     assert_eq!(receipt.evidence.unwrap()["packets"][1], swing_row);
+}
+
+/// An OutOfOrder ACK says the on arrived behind a gap, not that the server handled it: only the
+/// cumulative ACK starts the clock.
+#[tokio::test]
+async fn an_out_of_order_ack_does_not_time_a_swing() {
+    let mut session = Session::new().await;
+    session.dispatch("tgt", json!({"kind":"target","entity_id":7})).await;
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.dispatch("attack", json!({"kind":"attack","lease_ms":5000})).await;
+    session.drain();
+    out_of_order_ack_all(&mut session.stream, Instant::now() - Duration::from_secs(1));
+    session.swing(7, 1, MELEE, 5);
+    session.settle();
+    assert_eq!(session.attack_status(), Status::Sent);
+    ack_all_reliable(&mut session.stream, Instant::now() - Duration::from_secs(1));
+    session.swing(7, 1, MELEE, 5);
+    session.settle();
+    assert_eq!(session.attack_status(), Status::Confirmed);
+}
+
+/// A packet delivered across an inbound gap may be a retransmitted swing from before the on, and
+/// a gap after a held swing may hide its riposte notice: neither confirms.
+#[tokio::test]
+async fn an_inbound_gap_disqualifies_swings() {
+    let mut session = Session::new().await;
+    session.attack_started().await;
+    note_inbound_gap(&mut session.stream);
+    session.swing(7, 1, MELEE, 5);
+    session.settle();
+    assert_eq!(session.attack_status(), Status::Sent, "a gap since the on");
+
+    let mut session = Session::new().await;
+    session.attack_started().await;
+    session.swing(7, 1, MELEE, 5);
+    note_inbound_gap(&mut session.stream);
+    session.settle();
+    assert_eq!(session.attack_status(), Status::Sent, "a gap while the swing was held");
+}
+
+/// A deletion is seen when its packet arrives: a same-named spawn reusing the ID before the
+/// next tick is not the attack's target.
+#[tokio::test]
+async fn a_deleted_target_ends_the_window_before_the_id_is_reused() {
+    let mut session = Session::new().await;
+    session.attack_started().await;
+    receive_gameplay_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
+        OP_DELETE_SPAWN, &7u32.to_le_bytes());
+    session.gs.upsert_entity(make_entity(7, "a rat", 0.0, 0.0, 0.0, true));
+    session.gs.target_id = Some(7);
+    session.swing(7, 1, MELEE, 5);
+    session.settle();
+    session.assert_outcome("attack", Status::Unknown, "no_server_evidence_within_window");
+}
+
+/// A held swing does not confirm once the target changed before the tick.
+#[tokio::test]
+async fn a_held_swing_does_not_confirm_after_a_retarget() {
+    let mut session = Session::new().await;
+    session.gs.upsert_entity(make_entity(9, "a bat", 0.0, 0.0, 0.0, true));
+    session.attack_started().await;
+    session.swing(7, 1, MELEE, 5);
+    session.gs.target_id = Some(9);
+    session.settle();
+    session.assert_outcome("attack", Status::Unknown, "no_server_evidence_within_window");
+}
+
+/// A legacy on while the attack still waits for its swing could be the one the server acted on.
+#[tokio::test]
+async fn a_legacy_on_before_the_swing_ends_the_window() {
+    let mut session = Session::new().await;
+    session.attack_started().await;
+    assert!(session.host.command.request_attack(true));
+    session.drain();
+    session.swing(7, 1, MELEE, 5);
+    session.settle();
+    session.assert_outcome("attack", Status::Unknown, "no_server_evidence_within_window");
+}
+
+/// The evidence names the `target` command only if the target it set is still the target when
+/// the on is sent: a UI or automatic retarget in between names none.
+#[tokio::test]
+async fn an_attack_names_only_the_target_command_that_set_its_target() {
+    let mut session = Session::new().await;
+    session.gs.upsert_entity(make_entity(9, "a bat", 0.0, 0.0, 0.0, true));
+    session.dispatch("tgt", json!({"kind":"target","entity_id":7})).await;
+    session.drain();
+    session.gs.target_id = Some(9);
+    session.host.update_knowledge(&session.gs);
+    session.dispatch("attack", json!({"kind":"attack","lease_ms":5000})).await;
+    session.drain();
+    ack_all_reliable(&mut session.stream, Instant::now() - Duration::from_secs(1));
+    session.swing(9, 1, MELEE, 5);
+    session.settle();
+    let receipt = session.host.control.command("attack").unwrap();
+    assert_eq!(receipt.status, Status::Confirmed, "{receipt:?}");
+    let evidence = receipt.evidence.unwrap();
+    assert_eq!((evidence["target_entity"].clone(), evidence["target_command"].clone()), (json!(9), Value::Null));
+}
+
+/// A spell's damage can look like a weapon swing, so no swing counts near a cast: one sent since
+/// shortly before the on, or one that just ended.
+#[tokio::test]
+async fn a_swing_near_a_cast_is_not_attributed() {
+    let mut session = Session::new().await;
+    session.attack_started().await;
+    session.gs.spell_cast_sent_at = Some(Instant::now());
+    session.swing(7, 1, MELEE, 5);
+    session.settle();
+    assert_eq!(session.attack_status(), Status::Sent, "a cast sent after the on");
+
+    let mut session = Session::new().await;
+    session.attack_started().await;
+    session.gs.ended_cast_spell = Some((13, Instant::now()));
+    session.swing(7, 1, MELEE, 5);
+    session.settle();
+    assert_eq!(session.attack_status(), Status::Sent, "a cast that just ended");
+
+    let mut session = Session::new().await;
+    session.attack_started().await;
+    session.gs.casting = Some(eqoxide_core::game_state::CastState {
+        spell_id: 13, started: Instant::now() - Duration::from_secs(5), cast_ms: 10_000,
+    });
+    session.swing(7, 1, MELEE, 5);
+    session.settle();
+    assert_eq!(session.attack_status(), Status::Sent, "a cast in progress");
+
+    let mut session = Session::new().await;
+    session.gs.spell_cast_sent_at = Some(Instant::now() - Duration::from_secs(5));
+    session.attack_started().await;
+    session.swing(7, 1, MELEE, 5);
+    session.settle();
+    assert_eq!(session.attack_status(), Status::Confirmed, "a cast long before the on");
 }
 
 /// A swing in another zone than the on's is not the attack's.
@@ -2274,10 +2410,10 @@ async fn a_loot_opened_after_an_acked_defensive_close_confirms() {
     assert_eq!(session.host.control.command("next").unwrap().status, Status::Confirmed);
 }
 
-/// Only an untagged open opens the window: after an acked legacy close, a tagged open whose
-/// defensive close also times out leaves the next tagged loot's reply its own.
+/// Design A2.1: a timed-out v2 open's late reply is as indistinguishable as a legacy one's, so a
+/// v2 open whose defensive close also times out opens the window too.
 #[tokio::test]
-async fn a_timed_out_tagged_open_leaves_no_window() {
+async fn a_timed_out_tagged_open_also_opens_the_window() {
     let mut session = loot_session().await;
     let mut loot = legacy_open_timed_out(&mut session, true).await;
     session.dispatch("first", json!({"kind":"loot","entity_id":9})).await;
@@ -2294,7 +2430,7 @@ async fn a_timed_out_tagged_open_leaves_no_window() {
     let first = session.host.control.command("first").unwrap();
     assert!(first.terminal && first.status == Status::Unknown, "{first:?}");
     tagged_loot_reply(&mut session, &mut loot, 1).await;
-    assert_eq!(session.host.control.command("next").unwrap().status, Status::Confirmed);
+    session.assert_outcome("next", Status::Unknown, "attribution_ambiguous");
 }
 
 /// An acked legacy close clears the unanswered open for good: a later session whose own close
@@ -2316,6 +2452,87 @@ async fn a_close_timeout_after_an_acked_legacy_close_leaves_no_window() {
     loot.tick(&mut session.stream, &mut session.gs);
     session.drain();
     assert!(!session.gs.loot_reply_ambiguous());
+}
+
+/// Ambiguity is judged when the reply arrives: the window closing before the settlement does not
+/// make the reply attributable.
+#[tokio::test]
+async fn a_loot_reply_judged_ambiguous_stays_ambiguous() {
+    let mut session = loot_session().await;
+    let mut loot = legacy_open_timed_out(&mut session, false).await;
+    session.dispatch("next", json!({"kind":"loot","entity_id":9})).await;
+    session.drain();
+    session.gs.loot_queued_at = Some(Instant::now() - Duration::from_secs(1));
+    loot.tick(&mut session.stream, &mut session.gs);
+    let mut reply = vec![0; 20];
+    reply[0] = 1;
+    loot.receive_traced(&mut session.stream, &mut session.gs, OP_MONEY_ON_CORPSE, &reply);
+    session.gs.loot_reply_ambiguous_until = Some(Instant::now() - Duration::from_millis(1));
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("next", Status::Unknown, "attribution_ambiguous");
+}
+
+/// A legacy open's late reply that lands during its defensive close answers it: nothing is left
+/// in flight, so a timed-out close opens no window.
+#[tokio::test]
+async fn a_legacy_reply_during_the_defensive_close_leaves_no_window() {
+    let mut session = loot_session().await;
+    let mut loot = LootFixture::default();
+    assert!(session.host.command.request_loot(9));
+    session.drain();
+    session.gs.loot_queued_at = Some(Instant::now() - Duration::from_secs(1));
+    loot.tick(&mut session.stream, &mut session.gs);
+    session.gs.loot_last_activity = Some(Instant::now() - Duration::from_secs(6));
+    loot.tick(&mut session.stream, &mut session.gs);
+    session.drain();
+    let mut refusal = vec![0; 20];
+    refusal[0] = 0;
+    loot.receive_traced(&mut session.stream, &mut session.gs, OP_MONEY_ON_CORPSE, &refusal);
+    session.gs.loot_defensive_close_at = Some(Instant::now() - Duration::from_secs(6));
+    loot.tick(&mut session.stream, &mut session.gs);
+    session.drain();
+    assert!(!session.gs.loot_reply_ambiguous());
+    tagged_loot_reply(&mut session, &mut loot, 1).await;
+    assert_eq!(session.host.control.command("next").unwrap().status, Status::Confirmed);
+}
+
+fn buy_echo() -> Vec<u8> {
+    let mut echo = vec![0u8; 32];
+    echo[0..4].copy_from_slice(&8u32.to_le_bytes());
+    echo[8..12].copy_from_slice(&2u32.to_le_bytes());
+    echo
+}
+
+/// A shop end has no fields: with a UI buy unanswered, it could be that buy's refusal.
+#[tokio::test]
+async fn a_shop_end_with_a_ui_buy_unanswered_is_ambiguous() {
+    let mut session = Session::new().await;
+    assert!(session.host.command.request_merchant_buy(8, 5));
+    session.dispatch("buy", json!({"kind":"buy","slot":2,"quantity":1})).await;
+    session.drain();
+    receive_shop_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
+        OP_SHOP_END_CONFIRM, &[]);
+    let completion = session.host.completions.1.recv().await.unwrap();
+    session.host.apply_completion(completion);
+    session.assert_outcome("buy", Status::Unknown, "attribution_ambiguous");
+}
+
+/// A UI buy in the departed zone cannot be answered in this one.
+#[tokio::test]
+async fn a_zone_change_forgets_ui_buys() {
+    let mut session = Session::new().await;
+    assert!(session.host.command.request_merchant_buy(8, 2));
+    session.drain();
+    session.gs.world.zone_name = "elsewhere".into();
+    session.action_loop.sync_zone_points(&session.gs);
+    session.dispatch("buy", json!({"kind":"buy","slot":2,"quantity":1})).await;
+    session.drain();
+    receive_shop_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
+        OP_SHOP_PLAYER_BUY, &buy_echo());
+    let completion = session.host.completions.1.recv().await.unwrap();
+    session.host.apply_completion(completion);
+    assert_eq!(session.host.control.command("buy").unwrap().status, Status::Confirmed);
 }
 
 /// P3: once a UI buy's echo has arrived with no awaited buy parked, that UI buy is answered, and

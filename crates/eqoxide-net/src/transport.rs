@@ -546,6 +546,10 @@ pub struct EqStream {
     /// When the server ACKed each outbound trace row, on the trace clock. Kept here, not on the
     /// published row, whose ACK fields describe inbound packets only. Bounded: oldest first out.
     outbound_acks: std::collections::VecDeque<(u64, u64)>,
+    /// Trace rows of reliable packets the server OutOfOrder-ACKed: received, but behind a gap.
+    out_of_order_rows: std::collections::VecDeque<(u16, u64)>,
+    /// New runs of missing inbound sequences seen so far (traced streams only).
+    inbound_gaps: u64,
     command_actions: Option<eqoxide_command::ActionTracker>,
     capture_zone_packets: bool,
     pending_packet_acks: VecDeque<(u16, u64)>,
@@ -597,6 +601,8 @@ impl EqStream {
             net_health,
             packet_trace: PACKET_TRACE.try_with(Clone::clone).ok(),
             outbound_acks: std::collections::VecDeque::new(),
+            out_of_order_rows: std::collections::VecDeque::new(),
+            inbound_gaps: 0,
             command_actions: None,
             capture_zone_packets,
             pending_packet_acks: VecDeque::new(),
@@ -753,6 +759,31 @@ impl EqStream {
         };
         self.outbound_acks.iter().find(|(n, _)| *n == sent)
             .is_some_and(|(_, acked)| acked.saturating_add(margin_ms) <= received.at_ms())
+    }
+
+    /// How many runs of missing inbound sequences this traced stream has seen. A packet
+    /// delivered across a gap may be a retransmission, so its arrival time says nothing about
+    /// when the server sent it.
+    pub(crate) fn inbound_gaps(&self) -> u64 {
+        self.inbound_gaps
+    }
+
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub(crate) fn out_of_order_ack_all_for_fixture(&mut self, at: Instant) {
+        let seqs: Vec<u16> = self.sent.iter().map(|sent| sent.seq).collect();
+        for seq in seqs {
+            self.on_out_of_order(seq);
+        }
+        // Fixture time, as `ack_all_for_fixture`: any ACK time recorded is taken to be `at`.
+        let Some(at) = self.packet_trace.as_ref().map(|trace| trace.clock_ms(at)) else { return };
+        for (_, acked) in self.outbound_acks.iter_mut() {
+            *acked = at;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub(crate) fn note_inbound_gap_for_fixture(&mut self) {
+        self.inbound_gaps += 1;
     }
 
     pub(crate) fn loot_fenced(&self, command: Option<&Arc<str>>) -> bool {
@@ -1507,6 +1538,13 @@ impl EqStream {
     /// the resend window. A stale/duplicate ACK (behind the window base) pops nothing. (#254)
     fn ack_up_to(&mut self, acked: u16) {
         let mut rows = Vec::new();
+        self.out_of_order_rows.retain(|(seq, n)| {
+            let covered = seq_leq(*seq, acked);
+            if covered {
+                rows.push(*n);
+            }
+            !covered
+        });
         while let Some(front) = self.sent.front() {
             if seq_leq(front.seq, acked) {
                 rows.extend(self.sent.pop_front().and_then(|sent| sent.trace_n));
@@ -1519,7 +1557,10 @@ impl EqStream {
 
     #[cfg(any(test, feature = "test-fixtures"))]
     pub(crate) fn ack_all_for_fixture(&mut self, at: Instant) {
-        if let Some(last) = self.sent.back().map(|sent| sent.seq) {
+        let last = self.sent.back().map(|sent| sent.seq)
+            .into_iter().chain(self.out_of_order_rows.iter().map(|(seq, _)| *seq))
+            .max_by(|a, b| if seq_leq(*a, *b) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater });
+        if let Some(last) = last {
             self.ack_up_to(last);
         }
         // Fixture time: every ACK recorded so far is taken to have arrived at `at`.
@@ -1545,10 +1586,18 @@ impl EqStream {
     /// (it buffered it), so stop retransmitting THAT packet — it arrived. SELECTIVE: removes only the
     /// exact `seq`, is not cumulative, and does NOT trigger a resend (the still-missing earlier
     /// packet(s) are retransmitted by the resend timer). Mirrors EQEmu `OutOfOrderAck`. (#254)
+    ///
+    /// The trace row's ACK time waits for the cumulative ACK: a packet buffered behind a gap has
+    /// not been handled yet, and attack attribution times swings from when the server has it in
+    /// order (`acked_before_by`).
     fn on_out_of_order(&mut self, seq: u16) {
         if let Some(pos) = self.sent.iter().position(|s| s.seq == seq) {
-            let rows = self.sent.remove(pos).and_then(|sent| sent.trace_n).into_iter().collect();
-            self.mark_rows_acked(rows, seq);
+            if let Some(n) = self.sent.remove(pos).and_then(|sent| sent.trace_n) {
+                if self.out_of_order_rows.len() == 1024 {
+                    self.out_of_order_rows.pop_front();
+                }
+                self.out_of_order_rows.push_back((seq, n));
+            }
         }
     }
 
@@ -1748,6 +1797,7 @@ impl EqStream {
                         // cannot cause a new hole.
                         if high_water.is_none_or(|high| distance.saturating_sub(high) > 1) {
                             trace.record_sequence_gap();
+                            self.inbound_gaps += 1;
                         }
                         self.incoming_high_water = Some(seq);
                     }
@@ -2037,6 +2087,8 @@ pub(crate) async fn test_stream_with_health(
         net_health,
         packet_trace: PACKET_TRACE.try_with(Clone::clone).ok(),
         outbound_acks: std::collections::VecDeque::new(),
+        out_of_order_rows: std::collections::VecDeque::new(),
+        inbound_gaps: 0,
             command_actions: None,
         capture_zone_packets: true,
         pending_packet_acks: VecDeque::new(),
@@ -2074,6 +2126,8 @@ pub async fn test_stream_with_peer(
         net_health,
         packet_trace: PACKET_TRACE.try_with(Clone::clone).ok(),
         outbound_acks: std::collections::VecDeque::new(),
+        out_of_order_rows: std::collections::VecDeque::new(),
+        inbound_gaps: 0,
             command_actions: None,
         capture_zone_packets: true,
         pending_packet_acks: VecDeque::new(),
@@ -2112,6 +2166,8 @@ pub(crate) async fn test_stream_with_peer_encoded(
         net_health,
         packet_trace: PACKET_TRACE.try_with(Clone::clone).ok(),
         outbound_acks: std::collections::VecDeque::new(),
+        out_of_order_rows: std::collections::VecDeque::new(),
+        inbound_gaps: 0,
             command_actions: None,
         capture_zone_packets: true,
         pending_packet_acks: VecDeque::new(),

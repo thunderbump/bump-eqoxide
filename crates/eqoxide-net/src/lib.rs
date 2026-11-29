@@ -115,6 +115,17 @@ pub mod testkit {
         action_loop.settle_attack_evidence(stream, gs);
     }
 
+    /// The server OutOfOrder-ACKs every reliable packet sent so far (received, behind a gap),
+    /// with any ACK time recorded dated `at`.
+    pub fn out_of_order_ack_all(stream: &mut EqStream, at: std::time::Instant) {
+        stream.out_of_order_ack_all_for_fixture(at);
+    }
+
+    /// The transport saw a new run of missing inbound sequences.
+    pub fn note_inbound_gap(stream: &mut EqStream) {
+        stream.note_inbound_gap_for_fixture();
+    }
+
     /// Age the swing held for a riposte notice past the hold, without settling it.
     pub fn age_attack_candidate(action_loop: &mut ActionLoop) {
         action_loop.age_attack_candidate(std::time::Duration::from_secs(1));
