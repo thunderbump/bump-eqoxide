@@ -681,8 +681,8 @@ HTTP errors without a new receipt are listed under [HTTP control](#http-control)
 | `busy_same_kind` | Outstanding target, ordinary say, or tell of the same kind |
 | `lifecycle_pending` | Lifecycle live, except stop, attack-off, and the camp toggle |
 
-[outcome-dispatch]: ../crates/eqoxide-headless/src/runtime.rs#L946
-[outcome-entity]: ../crates/eqoxide-headless/src/runtime.rs#L1519
+[outcome-dispatch]: ../crates/eqoxide-headless/src/runtime.rs#L947
+[outcome-entity]: ../crates/eqoxide-headless/src/runtime.rs#L1520
 [outcome-target]: ../crates/eqoxide-net/src/action_loop.rs#L2375
 [outcome-attack]: ../crates/eqoxide-command/src/combat.rs#L359
 [outcome-off]: ../crates/eqoxide-headless/src/runtime.rs#L548
@@ -695,7 +695,7 @@ HTTP errors without a new receipt are listed under [HTTP control](#http-control)
 [outcome-expire]: ../crates/eqoxide-command/src/actions.rs#L313
 [outcome-shop]: ../crates/eqoxide-net/src/action_loop.rs#L2870
 [outcome-open]: ../crates/eqoxide-net/src/action_loop.rs#L1158
-[outcome-await]: ../crates/eqoxide-headless/src/runtime.rs#L1548
+[outcome-await]: ../crates/eqoxide-headless/src/runtime.rs#L1549
 [outcome-buy]: ../crates/eqoxide-net/src/action_loop.rs#L1016
 [outcome-move]: ../crates/eqoxide-net/src/action_loop.rs#L3105
 [outcome-sell]: ../crates/eqoxide-net/src/action_loop.rs#L1316
@@ -711,8 +711,8 @@ HTTP errors without a new receipt are listed under [HTTP control](#http-control)
 [outcome-goto]: ../crates/eqoxide-headless/src/runtime.rs#L162
 [outcome-validate]: ../crates/eqoxide-headless/src/control.rs#L181
 [outcome-face]: ../crates/eqoxide-headless/src/runtime.rs#L409
-[outcome-heading-send]: ../crates/eqoxide-net/src/action_loop.rs#L3696
-[outcome-tracker]: ../crates/eqoxide-headless/src/runtime.rs#L891
+[outcome-heading-send]: ../crates/eqoxide-net/src/action_loop.rs#L3709
+[outcome-tracker]: ../crates/eqoxide-headless/src/runtime.rs#L892
 
 ### Known windows
 
@@ -875,7 +875,12 @@ stop), and not while the body is airborne or a correction is unadopted. It repla
 only a drift or the turn itself made due: it is the same zero-delta, animation-0 update at the same
 position. A `goto` owns its moving updates and the rest at its end, as `move_for` does. When a goto
 ends with no rest owed by the flush, it asks for one rest, sent on the next network tick on the
-same terms as any rest, and owned by the goto. `self.motion_active` is true while
+same terms as any rest, and owned by the goto. The request is tagged with the physics step that
+published it. The network owner acts on it only from a view snapshot of that step or a later one,
+so a rest built from an older step is never sent for the goto or relabelled as its own. That
+older step might be another command's stop, or the grounded take-off before a jump. A later
+snapshot is accepted, not only the same one, because the request must survive the steps of an
+airborne stretch until the landing. `self.motion_active` is true while
 a `move_for` or a `goto` runs.
 
 `self.last_position_send` is the last update the client attempted, or null before the first:

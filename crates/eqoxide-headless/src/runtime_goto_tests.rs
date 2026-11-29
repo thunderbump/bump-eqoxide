@@ -1071,7 +1071,7 @@ async fn only_a_rest_sent_after_the_end_is_named() {
     assert!(s.host.controller_slots.controller_view.lock().unwrap().rest_request.is_none(),
         "not published before the next step's view write");
     s.ticks(1);
-    assert_eq!(s.host.controller_slots.controller_view.lock().unwrap().rest_request.as_deref(), Some("go"),
+    assert_eq!(s.host.controller_slots.controller_view.lock().unwrap().rest_request.as_ref().map(|r| r.command.as_ref()), Some("go"),
         "the end asks for a rest, published with that step");
     s.ticks(5);
     assert!(s.completion("go").is_none(), "the rest from before the end ({earlier}) is not named");
@@ -1230,7 +1230,7 @@ async fn a_rest_request_is_published_with_its_steps_airborne_state() {
     s.ticks(1);
     assert!(s.ended("short").is_some(), "ended on its first step");
     let view = s.host.controller_slots.controller_view.lock().unwrap().clone();
-    assert_eq!((view.rest_request.as_deref(), view.airborne), (Some("short"), true),
+    assert_eq!((view.rest_request.as_ref().map(|r| r.command.as_ref()), view.airborne), (Some("short"), true),
         "the request and the airborne state of the same step");
 }
 
@@ -1267,14 +1267,14 @@ async fn a_completed_goto_leaves_no_rest_request_behind() {
     s.ticks(2);
     s.command("halt", json!({"kind":"stop"})).await;
     s.ticks(1);
-    assert_eq!(s.host.controller_slots.controller_view.lock().unwrap().rest_request.as_deref(), Some("go"));
+    assert_eq!(s.host.controller_slots.controller_view.lock().unwrap().rest_request.as_ref().map(|r| r.command.as_ref()), Some("go"));
     let done = s.until_completed("go", 100);
     assert_eq!(done["rest_update_missing"], "no_rest_within_1000_ms");
     assert!(s.host.controller_slots.controller_view.lock().unwrap().rest_request.is_none(),
         "withdrawn with the completion");
 
     let mut s = Session::new(flat());
-    s.host.controller_slots.controller_view.lock().unwrap().rest_request = Some("stale".into());
+    s.host.controller_slots.controller_view.lock().unwrap().rest_request = Some(ipc::RestRequest { command: "stale".into(), step_seq: 0 });
     s.host.rest_request = Some("queued".into());
     s.host.halt("zone_entry", None);
     assert!(s.host.controller_slots.controller_view.lock().unwrap().rest_request.is_none());

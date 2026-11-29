@@ -786,3 +786,91 @@ async fn census_legacy_attack_lease_then_say_camp() {
     assert_eq!(exact(&counts), expect(&[("OP_AUTO_ATTACK off", 1), ("OP_AUTO_ATTACK on (attack)", 1), ("OP_CAMP", 1),
         ("OP_SPAWN_APPEARANCE", 1)]));
 }
+
+impl Census {
+    /// Run one real host step just after the network owner has taken its view snapshot and
+    /// released the lock: the interleaving that makes the snapshot one step older than the view
+    /// (PR #18 round 3).
+    fn host_step_inside_a_network_tick(&mut self) {
+        self.clock += TICK;
+        let now = self.clock;
+        let snapshot = self.gs.clone();
+        let map = (self.map)();
+        let host = &mut self.host;
+        self.action_loop.stream_position_interleaved(&mut self.stream, &mut self.gs,
+            || host.step(&snapshot, Some(&map), true, now, TICK.as_secs_f32()));
+    }
+
+    fn owned_rows(&self, id: &str) -> Vec<Value> {
+        self.trace.page(0, 1000, Some("OP_CLIENT_UPDATE"), Some(id)).packets.iter()
+            .map(|p| serde_json::to_value(p).unwrap()).collect()
+    }
+}
+
+/// PR #18 round 3, class 3: a move expires, a short goto starts in the same host frame, and the
+/// network snapshot holds the move's rest step when the goto's end publishes its request. The
+/// move's rest goes out as the move's, as before; the goto names only a rest built from a step at
+/// or after its own end.
+///
+/// MUTATION CHECK: drop the `step_seq <= view.step_seq` check → RED.
+#[tokio::test]
+async fn census_interleaved_request_never_takes_an_older_steps_rest() {
+    let mut s = Census::new(Resume::AfterGeometry).await;
+    s.enter_zone("qeynos2").await;
+    s.put("walk", json!({"kind":"move_for","east":1.0,"north":0.0,"duration_ms":400})).await;
+    s.tick().await;
+    let until = s.host.motion.as_ref().unwrap().until;
+    while s.clock + TICK < until {
+        s.tick().await;
+    }
+    s.put("short", json!({"kind":"goto","x":0.0,"y":60.0,"timeout_ms":20})).await;
+    s.tick().await;
+    assert!(s.host.motion.is_none() && s.host.goto.is_some(), "premise: the move expired, the goto runs");
+    let before = s.controller.controller_view.lock().unwrap().pos;
+    s.host_step_inside_a_network_tick();
+    let end = s.controller.controller_view.lock().unwrap().pos;
+    assert_ne!(before, end, "premise: the goto stepped after the snapshot");
+    s.ticks(10).await;
+    let done = s.host.control.command("short").unwrap().completion.expect("completed");
+    let n = done["rest_update"]["n"].as_u64().expect("named a rest");
+    let row = serde_json::to_value(&s.trace.page(n - 1, 1, None, None).packets[0]).unwrap();
+    let x = row["fields"]["position"][0].as_f64().unwrap() as f32;
+    let y = row["fields"]["position"][1].as_f64().unwrap() as f32;
+    assert!((x - end[0]).abs() < 0.01 && (y - end[1]).abs() < 0.01,
+        "the goto's rest is at its own end {end:?}, not the move's {before:?}: {row}");
+    let walk_rests: Vec<_> = s.owned_rows("walk").into_iter()
+        .filter(|row| row["fields"]["reason"] == "rest").collect();
+    assert_eq!(walk_rests.len(), 1, "the move keeps its own stop");
+}
+
+/// PR #18 round 3, class 4: a jump and a short goto claimed together while grounded; the network
+/// snapshot is the grounded step, and the goto times out in the air. No rest goes out while the
+/// body is airborne, and the goto's completion waits for the landing.
+///
+/// MUTATION CHECK: drop the `step_seq <= view.step_seq` check → RED.
+#[tokio::test]
+async fn census_interleaved_request_never_sends_from_a_grounded_snapshot_in_the_air() {
+    let mut s = Census::new(Resume::AfterGeometry).await;
+    s.enter_zone("qeynos2").await;
+    s.put("hop", json!({"kind":"jump"})).await;
+    s.put("short", json!({"kind":"goto","x":60.0,"y":0.0,"timeout_ms":20})).await;
+    s.tick().await;
+    assert!(s.host.jump && s.host.goto.is_some(), "premise: both claimed, not yet stepped");
+    s.host_step_inside_a_network_tick();
+    assert!(s.controller.controller_view.lock().unwrap().airborne && s.host.goto.is_none(),
+        "premise: the goto ended in the air");
+    assert!(s.owned_rows("short").is_empty(), "nothing sent for it from the grounded snapshot");
+    let mut sent_in_air = false;
+    for _ in 0..60 {
+        s.tick().await;
+        let airborne = s.controller.controller_view.lock().unwrap().airborne;
+        if airborne && s.owned_rows("short").iter().any(|row| row["fields"]["animation"] == 0) {
+            sent_in_air = true;
+        }
+    }
+    assert!(!sent_in_air, "no rest while airborne");
+    let done = s.host.control.command("short").unwrap().completion.expect("completed after landing");
+    let n = done["rest_update"]["n"].as_u64().expect("named its landing rest");
+    let row = serde_json::to_value(&s.trace.page(n - 1, 1, None, None).packets[0]).unwrap();
+    assert!(row["fields"]["position"][2].as_f64().unwrap() < 3.2, "sent on the ground: {row}");
+}

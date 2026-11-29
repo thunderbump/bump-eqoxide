@@ -109,6 +109,17 @@ impl PositionCommands {
     }
 }
 
+/// A finished goto's request for one rest update (central-6ly1.4), tagged with the physics step
+/// whose view write published it. The streamer honours it only from a snapshot of that step or a
+/// later one, so a rest built from an older step's position is never sent for it, and never
+/// relabelled as its own (PR #18 round 3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestRequest {
+    pub command: Arc<str>,
+    /// `ControllerView::step_seq` in the write that published the request.
+    pub step_seq: u64,
+}
+
 /// A heading-only position update requested by a headless `face` command (central-6ly1.4).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeadingRequest {
@@ -171,7 +182,7 @@ pub struct ControllerView {
     /// stop flush (the body was already at rest and told), the streamer sends one rest now, owned
     /// by this command, on the same terms as any rest: not in mid-air and not while a correction is
     /// unadopted. Any rest sent clears it. The host clears it when the zone or readiness is lost.
-    pub rest_request: Option<Arc<str>>,
+    pub rest_request: Option<RestRequest>,
     /// The body is in an airborne stretch: jumping, hopping or falling. It is the controller's
     /// own airborne tracking (`CharacterController::airborne_start_z().is_some()`), so it is
     /// false on the ground and also while swimming, climbing or levitating, which end the

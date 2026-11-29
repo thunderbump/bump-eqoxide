@@ -361,7 +361,7 @@ impl Host {
             self.rest_request = None;
         }
         let mut view = self.controller_slots.controller_view.lock().unwrap();
-        if view.rest_request.as_ref() == Some(id) {
+        if view.rest_request.as_ref().is_some_and(|request| &request.command == id) {
             view.rest_request = None;
         }
     }
@@ -804,8 +804,9 @@ impl Host {
         view.pos = body.pos;
         view.airborne = body.airborne_start_z().is_some();
         // In the same write as the position and airborne state it belongs with (PR #18 round 2).
-        if let Some(request) = self.rest_request.take() {
-            view.rest_request = Some(request);
+        // Tagged with this step, after its count was raised above.
+        if let Some(command) = self.rest_request.take() {
+            view.rest_request = Some(ipc::RestRequest { command, step_seq: view.step_seq });
         }
         view.heading = self.heading;
         view.initialized = true;

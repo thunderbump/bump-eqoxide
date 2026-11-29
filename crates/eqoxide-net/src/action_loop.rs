@@ -3459,6 +3459,18 @@ impl ActionLoop {
     /// server corrections (>12u jumps the server pushed) and forwards them to the controller, and
     /// sends OP_ClientUpdate at ≤280 ms while moving with a forced 1300 ms keepalive when idle.
     fn stream_position(&mut self, stream: &mut EqStream, gs: &mut GameState) {
+        self.stream_position_after_snapshot(stream, gs, || {});
+    }
+
+    /// `stream_position` with `after_snapshot` run just after the view snapshot is taken and its
+    /// lock released: a test schedules a host step there to reproduce the race between the
+    /// snapshot and a later view write (PR #18 round 3).
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn stream_position_interleaved(&mut self, stream: &mut EqStream, gs: &mut GameState, after_snapshot: impl FnOnce()) {
+        self.stream_position_after_snapshot(stream, gs, after_snapshot);
+    }
+
+    fn stream_position_after_snapshot(&mut self, stream: &mut EqStream, gs: &mut GameState, after_snapshot: impl FnOnce()) {
         let (view, commands) = {
             let mut view = self.controller.controller_view.lock().unwrap();
             // Don't stream/mirror until the render controller has spawned (else we'd push origin).
@@ -3466,6 +3478,7 @@ impl ActionLoop {
             let commands = std::mem::take(&mut view.position_commands);
             (view.clone(), commands)
         };
+        after_snapshot();
         // #724 review B1: mirror the controller's "I have stopped the body and cannot resume" state
         // alongside its position, on the same tick and under the same init gate, so `player.hold` on
         // `GET /v1/observe` is exactly as fresh as the `pos` beside it. Level-triggered — the view is
@@ -3712,10 +3725,23 @@ impl ActionLoop {
         };
         // A finished goto's stop, when the stop flush owes none: one rest now, owned by it.
         let rest_now = at_rest && rest_owed && !view.airborne;
+        // A goto's rest request, honoured only from a snapshot of the step that published it or
+        // a later one (PR #18 round 3). The snapshot above can be older than the live request: a
+        // host step may have run since. Then the request waits for the next tick, so a rest built
+        // from an older step (another command's stop, or the grounded take-off before a jump) is
+        // never sent for it or relabelled as its own.
+        let request = self.controller.controller_view.lock().unwrap().rest_request.clone()
+            .filter(|request| request.step_seq <= view.step_seq);
+        let take_request = |this: &Self, request: &eqoxide_ipc::RestRequest| {
+            let mut live = this.controller.controller_view.lock().unwrap();
+            if live.rest_request.as_ref() == Some(request) {
+                live.rest_request = None;
+            }
+        };
         let forced_rest = if heading.is_some() || rest_now || unadopted || view.airborne || rest_pending {
             None
         } else {
-            self.controller.controller_view.lock().unwrap().rest_request.take()
+            request.clone()
         };
         if let Some(request) = heading {
             // The current position, zero delta, animation 0: only the heading changes.
@@ -3739,13 +3765,16 @@ impl ActionLoop {
             // This rest is the stop of the goto whose end asked for one, if one asked. That goto
             // owns it, even when the window also holds a motion it superseded: the superseded
             // motion was told at once that no stop is owed to it (central-6ly1.4, PR #18 round 2).
-            if let Some(requested) = self.controller.controller_view.lock().unwrap().rest_request.take() {
-                commands = eqoxide_ipc::PositionCommands::One(requested);
+            if let Some(requested) = &request {
+                take_request(self, requested);
+                commands = eqoxide_ipc::PositionCommands::One(requested.command.clone());
             }
             self.send_position_update(stream, gs, pos, pos, view.heading, Rest, commands);
             self.last_pos_send = Instant::now();
             self.last_sent_pos = pos;
-        } else if let Some(command) = forced_rest {
+        } else if let Some(requested) = forced_rest {
+            take_request(self, &requested);
+            let command = requested.command;
             // It closes the window like any rest, so the window's attribution ends here too. The
             // wire bytes are a rest's; only the trace row's reason, `rest_requested`, tells it apart
             // from the stop flush's.
@@ -5230,7 +5259,7 @@ mod tests {
         nav.last_pos_send = Instant::now();
         {
             let mut view = nav.controller.controller_view.lock().unwrap();
-            view.rest_request = Some("goto".into());
+            view.rest_request = Some(eqoxide_ipc::RestRequest { command: "goto".into(), step_seq: 0 });
             view.airborne = true;
         }
         nav.stream_position(&mut stream, &mut gs);
@@ -5262,7 +5291,7 @@ mod tests {
             let mut view = nav.controller.controller_view.lock().unwrap();
             view.active_motion_command = None;
             view.position_commands.include(Some(&"b".into()));
-            view.rest_request = Some("b".into());
+            view.rest_request = Some(eqoxide_ipc::RestRequest { command: "b".into(), step_seq: 0 });
         }
         publish_step(&nav, [9.5, 0.0, 0.0]); // B's one step
         nav.stream_position(&mut stream, &mut gs);
@@ -5280,7 +5309,7 @@ mod tests {
     fn zone_entry_drops_a_heading_request() {
         let nav = new_loop();
         request_heading(&nav, "face", 90.0);
-        nav.controller.controller_view.lock().unwrap().rest_request = Some("goto".into());
+        nav.controller.controller_view.lock().unwrap().rest_request = Some(eqoxide_ipc::RestRequest { command: "goto".into(), step_seq: 0 });
         let mut gs = GameState::new();
         nav.controller.begin_zone_in(&mut gs);
         assert!(nav.controller.controller_view.lock().unwrap().heading_request.is_none());
