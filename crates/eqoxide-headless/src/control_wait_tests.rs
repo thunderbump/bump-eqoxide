@@ -389,6 +389,23 @@ fn an_event_after_the_deadline_never_satisfies_to_the_nanosecond() {
 }
 
 #[test]
+fn a_state_published_at_the_deadline_nanosecond_counts() {
+    // The tie rule: published at exactly the deadline is before it.
+    let control = control(64);
+    let now = control.now_ns();
+    let (mut tie, mut tie_reply) = waiter(&control, json!({"state":{"pointer":"/phase","eq":"tie"}}), now, now + 1_000_000);
+    let mut snap = snapshot(vec![], false, now + 2_000_000);
+    snap.state = Arc::new(json!({"phase":"tie"}));
+    snap.state_at_ns = now + 1_000_000;
+    assert!(finish(&control.shared, &mut tie, &snap));
+    assert_eq!(reply(&mut tie_reply)["result"], "satisfied");
+    let (mut after, mut after_reply) = waiter(&control, json!({"state":{"pointer":"/phase","eq":"tie"}}), now, now + 1_000_000);
+    snap.state_at_ns = now + 1_000_001;
+    assert!(finish(&control.shared, &mut after, &snap));
+    assert_eq!(reply(&mut after_reply)["result"], "timeout");
+}
+
+#[test]
 fn a_command_changed_after_the_deadline_does_not_count() {
     let mut snap = snapshot(vec![], false, 0);
     snap.commands.insert("c".into(), Summary {

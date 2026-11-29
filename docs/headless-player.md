@@ -195,8 +195,9 @@ A command ID is never reusable in a session, including an ID refused at admissio
 - The newest 65 536 terminal receipts that owe no completion are kept in full. A receipt that
   still owes a completion is never evicted (see [Completions](#completions)).
 - An older ID answers GET and an identical PUT with 410 `command_id_expired` and its final
-  `status` and `reason`. It never runs again. Its tombstone also keeps when that status was set
-  and its completion's `result`, for a wait on it.
+  `status` and `reason`. It never runs again. Its tombstone also keeps when it was admitted, when
+  that status was set, and its completion's `result`, for a wait on it. At the existing session
+  identity limit below (1 048 576), tombstones take about 48 MiB more than without waits.
 - A session issues at most 1 048 576 identities. Past that, a new ID gets 503
   `session_id_space_exhausted`. `stop` and `attack_off` each keep a reserve of 1024 more, then get
   503 `safety_reserve_exhausted`.
@@ -1009,9 +1010,14 @@ no API worker, so a two-minute wait does not slow other routes.
   `ge`, `exists` or `within` (`{"point":[x,y]|[x,y,z],"radius":R}`, 2-D when the point has two
   coordinates). `lt`, `le`, `gt` and `ge` take a number. A missing pointer or a type mismatch is
   false, except for `exists`. The pointer reads the same object `GET /v2/player/state` returns,
-  including `session`, `zone_epoch` and `revision`. The keys that object computes when it is read
-  (`event_cursor`, `clock_ms`, `transactions_blocked_until_relog`, `transactions_blocked_by`) are
-  refused with 400: no deadline can date them. Wait on events or receipts instead.
+  including `session`, `zone_epoch` and `revision`. Four keys are refused with 400, because the
+  state computes them when it is read and no deadline can date them:
+
+  | Refused pointer | Why | Instead |
+  | --- | --- | --- |
+  | `/event_cursor` | The newest cursor at read time | Wait on an event leaf; read `/v2/player/state` after the wait |
+  | `/clock_ms` | The clock at read time | Use `timeout_ms`; read `/v2/player/state` after the wait |
+  | `/transactions_blocked_until_relog`, `/transactions_blocked_by` | They follow a claim's own state, which changes outside the journal | Wait for the transaction command's `terminal` receipt, then read `/v2/player/state` |
 - `{"all":[...]}` and `{"any":[...]}` combine nodes.
 
 **What each leaf can miss.**
@@ -1043,6 +1049,8 @@ no API worker, so a two-minute wait does not slow other routes.
   wait cannot tell whether they came before its deadline), and `gap_after` gives the cursor to
   resume from after rereading state. An `after` from another session is `impossible`; one from
   this session's future is 400.
+- Ties count: an event, receipt change or state published at the deadline's exact nanosecond is
+  before it.
 - Nothing published after the deadline counts, and no event published before it is skipped:
   the wait reads the whole buffer up to the deadline before it answers `timeout`. Events,
   receipt changes and state publications are compared with the deadline to the nanosecond on the
@@ -1063,7 +1071,7 @@ plus `notes` and `unknown_commands` on a timeout and `gap_after` on a gap. `stat
 state the predicate was decided against, with its `zone_epoch` and `revision`: the newest one
 from before the deadline, or the newest one if the wait saw none from before it. Each `matches`
 entry is `{"path","command","status"}` or `{"path","event","cursor"}`. `status` is the status that
-satisfied the leaf; `command` is the receipt as read when the reply was built, which can have moved
+satisfied the leaf; `command` is the receipt as read when the reply was built, which may be later than `status` and can have moved
 on from a non-terminal status. The top-level `cursor` is the newest event cursor; to
 chain waits without skipping events, pass a matched event's own `cursor` as the next `after`.
 
