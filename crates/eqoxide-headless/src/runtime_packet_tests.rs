@@ -8,7 +8,7 @@ use eqoxide_net::{
     action_loop::ActionLoop,
     packet_telemetry::SessionTrace,
     protocol::*,
-    testkit::{ack_all_reliable, age_attack_candidate, note_inbound_gap, open_inbound_hole, out_of_order_ack_all, drain_gameplay_commands, receive_gameplay_packet, settle_attack_evidence, settle_attack_evidence_now, receive_shop_packet, test_stream_with_peer, LootFixture},
+    testkit::{ack_all_reliable, age_attack_candidate, expire_pending_sell, note_inbound_gap, open_inbound_hole, out_of_order_ack_all, drain_gameplay_commands, receive_gameplay_packet, settle_attack_evidence, settle_attack_evidence_now, receive_shop_packet, test_stream_with_peer, LootFixture},
     transport::{with_packet_trace, EqStream},
 };
 use serde_json::{json, Value};
@@ -2585,4 +2585,411 @@ async fn a_buy_after_the_ui_buy_was_answered_confirms() {
     let completion = session.host.completions.1.recv().await.unwrap();
     session.host.apply_completion(completion);
     assert_eq!(session.host.control.command("buy").unwrap().status, Status::Confirmed);
+}
+
+fn receive_sell_echo(session: &mut Session, merchant: u32, slot: i16) -> u64 {
+    let (quantity, price) = if slot >= 0 { (1, 10) } else { (0, 0) };
+    receive_sell_echo_shaped(session, merchant, slot, quantity, price)
+}
+
+fn receive_sell_echo_shaped(session: &mut Session, merchant: u32, slot: i16, quantity: u32, price: u32) -> u64 {
+    let mut echo = [0; 20];
+    echo[..4].copy_from_slice(&merchant.to_le_bytes());
+    echo[4..6].copy_from_slice(&slot.to_le_bytes());
+    echo[6..10].fill(255); // top-level slot, no augment
+    echo[12..16].copy_from_slice(&quantity.to_le_bytes());
+    echo[16..20].copy_from_slice(&price.to_le_bytes());
+    receive_gameplay_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
+        OP_SHOP_PLAYER_SELL, &echo).unwrap()
+}
+
+async fn send_sell(session: &mut Session, id: &str, slot: i16) {
+    session.dispatch(id, json!({"kind":"sell","slot":slot,"quantity":1})).await;
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.host.control.poll_claims(Instant::now());
+    let receipt = session.host.control.command(id).unwrap();
+    assert_eq!(receipt.status, Status::Sent, "{receipt:?}");
+}
+
+fn send_ui_sell(session: &mut Session, slot: u32) {
+    assert!(session.host.command.request_merchant_sell(8, slot, 1));
+    session.drain();
+}
+
+fn assert_transaction_block(session: &Session, expected: Value) {
+    session.host.publish_state(json!({})).unwrap();
+    let state = session.host.control.state();
+    assert_eq!(state["transactions_blocked_until_relog"], !expected.is_null());
+    assert_eq!(state.get("transactions_blocked_by"), Some(&expected));
+}
+
+#[tokio::test]
+async fn sell_confirms_only_on_the_matching_echo() {
+    let mut session = Session::new().await;
+    send_sell(&mut session, "sell", 23).await;
+    receive_sell_echo(&mut session, 9, 23);
+    receive_sell_echo(&mut session, 8, 24);
+    session.host.update_knowledge(&session.gs);
+    assert_eq!(session.host.control.command("sell").unwrap().status, Status::Sent);
+
+    let matching = receive_sell_echo(&mut session, 8, 23);
+    session.host.update_knowledge(&session.gs);
+    let receipt = session.host.control.command("sell").unwrap();
+    assert_eq!((receipt.status, receipt.reason), (Status::Confirmed, None));
+    assert_eq!(receipt.evidence.unwrap(), json!({
+        "kind":"server_action_receipt","action":"sell","detail":"merchant_sold","packets":[1, 2, matching]
+    }));
+}
+
+#[tokio::test]
+async fn sell_echo_shared_with_ui_sell_is_ambiguous() {
+    let mut session = Session::new().await;
+    send_ui_sell(&mut session, 23);
+    send_sell(&mut session, "sell", 23).await;
+    receive_sell_echo(&mut session, 8, 23);
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("sell", Status::Unknown, "attribution_ambiguous");
+}
+
+#[tokio::test]
+async fn sell_ambiguous_echo_is_excluded_from_evidence() {
+    let mut session = Session::new().await;
+    send_ui_sell(&mut session, 23);
+    send_sell(&mut session, "sell", 23).await;
+    let echo = receive_sell_echo(&mut session, 8, 23);
+    session.host.update_knowledge(&session.gs);
+    let receipt = session.host.control.command("sell").unwrap();
+    assert_eq!(receipt.evidence.unwrap()["packets"], json!([3, 4]), "unattributed echo {echo}");
+    session.assert_packets("sell", &[OP_SHOP_REQUEST, OP_SHOP_PLAYER_SELL]).await;
+}
+
+#[tokio::test]
+async fn sell_shop_end_with_unanswered_ui_sell_is_ambiguous() {
+    let mut session = Session::new().await;
+    send_ui_sell(&mut session, 24);
+    send_sell(&mut session, "sell", 23).await;
+    receive_gameplay_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
+        OP_SHOP_END_CONFIRM, &[]);
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("sell", Status::Unknown, "attribution_ambiguous");
+}
+
+#[tokio::test]
+async fn sell_shop_end_without_ui_sell_leaves_tracking_lost() {
+    let mut session = Session::new().await;
+    send_sell(&mut session, "sell", 23).await;
+    receive_gameplay_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
+        OP_SHOP_END_CONFIRM, &[]);
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("sell", Status::Unknown, "tracking_lost");
+}
+
+#[tokio::test]
+async fn sell_ui_overflow_makes_even_a_different_key_ambiguous() {
+    for count in [32, 33] {
+        let mut session = Session::new().await;
+        for _ in 0..count {
+            send_ui_sell(&mut session, 24);
+        }
+        send_sell(&mut session, "sell", 23).await;
+        receive_sell_echo(&mut session, 8, 23);
+        session.host.update_knowledge(&session.gs);
+        if count == 32 {
+            assert_eq!(session.host.control.command("sell").unwrap().status, Status::Confirmed);
+        } else {
+            session.assert_outcome("sell", Status::Unknown, "attribution_ambiguous");
+        }
+    }
+}
+
+#[tokio::test]
+async fn sell_zone_epoch_clears_ui_queue_and_overflow() {
+    for count in [1, 33] {
+        let mut session = Session::new().await;
+        for _ in 0..count {
+            send_ui_sell(&mut session, 23);
+        }
+        session.gs.zone_epoch += 1;
+        session.host.epoch = session.gs.zone_epoch;
+        session.host.publish_state(json!({})).unwrap();
+        send_sell(&mut session, "sell", 23).await;
+        receive_sell_echo(&mut session, 8, 23);
+        session.host.update_knowledge(&session.gs);
+        assert_eq!(session.host.control.command("sell").unwrap().status, Status::Confirmed);
+    }
+}
+
+#[tokio::test]
+async fn sell_answered_ui_echo_leaves_no_conflict() {
+    let mut session = Session::new().await;
+    send_ui_sell(&mut session, 23);
+    let unsold = session.gs.inventory.clone();
+    receive_sell_echo(&mut session, 8, 23);
+    session.gs.inventory = unsold;
+    send_sell(&mut session, "sell", 23).await;
+    receive_sell_echo(&mut session, 8, 23);
+    session.host.update_knowledge(&session.gs);
+    assert_eq!(session.host.control.command("sell").unwrap().status, Status::Confirmed);
+}
+
+#[tokio::test]
+async fn sell_slotless_veto_is_refused_only_when_attributable() {
+    for ui in [false, true] {
+        let mut session = Session::new().await;
+        if ui {
+            send_ui_sell(&mut session, 24);
+        }
+        send_sell(&mut session, "sell", 23).await;
+        let echo = receive_sell_echo(&mut session, 8, -1);
+        session.host.update_knowledge(&session.gs);
+        assert!(session.gs.inventory.iter().any(|item| item.slot == 23));
+        if ui {
+            session.assert_outcome("sell", Status::Unknown, "attribution_ambiguous");
+        } else {
+            session.assert_outcome("sell", Status::Refused, "sell_vetoed");
+            let receipt = session.host.control.command("sell").unwrap();
+            assert_eq!(receipt.evidence.unwrap()["packets"], json!([1, 2, echo]));
+            assert_transaction_block(&session, Value::Null);
+        }
+    }
+}
+
+/// A slotless veto answers one UI sell of the merchant but not which: with two unanswered, a
+/// later v2 sell of either slot stays ambiguous after one veto, and is attributable once two
+/// vetoes have answered both.
+#[tokio::test]
+async fn sell_vetoes_answer_ui_sells_only_when_they_cover_all_of_them() {
+    for vetoes in [1, 2] {
+        let mut session = Session::new().await;
+        send_ui_sell(&mut session, 23);
+        send_ui_sell(&mut session, 24);
+        for _ in 0..vetoes {
+            receive_sell_echo(&mut session, 8, -1);
+        }
+        send_sell(&mut session, "sell", 23).await;
+        receive_sell_echo(&mut session, 8, 23);
+        session.host.update_knowledge(&session.gs);
+        if vetoes == 1 {
+            session.assert_outcome("sell", Status::Unknown, "attribution_ambiguous");
+        } else {
+            assert_eq!(session.host.control.command("sell").unwrap().status, Status::Confirmed);
+        }
+    }
+}
+
+/// A slotless echo that is not native's veto shape (quantity and price zero) is no verdict.
+#[tokio::test]
+async fn sell_slotless_echo_with_a_price_is_not_a_veto() {
+    for (quantity, price) in [(1, 10), (1, 0), (0, 10)] {
+        let mut session = Session::new().await;
+        send_sell(&mut session, "sell", 23).await;
+        receive_sell_echo_shaped(&mut session, 8, -1, quantity, price);
+        session.host.update_knowledge(&session.gs);
+        assert_eq!(session.host.control.command("sell").unwrap().status, Status::Sent, "{quantity} {price}");
+    }
+}
+
+/// A tagged sell that ends `unknown` without its own echo (an ambiguous veto, a shop end) keeps
+/// its key unanswered: its late echo cannot confirm the next sell of that key.
+#[tokio::test]
+async fn an_unanswered_tagged_sell_cannot_lend_its_echo_to_the_next() {
+    for case in ["veto", "shop_end"] {
+        let mut session = Session::new().await;
+        if case == "veto" {
+            send_ui_sell(&mut session, 24);
+        }
+        send_sell(&mut session, "first", 23).await;
+        if case == "veto" {
+            receive_sell_echo(&mut session, 8, -1);
+        } else {
+            receive_gameplay_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
+                OP_SHOP_END_CONFIRM, &[]);
+            session.gs.merchant_open = Some(8);
+        }
+        session.host.update_knowledge(&session.gs);
+        assert_eq!(session.host.control.command("first").unwrap().status, Status::Unknown, "{case}");
+        session.host.transaction_blocking_command = None; // relog stand-in: admit the next sell
+        send_sell(&mut session, "next", 23).await;
+        receive_sell_echo(&mut session, 8, 23);
+        session.host.update_knowledge(&session.gs);
+        session.assert_outcome("next", Status::Unknown, "attribution_ambiguous");
+    }
+}
+
+/// A sale a counted veto answered does not count toward the overflow bound.
+#[tokio::test]
+async fn sell_vetoed_ui_sales_do_not_trip_the_overflow() {
+    let mut session = Session::new().await;
+    for _ in 0..32 {
+        send_ui_sell(&mut session, 24);
+    }
+    for _ in 0..31 {
+        receive_sell_echo(&mut session, 8, -1);
+    }
+    send_ui_sell(&mut session, 25);
+    send_sell(&mut session, "sell", 23).await;
+    receive_sell_echo(&mut session, 8, 23);
+    session.host.update_knowledge(&session.gs);
+    assert_eq!(session.host.control.command("sell").unwrap().status, Status::Confirmed);
+}
+
+/// A shop end past the deadline does not overwrite the timeout, and the expired key is kept.
+#[tokio::test]
+async fn sell_shop_end_after_the_deadline_keeps_the_timeout() {
+    let mut session = Session::new().await;
+    send_sell(&mut session, "late", 23).await;
+    expire_pending_sell(&mut session.action_loop);
+    receive_gameplay_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
+        OP_SHOP_END_CONFIRM, &[]);
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("late", Status::Unknown, "no_server_evidence_within_window");
+    session.host.transaction_blocking_command = None; // relog stand-in: admit the next sell
+    session.gs.merchant_open = Some(8); // the shop end closed the window; reopen it
+    session.host.update_knowledge(&session.gs);
+    send_sell(&mut session, "next", 23).await;
+    receive_sell_echo(&mut session, 8, 23);
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("next", Status::Unknown, "attribution_ambiguous");
+}
+
+/// An echo after the evidence deadline is never the sell's, even before the sweep runs; and the
+/// expired sell's key stays unanswered, so its late echo cannot confirm the next sell.
+#[tokio::test]
+async fn sell_echo_after_the_deadline_is_not_attributed() {
+    let mut session = Session::new().await;
+    send_sell(&mut session, "late", 23).await;
+    expire_pending_sell(&mut session.action_loop);
+    receive_sell_echo(&mut session, 8, 23);
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("late", Status::Unknown, "no_server_evidence_within_window");
+
+    let mut session = Session::new().await;
+    send_sell(&mut session, "late", 23).await;
+    expire_pending_sell(&mut session.action_loop);
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("late", Status::Unknown, "no_server_evidence_within_window");
+    // The late echo of that sell arrives while the next sell of the same key waits.
+    session.host.transaction_blocking_command = None; // relog stand-in: admit the next sell
+    send_sell(&mut session, "next", 23).await;
+    receive_sell_echo(&mut session, 8, 23);
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("next", Status::Unknown, "attribution_ambiguous");
+}
+
+/// The overflow outlives the queue: after it drains, a shop end is still ambiguous.
+#[tokio::test]
+async fn sell_shop_end_after_a_drained_overflow_is_ambiguous() {
+    let mut session = Session::new().await;
+    for slot in 0..33 {
+        send_ui_sell(&mut session, 100 + slot);
+    }
+    for slot in 1..33 {
+        receive_sell_echo(&mut session, 8, 100 + slot as i16);
+    }
+    send_sell(&mut session, "sell", 23).await;
+    receive_gameplay_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
+        OP_SHOP_END_CONFIRM, &[]);
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("sell", Status::Unknown, "attribution_ambiguous");
+}
+
+/// The block's cause reaches `GET /v2/player/state`, not only the in-process snapshot.
+#[tokio::test]
+async fn the_state_route_names_the_blocking_transaction() {
+    let mut session = Session::new().await;
+    send_sell(&mut session, "pending-sell", 23).await;
+    session.host.publish_state(json!({"phase":"ready"})).unwrap();
+    let response = session.host.control.router().oneshot(
+        Request::get("/v2/player/state")
+            .header("authorization", "Bearer test-credential")
+            .body(Body::empty())
+            .unwrap(),
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let state: Value = serde_json::from_slice(&body).unwrap();
+    let state = state.get("state").unwrap_or(&state);
+    assert_eq!(state["transactions_blocked_until_relog"], true, "{state}");
+    assert_eq!(state["transactions_blocked_by"], json!({"command":"pending-sell","reason":"transaction_pending"}), "{state}");
+}
+
+#[tokio::test]
+async fn sell_transaction_block_reports_pending_and_unknown_reason() {
+    let mut session = Session::new().await;
+    assert_transaction_block(&session, Value::Null);
+    send_ui_sell(&mut session, 23);
+    send_sell(&mut session, "blocked-sell", 23).await;
+    assert_transaction_block(&session, json!({"command":"blocked-sell","reason":"transaction_pending"}));
+    receive_sell_echo(&mut session, 8, 23);
+    session.host.update_knowledge(&session.gs);
+    assert_transaction_block(&session, json!({"command":"blocked-sell","reason":"attribution_ambiguous"}));
+}
+
+async fn confirm_v2_loot(session: &mut Session, loot: &mut LootFixture, corpse_id: u32) {
+    let mut corpse = make_entity(corpse_id, "a corpse", 0.0, 0.0, 0.0, true);
+    corpse.dead = true;
+    session.gs.upsert_entity(corpse);
+    let id = format!("loot-{corpse_id}");
+    session.dispatch(&id, json!({"kind":"loot","entity_id":corpse_id})).await;
+    session.drain();
+    session.gs.loot_queued_at = Some(Instant::now() - Duration::from_secs(1));
+    loot.tick(&mut session.stream, &mut session.gs);
+    let mut open = [0; 20];
+    open[0] = 1;
+    loot.receive_traced(&mut session.stream, &mut session.gs, OP_MONEY_ON_CORPSE, &open);
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    assert_eq!(session.host.control.command(&id).unwrap().status, Status::Confirmed);
+    // Trigger the normal idle close, then deliver its ACK without an evidence timeout.
+    session.gs.loot_last_activity = Some(Instant::now() - Duration::from_secs(3));
+    loot.tick(&mut session.stream, &mut session.gs);
+    assert!(session.gs.loot_end_requested_at.is_some());
+    loot.receive(&mut session.gs, OP_LOOT_COMPLETE, vec![]);
+    assert!(!session.gs.loot_session_active);
+    assert_transaction_block(session, Value::Null);
+}
+
+async fn confirm_v2_buy(session: &mut Session, id: &str) {
+    session.dispatch(id, json!({"kind":"buy","slot":2,"quantity":1})).await;
+    session.drain();
+    let mut echo = [0; 32];
+    echo[..4].copy_from_slice(&8u32.to_le_bytes());
+    echo[8..12].copy_from_slice(&2u32.to_le_bytes());
+    receive_gameplay_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
+        OP_SHOP_PLAYER_BUY, &echo);
+    let completion = session.host.completions.1.recv().await.unwrap();
+    session.host.apply_completion(completion);
+    assert_eq!(session.host.control.command(id).unwrap().status, Status::Confirmed);
+    assert_transaction_block(session, Value::Null);
+}
+
+async fn confirm_v2_sell(session: &mut Session, id: &str, slot: i16) {
+    send_sell(session, id, slot).await;
+    assert_transaction_block(session, json!({"command":id,"reason":"transaction_pending"}));
+    receive_sell_echo(session, 8, slot);
+    session.host.update_knowledge(&session.gs);
+    assert_eq!(session.host.control.command(id).unwrap().status, Status::Confirmed);
+    assert!(!session.gs.inventory.iter().any(|item| item.slot == i32::from(slot)));
+    assert_transaction_block(session, Value::Null);
+}
+
+#[tokio::test]
+async fn v2_only_loots_buys_and_sells_keep_transactions_open() {
+    let mut session = Session::new().await;
+    session.gs.automatic_loot = false;
+    session.gs.inventory.push(InvItem {
+        slot: 24, item_id: 12, name: "rat fur".into(), icon: 0, charges: 1,
+        idfile: String::new(), click_spell_id: 0, filename: String::new(),
+    });
+    let mut loot = LootFixture::default();
+    confirm_v2_loot(&mut session, &mut loot, 9).await;
+    confirm_v2_loot(&mut session, &mut loot, 10).await;
+    confirm_v2_buy(&mut session, "buy-1").await;
+    confirm_v2_buy(&mut session, "buy-2").await;
+    confirm_v2_sell(&mut session, "sell-1", 23).await;
+    confirm_v2_loot(&mut session, &mut loot, 11).await;
+    confirm_v2_buy(&mut session, "buy-3").await;
+    confirm_v2_sell(&mut session, "sell-2", 24).await;
 }

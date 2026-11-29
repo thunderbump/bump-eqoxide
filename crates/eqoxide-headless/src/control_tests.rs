@@ -1120,3 +1120,14 @@ fn fences_supersessions_and_refusals_all_retire() {
         "exactly the retention bound is kept");
 }
 
+
+/// Before the host's first publication the transaction block is off, and the state says so
+/// with both fields, `transactions_blocked_by` as null.
+#[tokio::test]
+async fn state_before_the_first_publication_reports_no_transaction_block() {
+    let control = Control::new("session-1".into(), "private-test-token".into(), 10, 10).unwrap();
+    let (status, state) = authorized(&control, "GET", "/v2/player/state", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state["transactions_blocked_until_relog"], false, "{state}");
+    assert_eq!(state.get("transactions_blocked_by"), Some(&Value::Null), "{state}");
+}

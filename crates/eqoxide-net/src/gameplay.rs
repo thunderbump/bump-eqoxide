@@ -315,7 +315,8 @@ fn drain_camp(
 }
 
 /// What the action loop learns from a packet once it is applied: an `OP_Damage` may confirm the
-/// originating attack (design A2.4).
+/// originating attack (design A2.4). Shop evidence settles later, after the inventory and
+/// merchant views are synced (`gameplay_loop`).
 pub(crate) fn observe_gameplay_packet(action_loop: &mut ActionLoop, s: &EqStream, gs: &GameState, packet: &AppPacket) {
     if packet.opcode == OP_DAMAGE {
         action_loop.observe_damage(s, gs, packet.trace_n);
@@ -326,6 +327,13 @@ pub(crate) fn observe_gameplay_packet(action_loop: &mut ActionLoop, s: &EqStream
 /// How long after an unacked defensive close a late reply to a timed-out open is still taken as
 /// possible (the transport delivers up to about 30 s late; see `ECHO_QUARANTINE`).
 const LOOT_REPLY_AMBIGUOUS: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Settle shop evidence for a packet once the inventory and merchant views are synced.
+pub(crate) fn observe_shop_after_sync(action_loop: &mut ActionLoop, s: &EqStream, gs: &GameState, packet: &AppPacket) {
+    if matches!(packet.opcode, OP_SHOP_PLAYER_BUY | OP_SHOP_PLAYER_SELL | OP_SHOP_END_CONFIRM | OP_SHOP_REQUEST) {
+        action_loop.observe_shop_packet(s, gs, packet);
+    }
+}
 
 pub(crate) fn apply_gameplay_packet(s: &EqStream, gs: &mut GameState, packet: &AppPacket) {
     // A reply that could be a legacy open's late one is not the tagged loot's evidence (P1).
@@ -632,14 +640,13 @@ async fn gameplay_loop(
             }
 
             // A3 Migration 1 (#448): resolve an awaited merchant buy on its RESOLVING packet, AFTER
-            // `apply_packet` so `gs` already holds the receipt (coin deducted, item name in the ware
-            // list). The OP_ShopPlayerBuy echo (correlated on merchant/slot) → `Resolved(BuyOk)`; the
-            // OP_ShopEndConfirm refusal → `Refused`. Insufficient funds sends NEITHER — that buy stays
-            // parked and resolves to `Unconfirmed` via the HTTP timeout (the honesty invariant). Both
-            // fulfils are non-blocking sends; the net tick never `.await`s. See `command_state::result`.
+            // `apply_packet` and the inventory and merchant syncs, so `gs` and the v1 views already
+            // hold the receipt (coin deducted, item name in the ware list). The OP_ShopPlayerBuy echo
+            // (correlated on merchant/slot) → `Resolved(BuyOk)`; the OP_ShopEndConfirm refusal →
+            // `Refused`. Insufficient funds sends NEITHER — that buy stays parked and resolves to
+            // `Unconfirmed` via the HTTP timeout. A v2 sell settles on OP_ShopPlayerSell the same way.
+            observe_shop_after_sync(&mut action_loop, s, &gs, &packet);
             match packet.opcode {
-                OP_SHOP_PLAYER_BUY | OP_SHOP_END_CONFIRM | OP_SHOP_REQUEST =>
-                    action_loop.observe_shop_packet(s, &gs, &packet),
                 // A3 Migration 2 (#448); verify-transfer (#486): OP_FinishTrade ends the trade SESSION
                 // — it does NOT prove the NPC accepted the item (a rejected / out-of-range turn-in fires
                 // it too, then RETURNS the item). So we only NOTE the finish here (applied above with the

@@ -100,6 +100,10 @@ pub mod testkit {
         let packet = stream.capture_fixture_packet(opcode, payload);
         gameplay::apply_gameplay_packet(stream, gs, &packet);
         gameplay::observe_gameplay_packet(action_loop, stream, gs, &packet);
+        // Shop evidence settles after the inventory and merchant syncs, as in `gameplay_loop`.
+        action_loop.sync_inventory(gs);
+        action_loop.sync_merchant(gs);
+        gameplay::observe_shop_after_sync(action_loop, stream, gs, &packet);
         packet.trace_n
     }
 
@@ -124,6 +128,11 @@ pub mod testkit {
     /// An inbound hole is open: a later packet waits in the reorder buffer for a missing one.
     pub fn open_inbound_hole(stream: &mut EqStream) {
         stream.open_inbound_hole_for_fixture();
+    }
+
+    /// The pending tagged sell is past its evidence deadline.
+    pub fn expire_pending_sell(action_loop: &mut ActionLoop) {
+        action_loop.expire_pending_sell_for_fixture();
     }
 
     /// The transport saw a new run of missing inbound sequences.

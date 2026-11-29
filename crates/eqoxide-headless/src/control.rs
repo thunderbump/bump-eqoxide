@@ -353,7 +353,7 @@ impl Control {
                     ready: false,
                     dead: false,
                     revision: 0,
-                    state: json!({"phase":"starting"}),
+                    state: json!({"phase":"starting","transactions_blocked_until_relog":false,"transactions_blocked_by":null}),
                     entries: HashMap::new(),
                     live: HashSet::new(),
                     retained: VecDeque::new(),
@@ -687,6 +687,16 @@ impl Control {
             .get(id)
             .map(|e| e.receipt.status)
             .or_else(|| journal.tombstones.get(&digest(id.as_bytes())).map(|t| t.status))
+    }
+
+    /// The receipt reason survives eviction along with its final status.
+    pub(crate) fn receipt_reason(&self, id: &str) -> Option<String> {
+        let journal = self.journal();
+        if let Some(entry) = journal.entries.get(id) {
+            entry.receipt.reason.clone()
+        } else {
+            journal.tombstones.get(&digest(id.as_bytes())).and_then(|tomb| tomb.reason.clone())
+        }
     }
 
     fn lookup(&self, id: &str) -> Result<CommandReceipt, ApiError> {
