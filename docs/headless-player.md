@@ -433,7 +433,7 @@ Obstacles:
 - it slides along walls;
 - it steps up to STEP_UP;
 - it auto-hops low barriers on its cooldown;
-- it does not avoid ledges: it walks off and falls;
+- it does not avoid ledges: it walks off and falls. A drop deeper than the controller's ground probe (about 199 units) holds the body at the edge instead, and the goto ends `blocked` (see Known windows);
 - in water it moves with the controller's surface swim;
 - a server correction mid-goto does not end it;
 - a dead end shows as `blocked` within about 1 s of no progress;
