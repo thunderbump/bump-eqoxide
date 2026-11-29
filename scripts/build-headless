@@ -1,21 +1,58 @@
 #!/usr/bin/env bash
 # Build only the CPU executable; no player connection or graphical assets.
 set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/build-headless [--online]
+
+Builds eqoxide-headless in pinned Rust and prints HEADLESS_BINARY=<path>; use that path,
+not a guessed one. Default: offline. --online permits Cargo to download missing locked
+dependencies.
+EQOXIDE_CHECK_CACHE selects a private build directory: the binary is copied to
+<cache>/bin/eqoxide-headless and target/ is deleted on exit unless EQOXIDE_KEEP_TARGET=1.
+The default shared cache (~/.cache/bump-eqoxide/checks) keeps target/ for incremental builds.
+Downloaded crates live in one shared EQOXIDE_CARGO_HOME (default ~/.cache/bump-eqoxide/checks/cargo).
+EOF
+}
+
 options=(--locked --offline)
 case "${1:-}" in
   '') ;;
   --online) options=(--locked) ;;
-  *) echo 'Usage: scripts/build-headless [--online]' >&2; exit 2 ;;
+  -h|--help) usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
 esac
 repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-cache_dir=${EQOXIDE_CHECK_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/bump-eqoxide/checks}
-mkdir -p -- "$cache_dir"
-cache_dir=$(cd -- "$cache_dir" && pwd -P)
+source "$repo_dir/scripts/cache-dirs.sh"
 image=rust@sha256:2c3a22f0a5533ea2dd5a16627bc841228151faa2d4de2644ac9987e4a2f1f2fa
-docker run --rm --user "$(id -u):$(id -g)" \
+
+eqoxide_new_container build
+finish() {
+  local result=$?
+  trap - EXIT INT TERM
+  eqoxide_stop_container
+  rm -f -- "$cache_dir/bin/.eqoxide-headless.$$"
+  eqoxide_cleanup "$cache_dir/target" || result=2
+  exit "$result"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+docker run --rm --name "$container_name" --user "$(id -u):$(id -g)" \
   --mount "type=bind,src=$repo_dir,dst=/source,readonly" \
-  --mount "type=bind,src=$cache_dir,dst=/work" --workdir /source \
-  -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target -e CARGO_BUILD_JOBS=4 \
-  -e CARGO_BUILD_RUSTC_WRAPPER= -e RUSTFLAGS= -e CARGO_ENCODED_RUSTFLAGS= \
+  --mount "type=bind,src=$cache_dir,dst=/work" --mount "type=bind,src=$cargo_home,dst=/cargo" \
+  --workdir /source \
+  -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/work/target -e CARGO_BUILD_JOBS=4 \
+  -e CARGO_BUILD_RUSTC_WRAPPER= -e RUSTFLAGS= -e CARGO_ENCODED_RUSTFLAGS= -e CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never \
   "$image" cargo build -p eqoxide-headless "${options[@]}"
-printf 'HEADLESS_BINARY=%s/target/debug/eqoxide-headless\n' "$cache_dir"
+binary=$cache_dir/target/debug/eqoxide-headless
+if ((remove_target)); then
+  mkdir -p -- "$cache_dir/bin"
+  # Copy then rename, so a running copy of the old binary does not block the update.
+  cp -- "$binary" "$cache_dir/bin/.eqoxide-headless.$$"
+  mv -f -- "$cache_dir/bin/.eqoxide-headless.$$" "$cache_dir/bin/eqoxide-headless"
+  binary=$cache_dir/bin/eqoxide-headless
+fi
+printf 'HEADLESS_BINARY=%s\n' "$binary"
