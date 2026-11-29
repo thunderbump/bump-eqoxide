@@ -303,37 +303,72 @@ Retention:
   - A future cursor is 400. A cursor from another session is 409.
   - A timeout returns no events and the unchanged cursor.
 
-## A5. Wait (central-6ly1.10)
+## A5. Wait (central-6ly1.10, built in central-6ly1.14)
 
-`POST /v2/player/wait` takes `{"timeout_ms": 1..30000, "until": <node>}`.
+`POST /v2/player/wait` takes `{"timeout_ms": 1..120000, "until": <node>}`. The maximum is one
+goto's own limit. A held request is parked on a reply channel and costs no API worker.
 
 ### Leaf nodes
 
 - **Command:** `{"command":"ID"}` with exactly one of `"status":[...]`, `"terminal":true` or
-  `"completed":true`.
+  `"completed":true`. `completed` may add `"result":"..."`, which the completion's `result` must
+  equal.
 - **Event:** `{"event":{"kind":"...", "<field>": <value>, ...}, "after":"SESSION:N"}`.
-  - Fields match by top-level equality.
-  - With no `after`, only events published after the call count.
+  - Fields match by top-level equality; numbers compare by value.
+  - With no `after`, the leaf starts at the newest event when the wait is registered. To see a
+    command's events, pass the `event_cursor` of its PUT response, which `ctl command` prints.
 - **State:** `{"state":{"pointer":"/json/pointer", "<op>": <value>}}`.
   - `op` is one of `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `exists` or `within`.
   - `within` takes `{"point":[x,y]|[x,y,z],"radius"}`, and uses 2-D distance when the point has two
     coordinates.
   - A missing pointer or a type mismatch makes the comparison false, except for `exists`.
+  - The pointer reads the object `GET /v2/player/state` returns, metadata included. The root
+    pointer is refused.
+
+### What a leaf can miss
+
+- **State leaves are level-triggered.** Each is evaluated against the state current when it is
+  checked; a state that came and went between checks can be missed. A `timeout` on a predicate
+  with a state leaf adds a note saying so. There is no state history.
+- **Command leaves** read the receipt. A terminal status and a completion are written once and
+  cannot be missed. A non-terminal status in a `status` list is matched against the current
+  status only.
+- **Event leaves** read the event buffer from their cursor and miss nothing it still holds.
+  Before answering `timeout`, the wait reads every event published before the deadline. Nothing
+  published after the deadline counts.
 
 ### Leaf states
 
 Each leaf is `satisfied`, `pending`, `impossible` or `gap`.
 
+- **Pending, not impossible:** a command ID the journal does not know. It may be submitted after
+  the wait starts. A `timeout` then lists it in `unknown_commands` and names it in `notes`.
+- **Expired IDs:** an evicted receipt's tombstone keeps its final status, so `status` and
+  `terminal` are decided from it. A receipt that owes a completion is never evicted, so
+  `completed` on an evicted receipt is impossible. An evicted ID and a never-seen ID are
+  therefore distinguishable.
 - **Impossible:**
-  - an unknown or expired command;
   - a terminal command whose status is outside `status`;
-  - `completed` on a command that owes no completion and has none;
+  - a completion whose `result` differs from the requested one;
+  - `completed` on a terminal command that owes no completion and has none;
   - an event `after` from another session.
-- **Gap:** an event `after` older than the buffer.
+- **Gap:** events after the leaf's cursor were evicted before it read them. The response gives
+  `gap_after`.
+- **400:** an event `after` from this session's future.
 
-### Composite nodes
+### Composite nodes and limits
 
-`{"all":[...]}` and `{"any":[...]}` take at most 16 children, with depth at most 4.
+`{"all":[...]}` and `{"any":[...]}` take 1-8 children. Every limit below is a 400
+`invalid_predicate` before any evaluation, except the wait count.
+
+| Limit | Value |
+| --- | --- |
+| Body | 8 KiB, read within 1 s |
+| Nodes | 32 |
+| Depth | 3 |
+| Children per group | 1-8 |
+| JSON Pointer | 1-128 bytes |
+| Concurrent waits | 16; then 429 `wait_limit_reached` |
 
 | Node | `satisfied` | `impossible` | `gap` | `pending` |
 | --- | --- | --- | --- | --- |
@@ -342,16 +377,23 @@ Each leaf is `satisfied`, `pending`, `impossible` or `gap`.
 
 ### Evaluation and response
 
-- Evaluation reads one snapshot of state, journal and event buffer under the journal lock. It
-  re-runs on every publication and event until the result is not `pending` or the timeout passes.
+- Evaluation runs on one `wait-eval` thread, never on the host loop or an API worker. It re-runs
+  when an event, receipt change or state publication is signalled; the signals coalesce, so many
+  publications between checks are one check.
+- Each check takes the journal lock once for every active wait and copies only handles: one
+  state `Arc`, a status summary per distinct command ID (at most 16 x 28), and at most 256 event
+  `Arc`s. Command IDs are hashed before the lock is taken. Matched receipts are copied in one
+  more short take per finished wait. Nothing is freed, scanned beyond that, or allocated in bulk
+  under the lock.
 - The response is
-  `{"result":"satisfied"|"timeout"|"impossible"|"gap","at_ms","state":{...},"matches":[...],"cursor","detail"}`.
+  `{"result":"satisfied"|"timeout"|"impossible"|"gap","at_ms","state":{...},"matches":[...],"cursor","detail"}`,
+  plus `notes` and `unknown_commands` on a timeout and `gap_after` on a gap.
   - Each entry of `matches` is `{"path","command"}` or `{"path","event","cursor"}` for a satisfied
     leaf.
   - The top-level `cursor` is the newest event cursor at evaluation. To chain waits without
     skipping buffered events, pass the matched event's own `cursor` as the next `after`, not the
     top-level one.
-- The HTTP status is 200 for every result. An invalid node is 400 `invalid_predicate`.
+- The HTTP status is 200 for every result.
 
 ## A6. Process contract (central-6ly1.3)
 
@@ -494,7 +536,7 @@ on success. Exit 2 is a usage error, 3 means the target process is gone, and 4 i
 
 ### Other subcommands
 
-- `wait --dir DIR PREDICATE_JSON [--timeout-ms N]` (A5).
+- `wait --dir DIR PREDICATE_JSON [--timeout-ms N]` (A5). Default 30000 ms, at most 120000; exits 0 for every route result.
 - `state`, `events --after CURSOR`, `packets ...`.
 - `stop --dir DIR`
   - It verifies the PID's start time, sends SIGTERM, then waits for `exit.json` and prints it.
