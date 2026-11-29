@@ -8,7 +8,7 @@ use eqoxide_net::{
     action_loop::ActionLoop,
     packet_telemetry::SessionTrace,
     protocol::*,
-    testkit::{ack_all_reliable, age_attack_candidate, note_inbound_gap, out_of_order_ack_all, drain_gameplay_commands, receive_gameplay_packet, settle_attack_evidence, settle_attack_evidence_now, receive_shop_packet, test_stream_with_peer, LootFixture},
+    testkit::{ack_all_reliable, age_attack_candidate, note_inbound_gap, open_inbound_hole, out_of_order_ack_all, drain_gameplay_commands, receive_gameplay_packet, settle_attack_evidence, settle_attack_evidence_now, receive_shop_packet, test_stream_with_peer, LootFixture},
     transport::{with_packet_trace, EqStream},
 };
 use serde_json::{json, Value};
@@ -2091,6 +2091,15 @@ async fn an_inbound_gap_disqualifies_swings() {
     note_inbound_gap(&mut session.stream);
     session.settle();
     assert_eq!(session.attack_status(), Status::Sent, "a gap while the swing was held");
+
+    // A hole already open when the on goes out: its filler adds no new gap, but may be a resent
+    // swing of the previous attack.
+    let mut session = Session::new().await;
+    open_inbound_hole(&mut session.stream);
+    session.attack_started().await;
+    session.swing(7, 1, MELEE, 5);
+    session.settle();
+    assert_eq!(session.attack_status(), Status::Sent, "a hole open at the on");
 }
 
 /// A deletion is seen when its packet arrives: a same-named spawn reusing the ID before the

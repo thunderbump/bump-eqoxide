@@ -121,6 +121,11 @@ pub mod testkit {
         stream.out_of_order_ack_all_for_fixture(at);
     }
 
+    /// An inbound hole is open: a later packet waits in the reorder buffer for a missing one.
+    pub fn open_inbound_hole(stream: &mut EqStream) {
+        stream.open_inbound_hole_for_fixture();
+    }
+
     /// The transport saw a new run of missing inbound sequences.
     pub fn note_inbound_gap(stream: &mut EqStream) {
         stream.note_inbound_gap_for_fixture();

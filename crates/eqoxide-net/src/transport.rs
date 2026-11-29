@@ -794,6 +794,18 @@ impl EqStream {
         }
     }
 
+    /// Whether an inbound hole is open now: later packets are buffered waiting for a missing one,
+    /// and the packet that fills it may be a retransmission.
+    pub(crate) fn inbound_hole_open(&self) -> bool {
+        !self.recv_buf.is_empty()
+    }
+
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub(crate) fn open_inbound_hole_for_fixture(&mut self) {
+        let seq = self.next_recv_seq.wrapping_add(1);
+        self.recv_buf.insert(seq, OrderedDatagram { bytes: Vec::new(), is_fragment: false, arrival: None });
+    }
+
     #[cfg(any(test, feature = "test-fixtures"))]
     pub(crate) fn note_inbound_gap_for_fixture(&mut self) {
         self.inbound_gaps += 1;

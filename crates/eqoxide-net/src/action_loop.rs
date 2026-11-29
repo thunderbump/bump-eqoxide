@@ -562,7 +562,8 @@ pub struct ActionLoop {
     /// A swing that qualifies, held for `RIPOSTE_HOLD` in case the target's riposte notice
     /// follows it: native sends the riposte counter-hit before that notice.
     attack_candidate: Option<AttackCandidate>,
-    /// The inbound gap count when the last on was sent; a swing needs it unchanged.
+    /// The inbound gap count when the last on was sent, or `None` if an inbound hole was open
+    /// then; a swing needs it `Some` and unchanged.
     attack_gaps_at_on: Option<u64>,
     /// Outbound retransmissions when the last on was sent, for the evidence.
     attack_resent_at_on: u64,
@@ -2112,7 +2113,9 @@ impl ActionLoop {
                     self.command.end_attack_window(origin);
                 }
             }
-            self.attack_gaps_at_on = Some(stream.inbound_gaps());
+            // A hole already open when the on goes out hides its filler from the gap count: the
+            // filler may be a resent swing of the previous attack, so this on gets no swing.
+            self.attack_gaps_at_on = (!stream.inbound_hole_open()).then(|| stream.inbound_gaps());
             self.attack_resent_at_on = stream.resent();
             self.attack_on_sent_at = Some(Instant::now());
             self.send_auto_attack(stream, gs, true, drain.command.as_ref());
@@ -2153,7 +2156,7 @@ impl ActionLoop {
     /// - is a hit or a miss. An avoided swing (block, parry, dodge) is a real swing too, but a
     ///   spell damage shield's feedback can reach the wire as self → target, type 0, no spell,
     ///   damage -4 (eqemu:zone/attack.cpp@cd66dd0a6:3404, spells.cpp@cd66dd0a6:4546);
-    /// - is settled with no inbound sequence gap seen since the on was sent (checked in
+    /// - is settled with no inbound hole open when the on was sent and no new gap since (checked in
     ///   `settle_attack_evidence`). A packet delivered across a gap may be a retransmission of a
     ///   swing the server sent before the on.
     ///
