@@ -198,7 +198,8 @@ A command ID is never reusable in a session, including an ID refused at admissio
   `status` and `reason`. It never runs again. Its tombstone also keeps when it was admitted, when
   that status was set, and its completion's `result`, for a wait on it. At the existing session
   identity limit below (1 048 576), tombstones take about 48 MiB more than without waits, plus
-  one small allocation for each evicted command that had a completion.
+  about 64 B of heap for each evicted command that had a completion (goto, face and motion
+  commands do), so up to about 110 MiB in a session of nothing but such commands.
 - A session issues at most 1 048 576 identities. Past that, a new ID gets 503
   `session_id_space_exhausted`. `stop` and `attack_off` each keep a reserve of 1024 more, then get
   503 `safety_reserve_exhausted`.
@@ -1051,7 +1052,8 @@ no API worker, so a two-minute wait does not slow other routes.
   resume from after rereading state. An `after` from another session is `impossible`; one from
   this session's future is 400.
 - Ties count: an event, receipt change or state published at the deadline's exact nanosecond is
-  before it.
+  before it. A status's time is when the receipt reached it: `sent` restated with new evidence
+  keeps the time it became `sent`.
 - Nothing published after the deadline counts, and no event published before it is skipped:
   the wait reads the whole buffer up to the deadline before it answers `timeout`. Events,
   receipt changes and state publications are compared with the deadline to the nanosecond on the

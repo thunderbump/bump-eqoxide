@@ -346,7 +346,8 @@ fn all_and_any_combine_per_the_table() {
 
 /// A waiter as `accept` builds it, holding a real permit, for driving `finish` directly.
 fn waiter(control: &Control, until: Value, registered_ns: u64, deadline_ns: u64) -> (Waiter, oneshot::Receiver<Reply>) {
-    let node = parse(until).unwrap();
+    let start = control.shared.journal.lock().unwrap().sequence;
+    let node = Node::parse(until, 1, start, "session", &mut { MAX_NODES }).unwrap();
     let _ = registered_ns;
     let (reply, receive) = oneshot::channel();
     let waiter = Waiter {
@@ -819,6 +820,73 @@ fn a_take_at_the_deadline_nanosecond_does_not_time_out() {
     assert!(!finish(&control.shared, &mut tie, &snap));
     let snap = snapshot(vec![], false, now + 1_000_001);
     assert!(finish(&control.shared, &mut tie, &snap));
+}
+
+#[test]
+fn a_status_restated_after_the_deadline_still_counts() {
+    let control = control(64);
+    admit(&control, "c");
+    control.publish_outcome_with_detail("c", CommandStatus::Sent, None, None, Some(json!({"kind":"transport_accepted","packets":[1]}))).unwrap();
+    let now = control.now_ns();
+    let (mut sent, mut sent_reply) = waiter(&control, json!({"command":"c","status":["sent"]}), now, now + 1);
+    std::thread::sleep(Duration::from_millis(2));
+    control.publish_outcome_with_detail("c", CommandStatus::Sent, None, None, Some(json!({"kind":"transport_accepted","packets":[1,2]}))).unwrap();
+    assert!(finish(&control.shared, &mut sent, &take(&control, &["c"], None)));
+    assert_eq!(reply(&mut sent_reply)["result"], "satisfied");
+}
+
+#[test]
+fn an_expired_any_reads_every_chunk_before_answering_gap() {
+    // A gap child and an event child whose match lies in the second 256-event chunk.
+    let control = control(400);
+    for _ in 0..200 {
+        control.publish_event(json!({"kind":"filler"}));
+    }
+    let cursor = control.shared.journal.lock().unwrap().sequence;
+    for _ in 0..300 {
+        control.publish_event(json!({"kind":"filler"}));
+    }
+    control.publish_event(json!({"kind":"target"}));
+    let oldest = control.shared.journal.lock().unwrap().events.front().unwrap().0;
+    let now = control.now_ns();
+    let until = json!({"any":[
+        {"event":{"kind":"lost"},"after":"session:1"},
+        {"event":{"kind":"target"},"after":format!("session:{}", oldest - 1)},
+    ]});
+    let (mut both, mut both_reply) = waiter(&control, until, now, now + 1);
+    std::thread::sleep(Duration::from_millis(2));
+    let mut floor = Some(0);
+    let body = loop {
+        let snap = take(&control, &[], floor);
+        if finish(&control.shared, &mut both, &snap) {
+            break reply(&mut both_reply);
+        }
+        assert!(snap.more, "pending only while chunks remain");
+        floor = both.node.event_floor();
+    };
+    assert_eq!(body["result"], "satisfied", "{body}");
+    let _ = cursor;
+}
+
+#[test]
+fn a_final_gap_reply_lists_each_match_once() {
+    let control = control(4);
+    admit(&control, "c");
+    control.publish_outcome("c", CommandStatus::Confirmed, None, Some(json!({"kind":"fixture"}))).unwrap();
+    for _ in 0..8 {
+        control.publish_event(json!({"kind":"filler"}));
+    }
+    let now = control.now_ns();
+    let until = json!({"any":[
+        {"all":[{"command":"c","terminal":true},{"state":{"pointer":"/phase","eq":"never"}}]},
+        {"event":{"kind":"lost"},"after":"session:1"},
+    ]});
+    let (mut partial, mut partial_reply) = waiter(&control, until, now, now + 1);
+    std::thread::sleep(Duration::from_millis(2));
+    assert!(finish(&control.shared, &mut partial, &take(&control, &["c"], Some(0))));
+    let body = reply(&mut partial_reply);
+    assert_eq!(body["result"], "gap");
+    assert_eq!(body["matches"].as_array().unwrap().len(), 1, "{body}");
 }
 
 #[test]

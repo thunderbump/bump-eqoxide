@@ -921,7 +921,10 @@ impl Control {
         receipt.evidence = evidence;
         receipt.detail = detail;
         receipt.updated_at_ms = now_ms;
-        entry.status_ns = self.now_ns();
+        // `sent` restated with new evidence is still `sent`: the status's time is when it began.
+        if previous != status {
+            entry.status_ns = self.now_ns();
+        }
         if owes_completion {
             Arc::make_mut(&mut entry.receipt).completion_pending = Some(true);
         }
