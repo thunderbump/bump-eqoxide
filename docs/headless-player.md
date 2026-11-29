@@ -120,7 +120,7 @@ Use `--dir DIR` on each of the following commands.
 | `packets [--after N] [--limit N] [--opcode NAME] [--command ID] [--raw 0\|1]` | Packet trace page |
 | `command KIND [JSON] [--inventory-revision N] [--merchant-revision N]` | Command receipt with the admission event cursor |
 | `command --resume ID` | Receipt for the exact saved command |
-| `wait` | Local `wait_not_available` error with exit code 8 |
+| `wait PREDICATE_JSON [--timeout-ms N]` | [Wait](#waiting-for-a-predicate) result. Defaults to 30000 ms, at most 120000 |
 | `stop` | A6 exit record after SIGTERM, or the exit record for a child that already ended |
 | `wait-exit [--timeout-ms N]` | A6 exit record, without sending a signal. Defaults to 45000 ms |
 
@@ -147,6 +147,8 @@ the password or API token appears, including in paths, IDs, cursors, and codes. 
 checks raw, JSON-escaped and percent-encoded forms. If that marker contains a
 secret, the CLI uses `[hidden]` or an empty string so the marker itself stays
 safe. The same rule applies to stdout, stderr and the CLI's retained records.
+Numbers and booleans are never redacted: they are not derived from the credentials, so a password
+that happens to spell one (such as `true`, or the digits of a numeric field) is not disclosed by it.
 The username is not treated as a secret, although an exact username in a
 diagnostic is masked. The private `profile.json` holds the login credentials and
 API token by design. The private `client.stderr.log` contains the client's
@@ -156,10 +158,11 @@ If redaction removes metadata the CLI needs to operate, `process.json` uses a
 numeric PID and start-time pair, and the supervisor can write numeric
 `api-port.json` and `exit-code.json` sidecars.
 
-`POST /v2/player/wait` is deferred to central-6ly1.14. In this build, `ctl wait` exits 8 with
-`{"error":"wait_not_available","detail":"POST /v2/player/wait is not in this build. See central-6ly1.14."}`.
-It returns locally before reading a profile or making an HTTP request. `ctl events --wait` remains
-an event long-poll. `wait-exit` still waits for the supervisor's local exit record.
+`ctl wait` posts the predicate to `POST /v2/player/wait` once, with no transport retry, and
+exits 0 for every result the route returns: check `result`, not the exit code. A predicate that
+is not JSON, or a `--timeout-ms` outside 1-120000, exits 2 before any request. `ctl events
+--wait` remains an event long-poll. `wait-exit` still waits for the supervisor's local exit
+record.
 
 Every public subcommand prints one JSON object. The CLI exits 0 for a successful API response.
 Local usage errors exit 2, a gone process with no applicable
@@ -192,7 +195,11 @@ A command ID is never reusable in a session, including an ID refused at admissio
 - The newest 65 536 terminal receipts that owe no completion are kept in full. A receipt that
   still owes a completion is never evicted (see [Completions](#completions)).
 - An older ID answers GET and an identical PUT with 410 `command_id_expired` and its final
-  `status` and `reason`. It never runs again.
+  `status` and `reason`. It never runs again. Its tombstone also keeps when it was admitted, when
+  that status was set, and its completion's `result`, for a wait on it. At the existing session
+  identity limit below (1 048 576), tombstones take about 48 MiB more than without waits, plus
+  about 64 B of heap for each evicted command that had a completion (goto, face and motion
+  commands do), so up to about 110 MiB in a session of nothing but such commands.
 - A session issues at most 1 048 576 identities. Past that, a new ID gets 503
   `session_id_space_exhausted`. `stop` and `attack_off` each keep a reserve of 1024 more, then get
   503 `safety_reserve_exhausted`.
@@ -989,6 +996,116 @@ Received chat (including NPC say) carries packet provenance; other game events a
 Outbound local messages are not receipt evidence. `received_self_echo` records a server-returned
 self message with channel/sender/text and `recipient_delivery_confirmed:false`; it does not confirm
 delivery to another player. Legacy self-echo filtering remains unchanged. Received spawn class is exposed as nullable `class_id`.
+
+### Waiting for a predicate
+
+`POST /v2/player/wait` with `{"timeout_ms":N,"until":NODE}` holds the request until `NODE` is
+decided or `timeout_ms` (1-120 000) passes. A held request is parked on a reply channel: it costs
+no API worker, so a two-minute wait does not slow other routes.
+
+**Leaves.**
+- `{"command":"ID","status":[...]}`, `{"command":"ID","terminal":true}` or
+  `{"command":"ID","completed":true}`, the last optionally with `"result":"arrived"`.
+- `{"event":{"kind":"...","FIELD":VALUE,...},"after":"SESSION:N"}`. Fields match by top-level
+  equality; numbers compare by value, so `90` matches `90.0`.
+- `{"state":{"pointer":"/json/pointer","OP":VALUE}}`, where `OP` is `eq`, `ne`, `lt`, `le`, `gt`,
+  `ge`, `exists` or `within` (`{"point":[x,y]|[x,y,z],"radius":R}`, 2-D when the point has two
+  coordinates). `lt`, `le`, `gt` and `ge` take a number. A missing pointer or a type mismatch is
+  false, except for `exists`. The pointer reads the same object `GET /v2/player/state` returns,
+  including `session`, `zone_epoch` and `revision`. Four keys are refused with 400, because the
+  state computes them when it is read and no deadline can date them:
+
+  | Refused pointer | Why | Instead |
+  | --- | --- | --- |
+  | `/event_cursor` | The newest cursor at read time | Wait on an event leaf; read `/v2/player/state` after the wait |
+  | `/clock_ms` | The clock at read time | Use `timeout_ms`; read `/v2/player/state` after the wait |
+  | `/transactions_blocked_until_relog`, `/transactions_blocked_by` | They follow a claim's own state, which changes outside the journal | Wait for the transaction command's `terminal` receipt, then read `/v2/player/state` |
+- `{"all":[...]}` and `{"any":[...]}` combine nodes.
+
+**What each leaf can miss.**
+- *State leaves are level-triggered.* Each is evaluated against the state current when it is
+  checked. A state that came and went between two checks can be missed. A `timeout` for a
+  predicate with a state leaf says so in `notes`. Put anything a script must not miss in a
+  command or event leaf.
+- *Command leaves read the receipt.* A terminal status and a completion are written once and
+  cannot be missed. A `status` list that names a non-terminal status (`accepted` or `sent`) is
+  level-triggered: it is matched against the current status only, and a `timeout` for it says so
+  in `notes`. A terminal status outside the list makes the leaf `impossible` at once, so a wait
+  for `sent` on a command that went from `accepted` to `refused` does not time out. To learn
+  whether a command was sent, wait for `terminal` and read the receipt's evidence. A `completed`
+  whose `result` differs is also `impossible`, as is `completed` on a terminal receipt that owes
+  no completion.
+- *An unknown command ID keeps waiting:* the command may be submitted after the wait starts. If
+  the wait times out, `unknown_commands` lists every ID not admitted before the deadline, and
+  `notes` names them. An evicted receipt is not unknown: it keeps its final status, when it was
+  set, and its completion's `result`, so every command leaf is decided from it exactly as from the
+  full receipt. A matched evicted receipt appears in `matches` as
+  `{"id","status","reason","expired":true}`.
+- *Event leaves are cursor-based.* An event leaf with `after` reads every event after that cursor.
+  Without `after` it starts at the newest event when the wait is registered, after the body is
+  read. An event the host publishes before then is not seen. To wait for a command's later
+  events, pass the `event_cursor` of its PUT response (also in `ctl command` output) as `after`:
+  that is the cursor of the command's own admission event, so every event after admission
+  counts. To include the admission event itself, pass a cursor read before the PUT. If the buffer
+  has evicted events after a leaf's position before the wait read them, the result is `gap` (the
+  wait cannot tell whether they came before its deadline), and `gap_after` gives the cursor to
+  resume from after rereading state. An `after` from another session is `impossible`; one from
+  this session's future is 400.
+- Ties count: an event, receipt change or state published at the deadline's exact nanosecond is
+  before it. A status's time is when the receipt reached it: `sent` restated with new evidence
+  keeps the time it became `sent`.
+- Nothing published after the deadline counts, and no event published before it is skipped:
+  the wait reads the whole buffer up to the deadline before it answers `timeout`. Events,
+  receipt changes and state publications are compared with the deadline to the nanosecond on the
+  control clock. A state leaf for which the wait saw no state published before the deadline (a
+  very short timeout) stays undecided, so the result is `timeout`.
+- A `timeout`'s `cursor` and `state.event_cursor` stop at the deadline, so a wait chained from
+  them reads every later event. Other results carry the newest cursor.
+- A client that goes away frees its wait at once.
+
+| Node | `satisfied` | `impossible` | `gap` | otherwise |
+| --- | --- | --- | --- | --- |
+| `all` | Every child satisfied | Any child impossible | Any child gap | pending |
+| `any` | Any child satisfied | Every child impossible | No child pending, any child gap; once the deadline has passed and the wait has read up to it, any child gap | pending |
+
+**Response.** HTTP 200 with
+`{"result":"satisfied"|"timeout"|"impossible"|"gap","at_ms","state","matches","cursor","detail"}`
+plus `notes` and `unknown_commands` on a timeout and `gap_after` on a gap. `state` is the full
+state the predicate was decided against, with its `zone_epoch` and `revision`: the newest one
+from before the deadline, or the newest one if the wait saw none from before it. Each `matches`
+entry is `{"path","command","status"}` or `{"path","event","cursor"}`. `status` is the status that
+satisfied the leaf; `command` is the receipt as read when the reply was built, which may be later than `status` and can have moved
+on from a non-terminal status. The top-level `cursor` is the newest event cursor; to
+chain waits without skipping events, pass a matched event's own `cursor` as the next `after`.
+
+**Limits.** Each is a 400 `invalid_predicate` before any evaluation, except the last.
+
+| Limit | Value |
+| --- | --- |
+| Body | 8 KiB, read within 1 s |
+| Nodes | 32 |
+| Depth | 3 |
+| Children per `all` or `any` | 1-8 |
+| JSON Pointer | 1-128 bytes, not the root |
+| `timeout_ms` | 1-120 000 |
+| Concurrent waits | 16; the 17th gets 429 `wait_limit_reached` |
+
+Waits are evaluated on one `wait-eval` thread, never on the host loop or an API worker. Each
+check takes the journal lock once for all waits and copies only handles: one state `Arc`, a
+status summary per distinct command ID (at most 16 waits × 28 leaves = 448), and at most 256
+event `Arc`s; command IDs are hashed before the lock is taken. A wait that must read further back
+than 256 events takes the lock again for each further 256, with the API and host free between
+takes. A finished wait takes the lock once more: it copies a handle to each of its distinct
+matched receipts (at most 28; no receipt is copied under the lock) and, for a timeout, finds the
+deadline's cursor by a binary search of the buffer. Replies are written from the shared state handle without
+copying the state, and sent in 64 KiB pieces; the wait keeps its slot until its reply has been
+read, so slow readers cannot hold more than 16 replies. The committed
+stress test holds 16 maximal waits against a 70 KB state and 1000 events/s and bounds cheap
+request latency, host-tick lateness and work, and `publish_state` at 5 ms each, and one journal
+take at 1 ms. That 5 ms is the bound under the test's setup (a debug build in the pinned
+container) with `scripts/check-headless-crates` allowing three attempts, not a hard real-time
+guarantee. The script runs the same load with no waits beside it and prints both, and says so
+when a pass needed a retry.
 
 ### Packet trace
 

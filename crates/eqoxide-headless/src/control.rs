@@ -301,6 +301,26 @@ pub struct CommandReceipt {
     pub completion: Option<Value>,
 }
 
+impl CommandReceipt {
+    /// Every field but the evidence, for a rewrite that replaces the evidence: a receipt that a
+    /// wait's reply still holds is rebuilt without copying the old evidence.
+    fn without_evidence(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            status: self.status,
+            terminal: self.terminal,
+            reason: self.reason.clone(),
+            detail: self.detail.clone(),
+            evidence: None,
+            accepted_at_ms: self.accepted_at_ms,
+            updated_at_ms: self.updated_at_ms,
+            admitted: self.admitted,
+            completion_pending: self.completion_pending,
+            completion: self.completion.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AdmittedCommand {
     pub id: String,
@@ -330,11 +350,19 @@ struct Entry {
     /// Digest of the canonical JSON payload, taken before f32 conversion, so a changed retry is
     /// caught the same way whether the receipt is retained or already evicted.
     payload: [u8; 16],
-    receipt: CommandReceipt,
+    /// Shared so a wait copies a handle, not the receipt, under the journal lock. Changes go
+    /// through `Arc::make_mut`: with no wait holding it (the usual case) that copies nothing.
+    receipt: Arc<CommandReceipt>,
     claim: Option<Arc<ClaimSlot>>,
     mailbox_busy: bool,
     /// The newest event cursor right after this command's admission event, for replays.
     event_cursor: String,
+    /// Control-clock nanoseconds of the last status change and of the completion, so a wait
+    /// can tell exactly whether either happened before its deadline.
+    status_ns: u64,
+    completed_ns: u64,
+    /// When it was admitted: a wait names an ID admitted after its deadline as unknown.
+    admitted_ns: u64,
 }
 
 /// One owned position update in the packet trace (central-6ly1.4).
@@ -357,6 +385,11 @@ struct Tombstone {
     payload: [u8; 16],
     status: CommandStatus,
     reason: Option<String>,
+    /// For a wait on an evicted ID: when it was admitted and when its final status was set, and
+    /// the completion's result and time if it had one (boxed: most receipts have none).
+    admitted_ns: u64,
+    status_ns: u64,
+    completion: Option<Box<(Box<str>, u64)>>,
 }
 
 struct InventoryUncertainty {
@@ -372,7 +405,11 @@ struct Journal {
     /// The session is over: nothing is admitted, safety commands included.
     closed: bool,
     revision: u64,
-    state: Value,
+    /// Shared so a reader can take the handle under the lock and copy outside it.
+    state: Arc<Value>,
+    /// Control clock when `state` was published, so a wait can ignore what came after its deadline.
+    /// Control-clock nanoseconds of the last change to the state or its zone epoch.
+    state_at_ns: u64,
     entries: HashMap<String, Entry>,
     /// Non-terminal entries. Bounded by `LIVE_LIMIT` for ordinary work, together with `owing`.
     live: HashSet<String>,
@@ -392,7 +429,8 @@ struct Journal {
     priority: VecDeque<String>,
     ordinary: VecDeque<String>,
     sequence: u64,
-    events: VecDeque<(u64, PlayerEvent)>,
+    /// `(sequence, control-clock nanoseconds, event)`, oldest first.
+    events: VecDeque<(u64, u64, Arc<PlayerEvent>)>,
 }
 
 /// At most this many receipts may be non-terminal or owe a completion when an ordinary command is
@@ -411,7 +449,17 @@ struct Shared {
     started: Instant,
     mutation: Mutex<()>,
     journal: Mutex<Journal>,
+    /// Ticks on every event, including every receipt change (each one publishes an event).
     changed: watch::Sender<u64>,
+    /// Ticks on every state publication and zone epoch change. Only the wait worker listens; an
+    /// event long-poll is not woken by state (central-6ly1.1).
+    state_changed: watch::Sender<u64>,
+    wait: control_wait::WaitHub,
+    /// Receipt rewrites that a held reply made take the slow path, for tests.
+    #[cfg(test)]
+    receipt_copies_outside_lock: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    receipts_rebuilt_without_evidence: std::sync::atomic::AtomicU64,
 }
 
 /// Clones share one journal and one action queue. A command ID is never reusable in a session:
@@ -458,6 +506,7 @@ impl Control {
             return Err("journal and event capacities must be positive".into());
         }
         let (changed, _) = watch::channel(0);
+        let (state_changed, _) = watch::channel(0);
         Ok(Self {
             packet_trace: SessionTrace::new(started),
             shared: Arc::new(Shared {
@@ -469,13 +518,20 @@ impl Control {
                 event_capacity,
                 started,
                 changed,
+                state_changed,
+                wait: control_wait::WaitHub::new(),
+                #[cfg(test)]
+                receipt_copies_outside_lock: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
+                receipts_rebuilt_without_evidence: std::sync::atomic::AtomicU64::new(0),
                 mutation: Mutex::new(()),
                 journal: Mutex::new(Journal {
                     zone_epoch: 0,
                     ready: false,
                     dead: false,
                     revision: 0,
-                    state: json!({"phase":"starting","transactions_blocked_until_relog":false,"transactions_blocked_by":null}),
+                    state_at_ns: 0,
+                    state: Arc::new(json!({"phase":"starting","transactions_blocked_until_relog":false,"transactions_blocked_by":null})),
                     entries: HashMap::new(),
                     live: HashSet::new(),
                     owing: HashSet::new(),
@@ -507,6 +563,7 @@ impl Control {
             .route("/v2/player/commands/:id", get(get_command).put(put_command))
             .route("/v2/player/events", get(get_events))
             .route("/v2/player/packets", get(get_packets))
+            .route("/v2/player/wait", axum::routing::post(control_wait::post_wait))
             .layer(DefaultBodyLimit::max(16 * 1024))
             .layer(middleware::from_fn_with_state(self.clone(), authenticate))
             .with_state(self.clone())
@@ -519,6 +576,10 @@ impl Control {
 
     fn now_ms(&self) -> u64 {
         self.shared.started.elapsed().as_millis() as u64
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.shared.started.elapsed().as_nanos() as u64
     }
 
     /// Publication replaces client knowledge atomically. The host supplies field provenance.
@@ -537,8 +598,16 @@ impl Control {
             journal = self.fence(journal, "zone_epoch_changed", |op| !op.spans_fences());
             journal.zone_epoch = zone_epoch;
         }
-        journal.state = state;
+        // Swap under the lock; the previous state is freed after both locks are released, so the
+        // host never pays for freeing a large state while holding the journal.
+        let previous = std::mem::replace(&mut journal.state, Arc::new(state));
         journal.revision += 1;
+        journal.state_at_ns = self.now_ns();
+        let revision = journal.revision;
+        drop(journal);
+        drop(_mutation);
+        drop(previous);
+        self.shared.state_changed.send_replace(revision);
         Ok(())
     }
 
@@ -548,9 +617,17 @@ impl Control {
         if zone_epoch < journal.zone_epoch {
             return Err("zone epoch cannot decrease".into());
         }
-        if zone_epoch != journal.zone_epoch {
+        let changed = zone_epoch != journal.zone_epoch;
+        if changed {
             journal = self.fence(journal, "zone_epoch_changed", |op| !op.spans_fences());
             journal.zone_epoch = zone_epoch;
+            journal.state_at_ns = self.now_ns();
+        }
+        let revision = journal.revision;
+        drop(journal);
+        drop(_mutation);
+        if changed {
+            self.shared.state_changed.send_replace(revision);
         }
         Ok(())
     }
@@ -642,21 +719,25 @@ impl Control {
     }
 
     pub fn state(&self) -> Value {
-        let journal = self.shared.journal.lock().unwrap();
-        let mut state = journal.state.clone();
+        // Take the handle and the scalars under the lock; copy the state outside it.
+        let (handle, zone_epoch, revision, sequence, blocked) = {
+            let journal = self.shared.journal.lock().unwrap();
+            let blocked = journal.inventory_uncertainty.as_ref()
+                .filter(|block| block.claim.inventory_send() == InventorySend::Accepted)
+                .map(|block| json!({"command":block.command,"reason":block.reason}));
+            (journal.state.clone(), journal.zone_epoch, journal.revision, journal.sequence, blocked)
+        };
+        let mut state = (*handle).clone();
+        drop(handle);
         let object = state.as_object_mut().unwrap();
         object.insert("session".into(), json!(self.shared.session));
-        object.insert("zone_epoch".into(), json!(journal.zone_epoch));
-        object.insert("revision".into(), json!(journal.revision));
-        object.insert("event_cursor".into(), json!(self.cursor(journal.sequence)));
+        object.insert("zone_epoch".into(), json!(zone_epoch));
+        object.insert("revision".into(), json!(revision));
+        object.insert("event_cursor".into(), json!(self.cursor(sequence)));
         // The clock at read time, so no `*_at_ms` in a receipt or event can be newer than it.
         object.insert("clock_ms".into(), json!(self.now_ms()));
-        let blocked = journal.inventory_uncertainty.as_ref()
-            .filter(|block| block.claim.inventory_send() == InventorySend::Accepted);
         object.insert("transactions_blocked_until_relog".into(), json!(blocked.is_some()));
-        object.insert("transactions_blocked_by".into(), json!(blocked.map(|block| {
-            json!({"command":block.command,"reason":block.reason})
-        })));
+        object.insert("transactions_blocked_by".into(), json!(blocked));
         state
     }
 
@@ -788,8 +869,27 @@ impl Control {
         }
         fields.insert("at_ms".into(), json!(now_ms));
         let completion = Value::Object(fields);
-        entry.receipt.completion = Some(completion.clone());
-        entry.receipt.completion_pending = Some(false);
+        if Arc::get_mut(&mut entry.receipt).is_some() {
+            let receipt = Arc::make_mut(&mut entry.receipt);
+            receipt.completion = Some(completion.clone());
+            receipt.completion_pending = Some(false);
+        } else {
+            // A wait's reply still holds this receipt. Copy it with its evidence outside the
+            // journal lock and swap the new one in: readers never wait for the copy. Every
+            // receipt writer holds the mutation lock, so nothing changes it meanwhile.
+            let held = entry.receipt.clone();
+            drop(journal);
+            let mut receipt = (*held).clone();
+            drop(held);
+            receipt.completion = Some(completion.clone());
+            receipt.completion_pending = Some(false);
+            #[cfg(test)]
+            self.shared.receipt_copies_outside_lock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            journal = self.journal();
+            journal.entries.get_mut(id).ok_or("unknown command id")?.receipt = Arc::new(receipt);
+        }
+        let entry = journal.entries.get_mut(id).ok_or("unknown command id")?;
+        entry.completed_ns = self.now_ns();
         if journal.owing.remove(id) {
             journal.retained.push_back(id.to_owned());
             self.evict_locked(&mut journal);
@@ -849,7 +949,7 @@ impl Control {
         let entry = journal.entries.get_mut(id).ok_or("unknown command id")?;
         let previous = entry.receipt.status;
         if previous == status && entry.receipt.reason == reason && entry.receipt.evidence == evidence {
-            return Ok(entry.receipt.clone());
+            return Ok((*entry.receipt).clone());
         }
         // A terminal receipt never changes (design A2.2): only `accepted` and `sent` move on.
         let allowed = match previous {
@@ -860,16 +960,28 @@ impl Control {
         if !allowed {
             return Err("invalid command status transition".into());
         }
-        entry.receipt.status = status;
-        entry.receipt.terminal = status.terminal();
-        entry.receipt.reason = reason;
-        entry.receipt.evidence = evidence;
-        entry.receipt.detail = detail;
-        entry.receipt.updated_at_ms = now_ms;
-        if owes_completion {
-            entry.receipt.completion_pending = Some(true);
+        if Arc::get_mut(&mut entry.receipt).is_none() {
+            // A wait's reply still holds this receipt: rebuild it without copying the evidence,
+            // which is replaced here anyway.
+            entry.receipt = Arc::new(entry.receipt.without_evidence());
+            #[cfg(test)]
+            self.shared.receipts_rebuilt_without_evidence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let next = entry.receipt.clone();
+        let receipt = Arc::make_mut(&mut entry.receipt);
+        receipt.status = status;
+        receipt.terminal = status.terminal();
+        receipt.reason = reason;
+        receipt.evidence = evidence;
+        receipt.detail = detail;
+        receipt.updated_at_ms = now_ms;
+        // `sent` restated with new evidence is still `sent`: the status's time is when it began.
+        if previous != status {
+            entry.status_ns = self.now_ns();
+        }
+        if owes_completion {
+            Arc::make_mut(&mut entry.receipt).completion_pending = Some(true);
+        }
+        let next = (*entry.receipt).clone();
         if next.terminal {
             self.retire_locked(&mut journal, id, parcel_buy_ambiguous);
         }
@@ -905,7 +1017,7 @@ impl Control {
             .unwrap()
             .entries
             .get(id)
-            .map(|e| e.receipt.clone())
+            .map(|e| (*e.receipt).clone())
     }
 
     /// Identities consumed from the ordinary space, for tests.
@@ -946,7 +1058,7 @@ impl Control {
     fn lookup(&self, id: &str) -> Result<CommandReceipt, ApiError> {
         let journal = self.shared.journal.lock().unwrap();
         if let Some(entry) = journal.entries.get(id) {
-            return Ok(entry.receipt.clone());
+            return Ok((*entry.receipt).clone());
         }
         match journal.tombstones.get(&digest(id.as_bytes())) {
             Some(tomb) => Err(expired(tomb)),
@@ -992,10 +1104,16 @@ impl Control {
         while journal.retained.len() > self.shared.retain_capacity {
             let Some(old) = journal.retained.pop_front() else { break };
             if let Some(entry) = journal.entries.remove(&old) {
+                let completion = entry.receipt.completion.as_ref().and_then(|completion| {
+                    Some(Box::new((completion.get("result")?.as_str()?.into(), entry.completed_ns)))
+                });
                 journal.tombstones.insert(digest(old.as_bytes()), Tombstone {
                     payload: entry.payload,
                     status: entry.receipt.status,
-                    reason: entry.receipt.reason,
+                    reason: entry.receipt.reason.clone(),
+                    admitted_ns: entry.admitted_ns,
+                    status_ns: entry.status_ns,
+                    completion,
                 });
             }
         }
@@ -1011,11 +1129,12 @@ impl Control {
         let at_ms = self.now_ms();
         journal.events.push_back((
             journal.sequence,
-            PlayerEvent {
+            self.now_ns(),
+            Arc::new(PlayerEvent {
                 cursor: cursor.clone(),
                 at_ms,
                 event,
-            },
+            }),
         ));
         while journal.events.len() > self.shared.event_capacity {
             journal.events.pop_front();
@@ -1085,16 +1204,19 @@ impl Control {
             ClaimState::Cancelled(reason) => (CommandStatus::Refused, reason),
             _ => (CommandStatus::Unknown, reason),
         };
-        entry.receipt.status = status;
-        entry.receipt.terminal = true;
-        entry.receipt.reason = Some(reason.into());
-        entry.receipt.evidence = if attack_off && status == CommandStatus::Refused {
+        let now_ms = self.now_ms();
+        let receipt = Arc::make_mut(&mut entry.receipt);
+        receipt.status = status;
+        receipt.terminal = true;
+        receipt.reason = Some(reason.into());
+        receipt.evidence = if attack_off && status == CommandStatus::Refused {
             Some(attack_off_not_sent())
         } else {
-            Self::with_packets(entry.receipt.evidence.take(), packets)
+            Self::with_packets(receipt.evidence.take(), packets)
         };
-        entry.receipt.updated_at_ms = self.now_ms();
-        let receipt = entry.receipt.clone();
+        receipt.updated_at_ms = now_ms;
+        entry.status_ns = self.now_ns();
+        let receipt = (*entry.receipt).clone();
         self.retire_locked(&mut journal, id, false);
         self.event_locked(&mut journal, json!({"kind":"command","command":receipt}));
     }
@@ -1120,10 +1242,13 @@ impl Control {
         {
             return;
         }
-        entry.receipt.status = CommandStatus::Sent;
-        entry.receipt.evidence = Self::with_packets(None, &packets[..1]);
-        entry.receipt.updated_at_ms = self.now_ms();
-        let receipt = entry.receipt.clone();
+        let now_ms = self.now_ms();
+        let receipt = Arc::make_mut(&mut entry.receipt);
+        receipt.status = CommandStatus::Sent;
+        receipt.evidence = Self::with_packets(None, &packets[..1]);
+        receipt.updated_at_ms = now_ms;
+        entry.status_ns = self.now_ns();
+        let receipt = (*entry.receipt).clone();
         self.event_locked(journal, json!({"kind":"command","command":receipt}));
     }
 
@@ -1165,7 +1290,7 @@ impl Control {
         let now_ms = self.now_ms();
         if let Some(existing) = journal.entries.get(&id) {
             return if existing.payload == payload {
-                Ok((StatusCode::OK, existing.receipt.clone(), existing.event_cursor.clone()))
+                Ok((StatusCode::OK, (*existing.receipt).clone(), existing.event_cursor.clone()))
             } else {
                 Err(changed_payload())
             };
@@ -1291,8 +1416,11 @@ impl Control {
                 mailbox_busy: false,
                 request: Some(request),
                 payload,
-                receipt: receipt.clone(),
+                receipt: Arc::new(receipt.clone()),
                 event_cursor: String::new(),
+                status_ns: self.now_ns(),
+                completed_ns: 0,
+                admitted_ns: self.now_ns(),
             },
         );
         let cursor = self.event_locked(&mut journal, json!({"kind":"command","command":receipt}));
@@ -1316,22 +1444,27 @@ impl Control {
     }
 
     fn event_batch(&self, after: u64) -> Result<EventBatch, ApiError> {
-        let journal = self.shared.journal.lock().unwrap();
-        if after > journal.sequence {
-            return Err(ApiError(StatusCode::BAD_REQUEST, "future_event_cursor".into(), None));
-        }
-        let gap = journal
-            .events
-            .front()
-            .is_some_and(|(first, _)| after < first.saturating_sub(1));
-        Ok(EventBatch {
-            events: journal
+        // Take event handles under the lock; copy the events outside it.
+        let (handles, sequence, gap) = {
+            let journal = self.shared.journal.lock().unwrap();
+            if after > journal.sequence {
+                return Err(ApiError(StatusCode::BAD_REQUEST, "future_event_cursor".into(), None));
+            }
+            let gap = journal
+                .events
+                .front()
+                .is_some_and(|(first, _, _)| after < first.saturating_sub(1));
+            let handles: Vec<Arc<PlayerEvent>> = journal
                 .events
                 .iter()
-                .filter(|(seq, _)| *seq > after)
-                .map(|(_, e)| e.clone())
-                .collect(),
-            cursor: self.cursor(journal.sequence),
+                .filter(|(seq, _, _)| *seq > after)
+                .map(|(_, _, e)| e.clone())
+                .collect();
+            (handles, journal.sequence, gap)
+        };
+        Ok(EventBatch {
+            events: handles.iter().map(|e| (**e).clone()).collect(),
+            cursor: self.cursor(sequence),
             gap,
         })
     }
@@ -1358,6 +1491,19 @@ fn digest(bytes: &[u8]) -> [u8; 16] {
     let mut out = [0u8; 16];
     out.copy_from_slice(&full[..16]);
     out
+}
+
+/// Exactly the test axum's `Json` extractor applies: `application/json` or
+/// `application/*+json`, parameters parsed (quoted values included), lists rejected.
+fn is_json_request(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<mime::Mime>().ok())
+        .is_some_and(|m| {
+            m.type_() == mime::APPLICATION
+                && (m.subtype() == mime::JSON || m.suffix().is_some_and(|s| s == mime::JSON))
+        })
 }
 
 fn valid_command_id(id: &str) -> bool {
@@ -1436,18 +1582,7 @@ async fn put_command(
     if !valid_command_id(&id) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_command_id".into(), None));
     }
-    let json = request
-        .headers()
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<mime::Mime>().ok())
-        // Exactly the test axum's `Json` extractor applies: `application/json` or
-        // `application/*+json`, parameters parsed (quoted values included), lists rejected.
-        .is_some_and(|m| {
-            m.type_() == mime::APPLICATION
-                && (m.subtype() == mime::JSON || m.suffix().is_some_and(|s| s == mime::JSON))
-        });
-    if !json {
+    if !is_json_request(request.headers()) {
         return Err(ApiError(StatusCode::UNSUPPORTED_MEDIA_TYPE, "content_type_must_be_application_json".into(), None));
     }
     let bytes = axum::body::to_bytes(request.into_body(), 16 * 1024).await.map_err(|_| {
@@ -1567,3 +1702,6 @@ async fn get_packets(
 #[cfg(test)]
 #[path = "control_tests.rs"]
 mod tests;
+
+#[path = "control_wait.rs"]
+mod control_wait;
