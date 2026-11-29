@@ -328,6 +328,13 @@ pub(crate) fn observe_gameplay_packet(action_loop: &mut ActionLoop, s: &EqStream
 /// possible (the transport delivers up to about 30 s late; see `ECHO_QUARANTINE`).
 const LOOT_REPLY_AMBIGUOUS: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Settle shop evidence for a packet once the inventory and merchant views are synced.
+pub(crate) fn observe_shop_after_sync(action_loop: &mut ActionLoop, s: &EqStream, gs: &GameState, packet: &AppPacket) {
+    if matches!(packet.opcode, OP_SHOP_PLAYER_BUY | OP_SHOP_PLAYER_SELL | OP_SHOP_END_CONFIRM | OP_SHOP_REQUEST) {
+        action_loop.observe_shop_packet(s, gs, packet);
+    }
+}
+
 pub(crate) fn apply_gameplay_packet(s: &EqStream, gs: &mut GameState, packet: &AppPacket) {
     // A reply that could be a legacy open's late one is not the tagged loot's evidence (P1).
     let loot_response = (packet.opcode == OP_MONEY_ON_CORPSE && !gs.loot_confirmed
@@ -638,9 +645,8 @@ async fn gameplay_loop(
             // (correlated on merchant/slot) → `Resolved(BuyOk)`; the OP_ShopEndConfirm refusal →
             // `Refused`. Insufficient funds sends NEITHER — that buy stays parked and resolves to
             // `Unconfirmed` via the HTTP timeout. A v2 sell settles on OP_ShopPlayerSell the same way.
+            observe_shop_after_sync(&mut action_loop, s, &gs, &packet);
             match packet.opcode {
-                OP_SHOP_PLAYER_BUY | OP_SHOP_PLAYER_SELL | OP_SHOP_END_CONFIRM | OP_SHOP_REQUEST =>
-                    action_loop.observe_shop_packet(s, &gs, &packet),
                 // A3 Migration 2 (#448); verify-transfer (#486): OP_FinishTrade ends the trade SESSION
                 // — it does NOT prove the NPC accepted the item (a rejected / out-of-range turn-in fires
                 // it too, then RETURNS the item). So we only NOTE the finish here (applied above with the

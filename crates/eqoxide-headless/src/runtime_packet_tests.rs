@@ -2781,11 +2781,76 @@ async fn sell_vetoes_answer_ui_sells_only_when_they_cover_all_of_them() {
 /// A slotless echo that is not native's veto shape (quantity and price zero) is no verdict.
 #[tokio::test]
 async fn sell_slotless_echo_with_a_price_is_not_a_veto() {
+    for (quantity, price) in [(1, 10), (1, 0), (0, 10)] {
+        let mut session = Session::new().await;
+        send_sell(&mut session, "sell", 23).await;
+        receive_sell_echo_shaped(&mut session, 8, -1, quantity, price);
+        session.host.update_knowledge(&session.gs);
+        assert_eq!(session.host.control.command("sell").unwrap().status, Status::Sent, "{quantity} {price}");
+    }
+}
+
+/// A tagged sell that ends `unknown` without its own echo (an ambiguous veto, a shop end) keeps
+/// its key unanswered: its late echo cannot confirm the next sell of that key.
+#[tokio::test]
+async fn an_unanswered_tagged_sell_cannot_lend_its_echo_to_the_next() {
+    for case in ["veto", "shop_end"] {
+        let mut session = Session::new().await;
+        if case == "veto" {
+            send_ui_sell(&mut session, 24);
+        }
+        send_sell(&mut session, "first", 23).await;
+        if case == "veto" {
+            receive_sell_echo(&mut session, 8, -1);
+        } else {
+            receive_gameplay_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
+                OP_SHOP_END_CONFIRM, &[]);
+            session.gs.merchant_open = Some(8);
+        }
+        session.host.update_knowledge(&session.gs);
+        assert_eq!(session.host.control.command("first").unwrap().status, Status::Unknown, "{case}");
+        session.host.transaction_blocking_command = None; // relog stand-in: admit the next sell
+        send_sell(&mut session, "next", 23).await;
+        receive_sell_echo(&mut session, 8, 23);
+        session.host.update_knowledge(&session.gs);
+        session.assert_outcome("next", Status::Unknown, "attribution_ambiguous");
+    }
+}
+
+/// A sale a counted veto answered does not count toward the overflow bound.
+#[tokio::test]
+async fn sell_vetoed_ui_sales_do_not_trip_the_overflow() {
     let mut session = Session::new().await;
+    for _ in 0..32 {
+        send_ui_sell(&mut session, 24);
+    }
+    for _ in 0..31 {
+        receive_sell_echo(&mut session, 8, -1);
+    }
+    send_ui_sell(&mut session, 25);
     send_sell(&mut session, "sell", 23).await;
-    receive_sell_echo_shaped(&mut session, 8, -1, 1, 10);
+    receive_sell_echo(&mut session, 8, 23);
     session.host.update_knowledge(&session.gs);
-    assert_eq!(session.host.control.command("sell").unwrap().status, Status::Sent);
+    assert_eq!(session.host.control.command("sell").unwrap().status, Status::Confirmed);
+}
+
+/// A shop end past the deadline does not overwrite the timeout, and the expired key is kept.
+#[tokio::test]
+async fn sell_shop_end_after_the_deadline_keeps_the_timeout() {
+    let mut session = Session::new().await;
+    send_sell(&mut session, "late", 23).await;
+    expire_pending_sell(&mut session.action_loop);
+    receive_gameplay_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
+        OP_SHOP_END_CONFIRM, &[]);
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("late", Status::Unknown, "no_server_evidence_within_window");
+    session.host.transaction_blocking_command = None; // relog stand-in: admit the next sell
+    session.gs.merchant_open = Some(8); // the shop end closed the window; reopen it
+    session.host.update_knowledge(&session.gs);
+    send_sell(&mut session, "next", 23).await;
+    receive_sell_echo(&mut session, 8, 23);
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("next", Status::Unknown, "attribution_ambiguous");
 }
 
 /// An echo after the evidence deadline is never the sell's, even before the sweep runs; and the

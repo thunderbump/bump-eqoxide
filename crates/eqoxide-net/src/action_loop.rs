@@ -1132,7 +1132,12 @@ impl ActionLoop {
     }
 
     fn remember_untagged_sell(&mut self, key: (u32, i16)) {
-        if self.untagged_sells.len() == UNANSWERED_SHOP_LIMIT {
+        // Sales a counted veto answered are still listed (which ones is unknown), so the bound is
+        // on the unanswered count; the list itself is capped at four times that.
+        let answered: usize = self.sell_veto_credit.values().sum();
+        if self.untagged_sells.len() - answered.min(self.untagged_sells.len()) >= UNANSWERED_SHOP_LIMIT
+            || self.untagged_sells.len() >= 4 * UNANSWERED_SHOP_LIMIT
+        {
             self.untagged_sells.pop_front();
             self.untagged_sells_overflowed = true;
         }
@@ -1148,8 +1153,6 @@ impl ActionLoop {
         if subindex != -1 || augment != -1 { return; }
         let quantity = u32::from_le_bytes(payload[12..16].try_into().unwrap());
         let price = u32::from_le_bytes(payload[16..20].try_into().unwrap());
-        // An echo past the deadline is never this sell's evidence (`expire_sell`).
-        self.expire_sell();
 
         // The native success echo follows payment and inventory removal. Presell script vetoes
         // echo slot -1 (merchant only), while validation failures return without a sell echo.
@@ -1169,7 +1172,17 @@ impl ActionLoop {
             .filter(|sell| matches((sell.merchant_id, sell.slot)))
         {
             if self.untagged_sells_overflowed || first_ui.is_some() {
+                let key = (sell.merchant_id, sell.slot);
                 self.finish_sell("unconfirmed", "attribution_ambiguous");
+                // A slotless veto answered the tagged sell or one UI sell of the merchant: the
+                // tagged sell joins the unanswered list and the veto is counted, so its own echo
+                // can still be explained and cannot confirm the next sell of its key. An exact
+                // echo answered one of identical keys, so the list already stands right.
+                if vetoed {
+                    self.remember_untagged_sell(key);
+                    *self.sell_veto_credit.entry(merchant).or_default() += 1;
+                    self.settle_veto_credit(merchant);
+                }
             } else {
                 if let Some((stream, n)) = trace {
                     stream.own_inbound(Some(&sell.command), Some(n));
@@ -1206,6 +1219,8 @@ impl ActionLoop {
 
     pub(crate) fn observe_shop_packet(&mut self, stream: &EqStream, gs: &GameState, packet: &crate::AppPacket) {
         self.sync_sell_epoch(gs.zone_epoch);
+        // No shop packet past the sell's deadline is its evidence, before the sweep or not.
+        self.expire_sell();
         let trace = packet.trace_n.map(|n| (stream, n));
         match packet.opcode {
             OP_SHOP_PLAYER_BUY => self.fulfill_buy_ok_with_trace(gs, &packet.payload, trace),
@@ -1217,7 +1232,12 @@ impl ActionLoop {
                 } else {
                     "tracking_lost"
                 };
-                self.finish_sell("unconfirmed", reason);
+                // The shop end does not answer a sell: native's sell handler does not check the
+                // merchant session, so the sell's own echo may still follow. Keep its key.
+                if let Some(key) = self.pending_sell.as_ref().map(|sell| (sell.merchant_id, sell.slot)) {
+                    self.finish_sell("unconfirmed", reason);
+                    self.remember_untagged_sell(key);
+                }
             }
             OP_SHOP_REQUEST => self.fulfill_open_with_trace(&packet.payload, trace),
             _ => {}

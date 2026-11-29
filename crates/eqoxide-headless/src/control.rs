@@ -353,7 +353,7 @@ impl Control {
                     ready: false,
                     dead: false,
                     revision: 0,
-                    state: json!({"phase":"starting"}),
+                    state: json!({"phase":"starting","transactions_blocked_until_relog":false,"transactions_blocked_by":null}),
                     entries: HashMap::new(),
                     live: HashSet::new(),
                     retained: VecDeque::new(),

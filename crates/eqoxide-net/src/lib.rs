@@ -101,13 +101,9 @@ pub mod testkit {
         gameplay::apply_gameplay_packet(stream, gs, &packet);
         gameplay::observe_gameplay_packet(action_loop, stream, gs, &packet);
         // Shop evidence settles after the inventory and merchant syncs, as in `gameplay_loop`.
-        if matches!(opcode, crate::protocol::OP_SHOP_PLAYER_BUY | crate::protocol::OP_SHOP_PLAYER_SELL
-            | crate::protocol::OP_SHOP_END_CONFIRM | crate::protocol::OP_SHOP_REQUEST)
-        {
-            action_loop.sync_inventory(gs);
-            action_loop.sync_merchant(gs);
-            action_loop.observe_shop_packet(stream, gs, &packet);
-        }
+        action_loop.sync_inventory(gs);
+        action_loop.sync_merchant(gs);
+        gameplay::observe_shop_after_sync(action_loop, stream, gs, &packet);
         packet.trace_n
     }
 

@@ -252,8 +252,8 @@ item record or instance can also emit red chat
 A slotless echo with a nonzero quantity or price is not native's veto and settles nothing.
 A veto names only the merchant: it answers one unanswered UI sell of that merchant, but not
 which one when there are several, so those stay unanswered until the vetoes counted for the
-merchant cover all of them. An echo that arrives after the six-second evidence window is never
-the sell's evidence, even if the window's sweep has not run yet. The expired sell's key is then
+merchant cover all of them. No shop packet (sell echo or shop end) that arrives after the six-second
+evidence window is the sell's evidence, even if the window's sweep has not run yet. The expired sell's key is then
 kept as an unanswered sale, so its late echo makes the next sell of that key
 `attribution_ambiguous` instead of confirming it.
 
@@ -284,6 +284,7 @@ process provides no exactly-once guarantee across a crash.
   - a riposte notice is lost while its counter-hit arrives, and the resend comes after the 250 ms hold.
   - the zone server stalls for more than 400 ms between receiving the on and its next `Client::Process`, and a swing of the previous attack comes in that stall.
   In each case the attack can be `confirmed` by a swing it did not cause.
+- **What attack confirmation covers.** It covers only the first target bound when the on was sent, and only the first attributable swing. Swings that resume after a retarget (for example on a respawn) belong to no receipt: a script cannot tell from receipts that they resumed. A short attack can also end without confirmation. The swing is not taken within 400 ms of the on's ACK, so an attack turned off before a later swing ends `unknown` / `superseded_by_safety_command`. Stack observed this on its routine journey, whose only swing came about 160 ms after the on.
 - **A first swing that kills its target** ends the evidence window before the 250 ms riposte hold is over, because the target's deletion arrives first. That attack ends `unknown` / `no_server_evidence_within_window` although it did attack. A script that kills a mob in one hit sees this.
 - The explicit v2 `respawn`, `cross_zone`, `face` and `goto` operations arrive with their
   own operation work. The existing automatic crossing and v1 respawn retain their behavior.
