@@ -127,6 +127,9 @@ pub enum CommandResult<T> {
     Unconfirmed,
     /// The network owner's evidence window elapsed without a resolving packet. → HTTP 202.
     EvidenceTimedOut,
+    /// The resolving packet arrived, but another outstanding request of the same kind could
+    /// explain it equally well (design A2.1: both are then `unknown`). → HTTP 202.
+    Ambiguous,
 }
 
 /// The honest receipt of a confirmed merchant buy (A3 Migration 1, #448) — the `T` in

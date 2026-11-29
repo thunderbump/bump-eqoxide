@@ -56,7 +56,7 @@ pub fn apply_packet(gs: &mut GameState, packet: &AppPacket) {
             gs.log_msg("zone", "Zone change requested by server");
         }
         OP_ZONE_PLAYER_TO_BIND  => apply_bind_respawn(gs, p),
-        OP_DAMAGE               => apply_combat_damage(gs, p),
+        OP_DAMAGE               => apply_combat_damage(gs, p, packet.trace_n),
         OP_MONEY_ON_CORPSE      => apply_money_on_corpse(gs, p),
         OP_LOOT_COMPLETE        => apply_loot_complete(gs),
         OP_MONEY_UPDATE         => apply_money_update(gs, p),
@@ -2063,7 +2063,7 @@ fn apply_exp_update(gs: &mut GameState, payload: &[u8]) {
 // field as 0x0000FFFF. A bare `spellid != 0` check therefore treats every melee swing as a
 // spell cast. See ~/git/eq_kb/combat-damage-struct.md.
 const SPELL_UNKNOWN: u32 = 0xFFFF;
-fn apply_combat_damage(gs: &mut GameState, payload: &[u8]) {
+fn apply_combat_damage(gs: &mut GameState, payload: &[u8], trace_n: Option<u64>) {
     if payload.len() < 13 { return; }
     let target_id = u16::from_le_bytes([payload[0], payload[1]]) as u32;
     let source_id = u16::from_le_bytes([payload[2], payload[3]]) as u32;
@@ -2133,6 +2133,7 @@ fn apply_combat_damage(gs: &mut GameState, payload: &[u8]) {
         },
         source_name: record_source,
         target_name: record_target,
+        trace_n,
         zone_epoch: gs.zone_epoch,
         at: std::time::Instant::now(),
     });
@@ -3318,10 +3319,28 @@ fn loot_refusal_reason(response: u8) -> Option<&'static str> {
 /// OP_MoneyOnCorpse that legitimately arrives on an already-`loot_confirmed` session (see below).
 /// Gating on `loot_confirmed` would swallow that legit same-session trailer as "stale" and — worse —
 /// mask the existing regression tests that prove LootAll(6) is not treated as a refusal (#414 review).
+/// A tagged loot's reply is judged ambiguous when it arrives (coordination, P1), so a later
+/// settlement cannot see a window that has since closed.
+fn loot_reply_ack(
+    gs: &GameState,
+    corpse_id: u32,
+    command_id: Option<std::sync::Arc<str>>,
+    ack: impl FnOnce(Option<std::sync::Arc<str>>) -> ServerAck,
+) -> ServerAck {
+    match command_id {
+        Some(command) if gs.loot_reply_ambiguous() => ServerAck::LootAmbiguous { corpse_id, command },
+        command_id => ack(command_id),
+    }
+}
+
 fn apply_money_on_corpse(gs: &mut GameState, payload: &[u8]) {
     // MoneyOnCorpse_Struct: response(u8) + 3×pad + platinum(u32) + gold(u32) + silver(u32) + copper(u32)
     if payload.len() < 20 { return; }
     if !gs.loot_session_active || gs.loot_defensive_close_at.is_some() {
+        if gs.loot_defensive_close_at.is_some() {
+            // The unanswered open's own reply, late: nothing of it is still in flight.
+            gs.loot_open_unanswered = false;
+        }
         tracing::info!(
             "EQ: stale OP_MoneyOnCorpse discarded (session_active={}, confirmed={}, \
              defensive_close_pending={}, current_corpse={:?}) — not applied to any session (#414)",
@@ -3346,7 +3365,7 @@ fn apply_money_on_corpse(gs: &mut GameState, payload: &[u8]) {
         gs.loot_last_activity = None;
         gs.loot_end_requested_at = None;
         if let Some(corpse_id) = corpse_id {
-            gs.push_ack(ServerAck::LootRefused { corpse_id, command_id, reason });
+            gs.push_ack(loot_reply_ack(gs, corpse_id, command_id, |command_id| ServerAck::LootRefused { corpse_id, command_id, reason }));
         }
         let msg = format!("Loot refused: {reason}");
         gs.log_msg("loot", &msg);
@@ -3361,7 +3380,7 @@ fn apply_money_on_corpse(gs: &mut GameState, payload: &[u8]) {
     // Normal(1) / Normal2(3) / LootAll(6) — the server accepted the request.
     if let Some(corpse_id) = gs.loot_current_corpse {
         if command_id.is_none() || !gs.loot_confirmed {
-            gs.push_ack(ServerAck::LootOpened { corpse_id, command_id });
+            gs.push_ack(loot_reply_ack(gs, corpse_id, command_id, |command_id| ServerAck::LootOpened { corpse_id, command_id }));
         }
     }
     gs.loot_confirmed = true;
@@ -3454,6 +3473,8 @@ fn apply_loot_complete(gs: &mut GameState) {
         gs.loot_session_active = false;
         gs.loot_confirmed = false;
         gs.loot_defensive_close_at = None;
+        // The server handles packets in order, so it sent any reply to the open before this.
+        gs.loot_open_unanswered = false;
         tracing::info!(
             "EQ: defensive OP_EndLootRequest acked for corpse_id={:?} — lock released, resuming queue (#414)",
             corpse_id
@@ -4440,9 +4461,9 @@ mod tests {
         assert!(gs.hp_verified(), "precondition: the server's own figure reads verified");
 
         // The one `#damage` event's two damage lines — the exact input that fabricated the zero.
-        apply_combat_damage(&mut gs, &dmg(7, 99, 107));
+        apply_combat_damage(&mut gs, &dmg(7, 99, 107), None);
         assert_eq!(gs.messages.len(), 1, "control: the packet really was processed, not ignored");
-        apply_combat_damage(&mut gs, &dmg(7, 99, 107));
+        apply_combat_damage(&mut gs, &dmg(7, 99, 107), None);
 
         assert_eq!((gs.cur_hp, gs.max_hp), (214, 441),
             "OP_Damage must not move the published HP — the server's SendHPUpdate(true) for this \
@@ -4456,14 +4477,14 @@ mod tests {
 
         // A lethal-looking line is the case that mattered most: it is what drove `hp` to 0 while
         // `dead` stayed false and no OP_Death ever arrived.
-        apply_combat_damage(&mut gs, &dmg(7, 99, 9999));
+        apply_combat_damage(&mut gs, &dmg(7, 99, 9999), None);
         assert_eq!(gs.cur_hp, 214, "a 9999 damage line is a report, not an authority on our HP");
         assert!(!gs.player_dead, "control: nothing here claims death either way");
 
         // Reach controls: a miss, and a hit on somebody else, must also leave the triple alone —
         // so a GREEN on the assertions above cannot come from the function doing nothing at all.
-        apply_combat_damage(&mut gs, &dmg(7, 99, 0));
-        apply_combat_damage(&mut gs, &dmg(99, 7, 50));
+        apply_combat_damage(&mut gs, &dmg(7, 99, 0), None);
+        apply_combat_damage(&mut gs, &dmg(99, 7, 50), None);
         assert_eq!(gs.cur_hp, 214);
         assert_eq!(gs.messages.len(), 5, "control: all five lines reached the combat log");
 
@@ -4570,10 +4591,10 @@ mod tests {
         gs.player_name = "Me".into();
         gs.world.entities.insert(99, eqoxide_core::game_state::make_entity(99, "a_rat", 0.0, 0.0, 0.0, true));
         const MELEE: u32 = 0xFFFF; // SPELL_UNKNOWN: what EQEmu sends for a melee swing
-        apply_combat_damage(&mut gs, &dmg(99, 7, 1, MELEE, 24));
-        apply_combat_damage(&mut gs, &dmg(7, 99, 2, 0, -4));
-        apply_combat_damage(&mut gs, &dmg(99, 7, 0, 13, 0));
-        apply_combat_damage(&mut gs, &dmg(99, 7, 0, 13, -5)); // a spell on an invulnerable target
+        apply_combat_damage(&mut gs, &dmg(99, 7, 1, MELEE, 24), None);
+        apply_combat_damage(&mut gs, &dmg(7, 99, 2, 0, -4), None);
+        apply_combat_damage(&mut gs, &dmg(99, 7, 0, 13, 0), None);
+        apply_combat_damage(&mut gs, &dmg(99, 7, 0, 13, -5), None); // a spell on an invulnerable target
         let r: Vec<_> = gs.combat_records.iter()
             .map(|r| (r.id, r.source_id, r.target_id, r.amount, r.spell_id, r.damage_type, r.result)).collect();
         assert_eq!(r, vec![
@@ -4587,11 +4608,11 @@ mod tests {
         assert_eq!(gs.combat_records[0].zone_epoch, 3, "the epoch the packet arrived in");
         for (wire, result) in [(-1, CombatResult::Block), (-2, CombatResult::Parry), (-3, CombatResult::Riposte),
                                (-5, CombatResult::Invulnerable), (-6, CombatResult::Rune), (-9, CombatResult::Other)] {
-            apply_combat_damage(&mut gs, &dmg(7, 99, 1, MELEE, wire));
+            apply_combat_damage(&mut gs, &dmg(7, 99, 1, MELEE, wire), None);
             assert_eq!(gs.combat_records.back().unwrap().result, result, "wire {wire}");
         }
         for _ in 0..eqoxide_core::game_state::COMBAT_RECORD_CAP {
-            apply_combat_damage(&mut gs, &dmg(99, 7, 1, 0, 1));
+            apply_combat_damage(&mut gs, &dmg(99, 7, 1, 0, 1), None);
         }
         assert_eq!(gs.combat_records.len(), eqoxide_core::game_state::COMBAT_RECORD_CAP);
         assert_eq!(gs.combat_records.back().unwrap().id, 10 + eqoxide_core::game_state::COMBAT_RECORD_CAP as u64,
@@ -4616,16 +4637,16 @@ mod tests {
         gs.player_id = 7; gs.player_name = "Hero".into(); gs.max_hp = 100; gs.cur_hp = 100;
         let last = |gs: &GameState| gs.messages.back().unwrap().text.clone();
 
-        apply_combat_damage(&mut gs, &dmg(7, 99, 24));
+        apply_combat_damage(&mut gs, &dmg(7, 99, 24), None);
         assert!(last(&gs).contains("for 24 damage"), "hit: {}", last(&gs));
 
-        apply_combat_damage(&mut gs, &dmg(7, 99, 0));
+        apply_combat_damage(&mut gs, &dmg(7, 99, 0), None);
         assert!(last(&gs).contains("misses"), "miss: {}", last(&gs));
         assert!(!last(&gs).contains("type="), "miss must not leak skill type: {}", last(&gs));
 
         for (d, verb) in [(-1, "blocks"), (-2, "parries"), (-3, "ripostes"),
                           (-4, "dodges"), (-5, "invulnerable"), (-6, "rune")] {
-            apply_combat_damage(&mut gs, &dmg(7, 99, d));
+            apply_combat_damage(&mut gs, &dmg(7, 99, d), None);
             let m = last(&gs);
             assert!(m.contains(verb), "sentinel {d} should say '{verb}': {m}");
             assert!(!m.contains("damage"), "sentinel {d} must not render as damage: {m}");
@@ -4653,7 +4674,7 @@ mod tests {
         let last = |gs: &GameState| gs.messages.back().unwrap().text.clone();
 
         // Self-cast heal restoring 0 HP (full target): spellid=200, damage=0.
-        apply_combat_damage(&mut gs, &spell(7, 7, 200, 0));
+        apply_combat_damage(&mut gs, &spell(7, 7, 200, 0), None);
         let m = last(&gs);
         assert!(!m.contains("misses") && !m.contains("tries to hit"),
             "a landed heal must NOT render as a melee miss: {m}");
@@ -4661,11 +4682,11 @@ mod tests {
         assert_eq!(gs.cur_hp, 100, "a 0-damage spell must not change HP");
 
         // Spell DAMAGE (nuke) still shows the amount, worded as a spell not plain melee.
-        apply_combat_damage(&mut gs, &spell(7, 99, 300, 40));
+        apply_combat_damage(&mut gs, &spell(7, 99, 300, 40), None);
         assert!(last(&gs).contains("for 40 damage"), "spell damage shows the amount: {}", last(&gs));
 
         // Sanity: a real MELEE miss (spellid==0, damage==0) is unaffected.
-        apply_combat_damage(&mut gs, &spell(7, 99, 0, 0));
+        apply_combat_damage(&mut gs, &spell(7, 99, 0, 0), None);
         assert!(last(&gs).contains("misses"), "melee 0-damage still a miss: {}", last(&gs));
     }
 
@@ -4692,7 +4713,7 @@ mod tests {
 
         // A melee hit whose spellid is the SPELL_UNKNOWN sentinel (0xFFFF) must render as a
         // melee swing, never as a spellcast.
-        apply_combat_damage(&mut gs, &spell(7, 99, 0xFFFF, 24));
+        apply_combat_damage(&mut gs, &spell(7, 99, 0xFFFF, 24), None);
         let m = last(&gs);
         assert!(m.contains("hits") && m.contains("for 24 damage"),
             "SPELL_UNKNOWN melee hit should read as melee wording: {m}");
@@ -4700,7 +4721,7 @@ mod tests {
             "SPELL_UNKNOWN melee hit must NOT be reported as a spellcast: {m}");
 
         // A melee miss with the same sentinel must render as a melee miss, not a spell.
-        apply_combat_damage(&mut gs, &spell(7, 99, 0xFFFF, 0));
+        apply_combat_damage(&mut gs, &spell(7, 99, 0xFFFF, 0), None);
         let m = last(&gs);
         assert!(m.contains("misses") || m.contains("tries to hit"),
             "SPELL_UNKNOWN melee miss should read as a melee miss: {m}");
@@ -4708,7 +4729,7 @@ mod tests {
 
         // Sanity: a GENUINE spellid (real cast, e.g. a nuke) is unaffected by the fix and still
         // renders with spell wording.
-        apply_combat_damage(&mut gs, &spell(7, 99, 300, 40));
+        apply_combat_damage(&mut gs, &spell(7, 99, 300, 40), None);
         let m = last(&gs);
         assert!(m.contains("for 40 damage"), "genuine spell damage still shows the amount: {m}");
         assert!(!m.contains("misses"), "genuine spell must not read as a melee miss: {m}");

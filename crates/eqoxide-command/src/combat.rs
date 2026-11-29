@@ -185,14 +185,17 @@ impl CommandState {
             return AttackStart::NoTarget;
         }
         *slot = Some(true);
-        self.actions.accept(key, false, Action::CombatAttack);
+        // Awaited: the originating attack stays `sent` until an attributed swing confirms it or
+        // attack ends, never `unknown` at the drain.
+        self.actions.accept(key, true, Action::CombatAttack);
         AttackStart::Queued
     }
 
     /// The network owner's zone change: the new zone's server starts with attack off.
     pub fn attack_wire_reset(&self) {
         let _slot = self.combat.attack.lock().unwrap();
-        *self.combat.attack_wire.lock().unwrap() = Default::default();
+        let ended = std::mem::take(&mut *self.combat.attack_wire.lock().unwrap());
+        self.end_unconfirmed_attack(ended);
     }
 
     /// Consider a spawn (POST /v1/combat/consider, the Consider button) — con color/faction reply.
@@ -298,7 +301,8 @@ impl CommandState {
         }
         if capped {
             if implicit_off || !explicit.is_empty() {
-                *self.combat.attack_wire.lock().unwrap() = Default::default();
+                let ended = std::mem::take(&mut *self.combat.attack_wire.lock().unwrap());
+                self.end_unconfirmed_attack(ended);
             }
             return Some(AttackDrain { on, implicit_off, command: None, explicit });
         }
@@ -314,9 +318,93 @@ impl CommandState {
         // attack on, owned by its command; any off leaves it off.
         let mut wire = self.combat.attack_wire.lock().unwrap();
         if (!on && (implicit_off || !explicit.is_empty())) || (on && !wire.on) {
-            *wire = eqoxide_ipc::AttackWire { on, origin: command.clone().filter(|_| on) };
+            let ended = std::mem::replace(&mut *wire, eqoxide_ipc::AttackWire {
+                on,
+                origin: command.clone().filter(|_| on),
+                ..Default::default()
+            });
+            self.end_unconfirmed_attack(ended);
         }
         Some(AttackDrain { on, implicit_off, command, explicit })
+    }
+
+    /// Called by the network owner right after it sends an on: bind the originating attack's
+    /// target and zone (design A2.4). Only a swing at that target in that zone can confirm it.
+    ///
+    /// Only the on that turned attack on for `command` binds; a later legacy on (a UI toggle)
+    /// never moves an outstanding attack's target.
+    pub fn bind_attack_target(
+        &self,
+        command: Option<&std::sync::Arc<str>>,
+        target: Option<u32>,
+        target_name: Option<String>,
+        target_command: Option<std::sync::Arc<str>>,
+        zone_epoch: u64,
+    ) {
+        let _slot = self.combat.attack.lock().unwrap();
+        let mut wire = self.combat.attack_wire.lock().unwrap();
+        if wire.on && wire.confirmation.is_none() && wire.target.is_none()
+            && command.is_some() && wire.origin.as_ref() == command
+        {
+            wire.target = target;
+            wire.target_name = target_name;
+            wire.target_command = target_command;
+            wire.zone_epoch = zone_epoch;
+        }
+    }
+
+    /// The bound target is no longer the one the attack was started at (a retarget, or the
+    /// spawn is gone): no later swing can be attributed to the originating attack, so its
+    /// evidence window ends.
+    pub fn end_attack_window(&self, command: &str) {
+        let _slot = self.combat.attack.lock().unwrap();
+        let mut wire = self.combat.attack_wire.lock().unwrap();
+        if wire.origin.as_deref() == Some(command) && wire.confirmation.is_none() && wire.target.is_some() {
+            wire.target = None;
+            drop(wire);
+            self.actions.finish_command(command, "unconfirmed", "no_server_evidence_within_window");
+        }
+    }
+
+    /// What the network owner holds for attack now.
+    pub fn attack_wire(&self) -> eqoxide_ipc::AttackWire {
+        let _slot = self.combat.attack.lock().unwrap();
+        self.combat.attack_wire.lock().unwrap().clone()
+    }
+
+    /// The first attributed swing confirms the originating attack, once. Returns whether this
+    /// call confirmed it; the caller attaches the swing's packet to the command first.
+    pub fn confirm_attack(&self, command: &str, target: u32, combat_id: u64, timing: eqoxide_ipc::AttackSwingTiming) -> bool {
+        let _slot = self.combat.attack.lock().unwrap();
+        let mut wire = self.combat.attack_wire.lock().unwrap();
+        if !wire.on || wire.origin.as_deref() != Some(command) || wire.target != Some(target)
+            || wire.confirmation.is_some()
+        {
+            return false;
+        }
+        let confirmation = eqoxide_ipc::AttackConfirmation {
+            command: command.into(), target, combat_id, target_command: wire.target_command.clone(), timing,
+        };
+        wire.confirmation = Some(confirmation.clone());
+        drop(wire);
+        self.combat.attack_confirmations.lock().unwrap().push(confirmation);
+        self.actions.finish_command(command, "confirmed", "attributed_swing");
+        true
+    }
+
+    /// Take the confirmation recorded for `command`, whether or not attack has since ended.
+    pub fn take_attack_confirmation(&self, command: &str) -> Option<eqoxide_ipc::AttackConfirmation> {
+        let mut confirmations = self.combat.attack_confirmations.lock().unwrap();
+        let i = confirmations.iter().position(|confirmation| confirmation.command.as_ref() == command)?;
+        Some(confirmations.remove(i))
+    }
+
+    /// Attack ended (an off taken, or a zone change) before any attributed swing: the originating
+    /// attack's evidence window has lapsed. A confirmed attack is already terminal.
+    fn end_unconfirmed_attack(&self, ended: eqoxide_ipc::AttackWire) {
+        if let (true, Some(origin), None) = (ended.on, ended.origin, ended.confirmation) {
+            self.actions.finish_command(&origin, "unconfirmed", "no_server_evidence_within_window");
+        }
     }
 
     pub fn complete_attack_off(&self, off: &ExplicitAttackOff) {

@@ -268,6 +268,38 @@ const CAST_PENDING_REAP: Duration = Duration::from_secs(14);
 /// so a re-admitted same-key command can never be echo-resolved and instead reaps to an honest
 /// `Unconfirmed`/202. Sourced from `transport.rs` (30s resend_timeout), NOT invented.
 const ECHO_QUARANTINE: Duration = Duration::from_secs(30);
+/// A swing earlier than this after the on's ACK may belong to the previous attack (see
+/// `observe_damage`); native's attack timer never fires sooner than `Combat:MinHastedDelay`.
+/// A spell's damage can reach the wire as a weapon swing: an SPA 193 skill attack sends
+/// `Damage(.., SPELL_UNKNOWN, skill)` with the skill's weapon damage type
+/// (eqemu:zone/special_attacks.cpp@cd66dd0a6:2622, spell_effects.cpp@cd66dd0a6:2418). So a swing
+/// does not count while a cast is in progress, within `CAST_QUIET` after one ended, or if a cast
+/// was sent from `CAST_QUIET` before the on onwards.
+const CAST_QUIET: Duration = Duration::from_secs(1);
+
+fn spell_activity_near(gs: &GameState, on_sent_at: Option<Instant>) -> bool {
+    let Some(on_sent_at) = on_sent_at else { return true };
+    gs.casting.is_some()
+        || gs.ended_cast_spell.is_some_and(|(_, at)| at.elapsed() < CAST_QUIET)
+        || gs.spell_cast_sent_at.is_some_and(|sent| sent + CAST_QUIET > on_sent_at)
+}
+
+/// At most this many unanswered UI buys are remembered (`untagged_buys`).
+const UNTAGGED_BUYS_MAX: usize = 32;
+const MIN_FIRST_SWING: Duration = Duration::from_millis(400);
+/// How long a qualifying swing waits for a riposte notice that would disqualify it.
+const RIPOSTE_HOLD: Duration = Duration::from_millis(250);
+
+/// A swing that qualifies to confirm `origin`, held for `RIPOSTE_HOLD`.
+struct AttackCandidate {
+    origin: std::sync::Arc<str>,
+    target: u32,
+    combat_id: u64,
+    trace_n: Option<u64>,
+    /// The on's outbound trace row.
+    on_row: Option<u64>,
+    held_from: Instant,
+}
 
 /// How long an NPC stays in `GameState::recent_attackers` after its last swing at the player.
 ///
@@ -386,6 +418,7 @@ fn send_cast(stream: &mut EqStream, gs: &mut GameState, req: eqoxide_ipc::CastRe
         let target = req.target_id.filter(|&t| t != 0)
             .or(gs.target_id.filter(|&t| t != 0))
             .unwrap_or(gs.player_id);
+        gs.spell_cast_sent_at = Some(Instant::now());
         stream.send_app_packet(OP_CAST_SPELL, &build_item_cast_packet(item_slot, click, target));
         tracing::info!("EQ: item cast slot={} spell={} target={}", item_slot, click, target);
         return CastSend::Started;
@@ -416,6 +449,7 @@ fn send_cast(stream: &mut EqStream, gs: &mut GameState, req: eqoxide_ipc::CastRe
             if !friendly { target = gs.player_id; }
         }
     }
+    gs.spell_cast_sent_at = Some(Instant::now());
     stream.send_app_packet(OP_CAST_SPELL, &build_cast_packet(req.gem as u32, spell_id, target));
     tracing::info!("EQ: cast gem={} spell={} target={}", req.gem, spell_id, target);
     CastSend::Started
@@ -516,6 +550,27 @@ pub struct ActionLoop {
     /// wrong `Resolved`. Zone-change reaps are NOT quarantined (the crossing ends the session, so no
     /// stale echo can follow). Pruned lazily each `reap_expired_pending`.
     reaped_buy_keys:  Vec<((u32, u32), Instant)>,
+    /// Fire-and-forget (UI) buys sent in this zone and not yet answered by an echo, by
+    /// (merchant, slot). Their echo carries no request token, and a late echo has no time bound
+    /// (the server resends a reply until the stream gives up), so an echo of the same key could
+    /// be theirs until it arrives. A refusal can be silent, so some are never answered: they
+    /// clear at a zone change. Bounded by `UNTAGGED_BUYS_MAX`, oldest dropped.
+    untagged_buys:    std::collections::VecDeque<(u32, u32)>,
+    /// `untagged_buys` dropped an entry in this zone, so any echo could be a forgotten UI buy's.
+    untagged_buys_overflowed: bool,
+    /// The entity the last target drain set, and the `target` command that set it (`None` for a
+    /// UI or v1 target, or an automatic one).
+    target_owner: Option<(u32, Option<std::sync::Arc<str>>)>,
+    /// A swing that qualifies, held for `RIPOSTE_HOLD` in case the target's riposte notice
+    /// follows it: native sends the riposte counter-hit before that notice.
+    attack_candidate: Option<AttackCandidate>,
+    /// The inbound gap count when the last on was sent, or `None` if an inbound hole was open
+    /// then; a swing needs it `Some` and unchanged.
+    attack_gaps_at_on: Option<u64>,
+    /// Outbound retransmissions when the last on was sent, for the evidence.
+    attack_resent_at_on: u64,
+    /// When the last on was sent.
+    attack_on_sent_at: Option<Instant>,
     /// #492/#475 — same, for reaped opens (key = `merchant_id`; `fulfill_open` correlates on npc_id).
     reaped_open_keys: Vec<(u32, Instant)>,
     /// #492/#475 — cast has NO content correlation key (`fulfill_cast` keys only on `outcome.at`), so
@@ -696,6 +751,13 @@ impl ActionLoop {
             pending_open: None,
             pending_cast: None,
             reaped_buy_keys: Vec::new(),
+            untagged_buys: std::collections::VecDeque::new(),
+            untagged_buys_overflowed: false,
+            target_owner: None,
+            attack_candidate: None,
+            attack_gaps_at_on: None,
+            attack_resent_at_on: 0,
+            attack_on_sent_at: None,
             reaped_open_keys: Vec::new(),
             cast_quarantine_until: None,
             inventory_slots,
@@ -904,8 +966,30 @@ impl ActionLoop {
         // Correlate BEFORE taking: a non-matching echo must leave the parked buy in place.
         let correlates = self.pending_buy.as_ref()
             .is_some_and(|pb| pb.merchant_id == echo_merchant && pb.slot == echo_slot);
-        if !correlates { return; }
+        if !correlates {
+            // With no awaited buy of this key parked, the echo is a UI buy's: that buy is answered
+            // and can no longer share a later tagged buy's echo.
+            if let Some(i) = self.untagged_buys.iter().position(|key| *key == (echo_merchant, echo_slot)) {
+                self.untagged_buys.remove(i);
+            }
+            return;
+        }
         let pb = self.pending_buy.take().unwrap();
+        // A tagged buy shares its echo key with any recent UI buy of the same merchant and slot,
+        // and the echo has no token: it is the UI buy's as plausibly as this one's. Design A2.1
+        // (and coordination, P3): neither is attributable, so the tagged buy is `unknown`.
+        if pb.command.is_some() && self.untagged_buys_overflowed {
+            let _ = pb.tx.send(eqoxide_command::CommandResult::Ambiguous);
+            return;
+        }
+        if pb.command.is_some() {
+            if let Some(i) = self.untagged_buys.iter().position(|key| *key == (echo_merchant, echo_slot)) {
+                self.untagged_buys.remove(i);
+                tracing::warn!("EQ: shop-buy echo (merchant={echo_merchant} slot={echo_slot}) could be a UI buy's — tagged buy left unattributed");
+                let _ = pb.tx.send(eqoxide_command::CommandResult::Ambiguous);
+                return;
+            }
+        }
         if let Some((stream, n)) = trace { stream.own_inbound(pb.command.as_ref(), Some(n)); }
         let item_name = gs.merchant_items.iter()
             .find(|m| m.merchant_slot == echo_slot)
@@ -917,10 +1001,13 @@ impl ActionLoop {
     }
 
     /// An empty shop-end packet has no fields that can attribute it to a tagged buy.
-    /// Untagged callers keep the existing v1 refusal behavior.
+    /// Untagged callers keep the existing v1 refusal behavior. With any UI buy unanswered, the
+    /// shop end could be its refusal (P3).
     pub fn fulfill_buy_refused(&mut self) {
         if let Some(pb) = self.pending_buy.take() {
-            let result = if pb.command.is_some() {
+            let result = if pb.command.is_some() && (!self.untagged_buys.is_empty() || self.untagged_buys_overflowed) {
+                eqoxide_command::CommandResult::Ambiguous
+            } else if pb.command.is_some() {
                 eqoxide_command::CommandResult::Unconfirmed
             } else {
                 eqoxide_command::CommandResult::Refused("merchant refused".into())
@@ -1370,6 +1457,9 @@ impl ActionLoop {
             // parked would let a shop echo in the NEW zone mis-correlate it (or strand it until the
             // HTTP timeout). Firing Unconfirmed here yields the honest "outcome UNKNOWN" 202 promptly.
             self.reap_pending_buy();
+            // The departed zone's merchant can no longer echo a UI buy here.
+            self.untagged_buys.clear();
+            self.untagged_buys_overflowed = false;
             // eqoxide#479: same reasoning for an awaited merchant open still parked across the
             // crossing — the merchant is in the OLD zone, no OP_ShopRequest echo can ever arrive now.
             self.reap_pending_open();
@@ -1458,6 +1548,7 @@ impl ActionLoop {
 
     pub(crate) fn tick_after_priority(&mut self, stream: &mut EqStream, gs: &mut GameState, priority_attack: bool) {
         stream.bind_command_actions(self.command.actions());
+        self.settle_attack_evidence(stream, gs);
         self.command.actions().set_zone_epoch(gs.zone_epoch);
         self.command.actions().set_player_dead(gs.is_player_dead() || gs.player_dead_since.is_some());
         let _action_scope = self.command.actions().drain_scope();
@@ -1544,6 +1635,11 @@ impl ActionLoop {
                     tracker.settle_held(Action::GroupAccept, 0, "confirmed", "group_joined"),
                 ServerAck::DoorMoved { door_id } =>
                     tracker.settle_held(Action::InteractDoorClick, door_id as u64, "confirmed", "door_moved"),
+                // Coordination, P1: an open (legacy or v2) that timed out may still have its reply in
+                // flight, and a reply carries no corpse ID, so a tagged open inside that window
+                // cannot be attributed (design A2.1).
+                ServerAck::LootAmbiguous { corpse_id, command } =>
+                    settle_loot(corpse_id, Some(command), "unconfirmed", "attribution_ambiguous"),
                 ServerAck::LootOpened { corpse_id, command_id } =>
                     settle_loot(corpse_id, command_id, "confirmed", "corpse_opened"),
                 ServerAck::LootRefused { corpse_id, command_id, reason } =>
@@ -1947,6 +2043,7 @@ impl ActionLoop {
                 tracing::info!("EQ: target spawn_id={} REFUSED — not in the entity list", id);
             } else {
                 gs.set_target(id);
+                self.target_owner = Some((id, command_id.clone()));
                 stream.send_app_packet_with_command(OP_TARGET_MOUSE, &build_target_packet(id), command_id.as_ref());
                 stream.send_app_packet_with_command(OP_CONSIDER, &build_consider_packet(gs.player_id, id), command_id.as_ref());
                 tracing::info!("EQ: target spawn_id={} + consider", id);
@@ -2015,7 +2112,26 @@ impl ActionLoop {
 
     fn apply_attack_request(&mut self, stream: &mut EqStream, gs: &mut GameState, drain: eqoxide_command::AttackDrain) {
         if drain.on {
+            // Another on while the originating attack still waits for its swing: the server may
+            // have turned attack on for this one instead, so no swing can be attributed (A2.4).
+            let wire = self.command.attack_wire();
+            if let (Some(origin), None) = (wire.origin.as_ref(), wire.confirmation.as_ref()) {
+                if wire.on && wire.target.is_some() && drain.command.as_ref() != Some(origin) {
+                    self.attack_candidate = None;
+                    self.command.end_attack_window(origin);
+                }
+            }
+            // A hole already open when the on goes out hides its filler from the gap count: the
+            // filler may be a resent swing of the previous attack, so this on gets no swing.
+            self.attack_gaps_at_on = (!stream.inbound_hole_open()).then(|| stream.inbound_gaps());
+            self.attack_resent_at_on = stream.resent();
+            self.attack_on_sent_at = Some(Instant::now());
             self.send_auto_attack(stream, gs, true, drain.command.as_ref());
+            let target_name = gs.target_id.and_then(|id| gs.world.entities.get(&id)).map(|e| e.name.clone());
+            let target_command = self.target_owner.as_ref()
+                .filter(|(entity, _)| Some(*entity) == gs.target_id)
+                .and_then(|(_, command)| command.clone());
+            self.command.bind_attack_target(drain.command.as_ref(), gs.target_id, target_name, target_command, gs.zone_epoch);
             return;
         }
         // An explicit off is always sent, one packet per request and attributed to it, unless the
@@ -2028,6 +2144,118 @@ impl ActionLoop {
             }
         } else if drain.implicit_off && self.auto_attack {
             self.send_auto_attack(stream, gs, false, drain.command.as_ref());
+        }
+    }
+
+    /// Design A2.4 / B2 `attack`: the first `OP_Damage` that only the originating attack can have
+    /// caused confirms it. Called right after the packet is applied, so the newest combat record
+    /// is this packet's. A swing qualifies only if it:
+    /// - comes from self and lands on the target bound when the on was sent, in the same zone;
+    /// - is an auto-attack weapon swing: damage type blunt (0), slash (1), hand-to-hand (4) or
+    ///   piercing (36) (`SkillDamageTypes`, eqemu:common/eq_constants.h@cd66dd0a6:824), no spell,
+    ///   and a known result. That excludes a damage shield (244-249), archery and special attacks; a miss
+    ///   counts, as the server only rolls a swing while attack is on;
+    /// - arrived at least `MIN_FIRST_SWING` after the on was ACKed. The server ACKs on receipt
+    ///   but rolls swings before it handles the packet in the same frame, so a swing that soon
+    ///   can belong to the previous attack; once handled, the attack timer starts at no less
+    ///   than `Combat:MinHastedDelay` (eqemu:zone/attack.cpp@cd66dd0a6:6738), and `Client::Process`
+    ///   rolls swings (eqemu:zone/client_process.cpp@cd66dd0a6:406) before it handles packets.
+    ///   Only a cumulative ACK counts: an OutOfOrder ACK means the on waits behind a gap;
+    /// - is a hit or a miss. An avoided swing (block, parry, dodge) is a real swing too, but a
+    ///   spell damage shield's feedback can reach the wire as self → target, type 0, no spell,
+    ///   damage -4 (eqemu:zone/attack.cpp@cd66dd0a6:3404, spells.cpp@cd66dd0a6:4546);
+    /// - is settled with no inbound hole open when the on was sent and no new gap since (checked in
+    ///   `settle_attack_evidence`). A packet delivered across a gap may be a retransmission of a
+    ///   swing the server sent before the on.
+    ///
+    /// A qualifying swing is held for `RIPOSTE_HOLD`: in `NPC::Attack`, `DoAttack` runs
+    /// `DoRiposte`, which sends self's counter-hit, before `Damage` sends the target's
+    /// `DMG_RIPOSTED` notice (eqemu:zone/attack.cpp@cd66dd0a6:2389-2408). A counter-hit is not
+    /// evidence that attack is on. The notice discards the held swing; while one is held, later
+    /// swings (a double riposte's second counter-hit) are not considered.
+    pub fn observe_damage(&mut self, stream: &EqStream, gs: &GameState, trace_n: Option<u64>) {
+        use eqoxide_core::game_state::CombatResult;
+        let Some(record) = gs.combat_records.back().filter(|record| record.trace_n == trace_n) else {
+            return;
+        };
+        let wire = self.command.attack_wire();
+        let (true, Some(origin), Some(target), None) = (wire.on, wire.origin.clone(), wire.target, wire.confirmation.as_ref()) else {
+            self.attack_candidate = None;
+            return;
+        };
+        if record.source_id == target && record.target_id == gs.player_id && record.result == CombatResult::Riposte {
+            self.attack_candidate = None;
+            return;
+        }
+        if self.attack_candidate.is_some() || record.source_id != gs.player_id || record.target_id != target
+            || record.spell_id.is_some() || !matches!(record.damage_type, 0 | 1 | 4 | 36)
+            || !matches!(record.result, CombatResult::Hit | CombatResult::Miss)
+            || record.zone_epoch != wire.zone_epoch || gs.zone_epoch != wire.zone_epoch
+            || spell_activity_near(gs, self.attack_on_sent_at)
+        {
+            return;
+        }
+        let Some(on_row) = self.command.actions().claim_slot(&origin)
+            .and_then(|claim| claim.progress().1.first().copied())
+        else {
+            return;
+        };
+        if !stream.acked_before_by(on_row, trace_n, MIN_FIRST_SWING.as_millis() as u64) {
+            return;
+        }
+        self.attack_candidate = Some(AttackCandidate {
+            origin, target, combat_id: record.id, trace_n, on_row: Some(on_row), held_from: Instant::now(),
+        });
+    }
+
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub(crate) fn age_attack_candidate(&mut self, by: Duration) {
+        if let Some(candidate) = &mut self.attack_candidate {
+            candidate.held_from = candidate.held_from.checked_sub(by).unwrap_or(candidate.held_from);
+        }
+    }
+
+    /// After every inbound packet and every tick: the evidence window ends once the target is no
+    /// longer the spawn the attack started at (a retarget, a deletion, a reused spawn ID), and a
+    /// held swing goes with it. Run per packet, so a deletion and a reuse in one batch are seen.
+    pub(crate) fn check_attack_target(&mut self, gs: &GameState) {
+        let wire = self.command.attack_wire();
+        let (true, Some(origin), Some(target), None) = (wire.on, wire.origin.as_ref(), wire.target, wire.confirmation.as_ref()) else {
+            return;
+        };
+        let same_spawn = gs.world.entities.get(&target)
+            .is_some_and(|entity| Some(&entity.name) == wire.target_name.as_ref());
+        if gs.target_id != Some(target) || !same_spawn {
+            self.attack_candidate = None;
+            self.command.end_attack_window(origin);
+        }
+    }
+
+    /// Once per network tick: confirm a held swing that no riposte notice followed. A gap since
+    /// the swing could hide its notice, so the swing is dropped then.
+    pub(crate) fn settle_attack_evidence(&mut self, stream: &EqStream, gs: &GameState) {
+        self.check_attack_target(gs);
+        let wire = self.command.attack_wire();
+        let (true, Some(origin), Some(target), None) = (wire.on, wire.origin.clone(), wire.target, wire.confirmation.as_ref()) else {
+            self.attack_candidate = None;
+            return;
+        };
+        let Some(candidate) = self.attack_candidate.take() else { return };
+        if candidate.origin != origin || candidate.target != target
+            || self.attack_gaps_at_on != Some(stream.inbound_gaps())
+        {
+            // The held swing belongs to no current attack, or a gap may hide its notice.
+        } else if candidate.held_from.elapsed() < RIPOSTE_HOLD {
+            self.attack_candidate = Some(candidate);
+        } else {
+            // Attach the swing before the verdict, so the confirmed receipt lists it.
+            stream.own_inbound(Some(&origin), candidate.trace_n);
+            let timing = eqoxide_ipc::AttackSwingTiming {
+                ack_to_swing_ms: candidate.on_row.and_then(|on| stream.ack_to_arrival_ms(on, candidate.trace_n)),
+                inbound_gaps_since_on: stream.inbound_gaps() - self.attack_gaps_at_on.unwrap_or(0),
+                resent_since_on: stream.resent().saturating_sub(self.attack_resent_at_on),
+            };
+            self.command.confirm_attack(&origin, target, candidate.combat_id, timing);
         }
     }
 
@@ -2305,6 +2533,13 @@ impl ActionLoop {
         let buy_req = self.command.take_merchant_buy();
         if let Some((merchant_id, slot)) = buy_req {
             send_shop_buy(stream, gs, merchant_id, slot, None);
+            if self.untagged_buys.len() == UNTAGGED_BUYS_MAX {
+                // A forgotten UI buy could still be echoed: every tagged buy is ambiguous until
+                // the zone changes.
+                self.untagged_buys.pop_front();
+                self.untagged_buys_overflowed = true;
+            }
+            self.untagged_buys.push_back((merchant_id, slot));
         }
 
         // Merchant buy (AWAITED, honest Command-with-result path — POST /v1/merchant/buy, #448):
@@ -6156,6 +6391,21 @@ mod tests {
     /// that stray write must NOT resolve the awaited cast as a bogus `Refused` — the fire-and-forget
     /// never-started `finish_cast` is suppressed while a park exists. The awaited cast stays parked and
     /// only its OWN real outcome resolves it.
+    /// Attack attribution ignores swings near a cast, so every `OP_CastSpell` records its time;
+    /// a cast that never goes out records nothing.
+    #[tokio::test]
+    async fn a_sent_cast_records_when_it_went_out() {
+        let mut nav = new_loop();
+        let (mut stream, _rx) = crate::transport::test_stream(0, 0).await;
+        let mut gs = seed_cast_gs(); // gem 2 real, gem 5 empty
+        nav.command.request_cast(eqoxide_ipc::CastRequest { gem: 5, target_id: None, item_slot: None });
+        nav.drain_cast(&mut stream, &mut gs);
+        assert!(gs.spell_cast_sent_at.is_none());
+        nav.command.request_cast(eqoxide_ipc::CastRequest { gem: 2, target_id: None, item_slot: None });
+        nav.drain_cast(&mut stream, &mut gs);
+        assert!(gs.spell_cast_sent_at.is_some());
+    }
+
     #[tokio::test]
     async fn a_ui_never_started_cast_does_not_resolve_a_parked_awaited_cast() {
         let mut nav = new_loop();

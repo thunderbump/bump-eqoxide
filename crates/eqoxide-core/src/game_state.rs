@@ -1141,6 +1141,8 @@ pub struct CombatRecord {
     /// `None` when the spawn was not known then.
     pub source_name: Option<String>,
     pub target_name: Option<String>,
+    /// The session trace row of the `OP_Damage` it came from, when the packet was traced.
+    pub trace_n: Option<u64>,
     /// `GameState::zone_epoch` when the packet arrived.
     pub zone_epoch: u64,
     pub at: std::time::Instant,
@@ -1271,6 +1273,9 @@ pub enum ServerAck {
     LootOpened { corpse_id: u32, command_id: Option<Arc<str>> },
     /// OP_MoneyOnCorpse refused the loot request for this corpse.
     LootRefused { corpse_id: u32, command_id: Option<Arc<str>>, reason: &'static str },
+    /// Coordination, P1: a tagged loot's reply (opened or refused) arrived while an untagged
+    /// open's late reply could still explain it (`loot_reply_ambiguous`), judged on arrival.
+    LootAmbiguous { corpse_id: u32, command: Arc<str> },
     /// No OP_MoneyOnCorpse arrived in time for this corpse.
     LootOpenTimedOut { corpse_id: u32, command_id: Option<Arc<str>> },
     /// OP_MemorizeSpell put a spell in this gem (`scribing == 1`).
@@ -1741,6 +1746,15 @@ pub struct GameState {
     /// `apply_loot_complete`'s branch 0 and `apply_money_on_corpse`'s stale-ack gate.
     pub loot_defensive_close_at: Option<std::time::Instant>,
 
+    /// Coordination, P1 and design A2.1: an open (legacy or v2) timed out and its defensive close
+    /// has not been acked. While it is unacked the open's reply may still be in flight; once the server's
+    /// `OP_LootComplete` for the close arrives, it has already sent any reply to the open.
+    pub loot_open_unanswered: bool,
+    /// Coordination, P1: the defensive close of an unanswered open was never acked, so
+    /// that open's reply may still arrive. A reply carries no corpse ID, so until this passes, a
+    /// reply cannot be attributed to a tagged loot (design A2.1).
+    pub loot_reply_ambiguous_until: Option<std::time::Instant>,
+
     /// Server echoes that settle a queued HTTP action (#347). Packet handlers are pure and cannot
     /// reach the action tracker, so they record the echo here and `ActionLoop::tick` drains it.
     pub server_acks: Vec<ServerAck>,
@@ -1802,6 +1816,10 @@ pub struct GameState {
     /// (eqemu:zone/spells.cpp@7ab909ee4:7246), so an un-scoped hint would pin a stale, unrelated spell name on the
     /// next failure. (eqoxide#348)
     pub ended_cast_spell: Option<(u32, std::time::Instant)>,
+    /// When the client last sent `OP_CastSpell` (any path). A spell's damage can look like a
+    /// weapon swing (SPA 193 skill attacks send weapon damage types with no spell ID), so attack
+    /// attribution ignores swings near a cast.
+    pub spell_cast_sent_at: Option<std::time::Instant>,
     /// A cast the server has ENDED (OP_ManaChange `keepcasting=0`) but not yet EXPLAINED. Armed
     /// only when a cast was actually in flight; cleared by whichever packet refines it into a real
     /// outcome (memorize=completed / interrupt / message). If nothing refines it within
@@ -2081,6 +2099,9 @@ impl GameState {
         self.loot_end_requested_at = None;
         self.loot_queued_at = None;
         self.loot_defensive_close_at = None;
+        // A late reply from the departed zone's server cannot reach this zone's connection.
+        self.loot_open_unanswered = false;
+        self.loot_reply_ambiguous_until = None;
         // Both are HashMaps keyed by spawn id. Neither is HTTP-exposed; both feed behaviour.
         // `combat_anims` also keys the PLAYER's own id, which is the one id that does NOT change
         // across a zone line — so an un-cleared entry replays the departed zone's swing on the
@@ -2432,6 +2453,11 @@ impl GameState {
     /// returns (or rewards) come back separately as OP_ItemPacket on the cursor.
     pub fn clear_trade_slots(&mut self) {
         self.inventory.retain(|i| !(3000..=3007).contains(&i.slot));
+    }
+
+    /// Coordination, P1: whether a loot reply now could be a timed-out open's late one.
+    pub fn loot_reply_ambiguous(&self) -> bool {
+        self.loot_reply_ambiguous_until.is_some_and(|until| std::time::Instant::now() < until)
     }
 
     pub fn remove_entity(&mut self, spawn_id: u32) {
@@ -4227,6 +4253,27 @@ pub(crate) mod tests {
         assert!(gs.recent_attackers.is_empty(), "recent_attackers");
     }
 
+    /// Coordination, P1: a timed-out open's late reply cannot reach the next zone's connection,
+    /// so neither the unanswered open nor the ambiguity window survives a zone-in.
+    #[test]
+    fn zone_in_ends_the_loot_reply_window() {
+        let mut gs = GameState::new();
+        gs.loot_open_unanswered = true;
+        gs.loot_reply_ambiguous_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+        assert!(gs.loot_reply_ambiguous());
+        gs.begin_zone_in();
+        assert!(!gs.loot_open_unanswered);
+        assert!(!gs.loot_reply_ambiguous());
+    }
+
+    /// The window is a deadline: once it passes, a reply is attributable again.
+    #[test]
+    fn the_loot_reply_window_ends_at_its_deadline() {
+        let mut gs = GameState::new();
+        gs.loot_reply_ambiguous_until = Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+        assert!(!gs.loot_reply_ambiguous());
+    }
+
     /// A saylink choice shaped like the ones `parse_say_links` builds from a real NPC line — the
     /// SAYLINK_ITEM_ID marker and a non-zero `augments[0]` sayid, which is what
     /// `POST /v1/interact/dialogue` actually sends back to the server. Built as a fixture helper so
@@ -4580,14 +4627,14 @@ pub(crate) mod tests {
             target_con: _, target_con_name: _, target_attitude: _,
             target_cleared_reason: _,
             last_consider: _,
-            casting: _, pending_cast_end: _, ended_cast_spell: _, suppress_cast_end: _,
+            casting: _, pending_cast_end: _, ended_cast_spell: _, spell_cast_sent_at: _, suppress_cast_end: _,
             dialogue_choices: _,
             trainer_open: _, trainer_skills: _,
             merchant_open: _, merchant_items: _,
             pet_id: _,
             pending_loot: _, loot_session_active: _, loot_confirmed: _, loot_current_corpse: _, loot_command_id: _,
             loot_last_activity: _, loot_end_requested_at: _, loot_queued_at: _,
-            loot_defensive_close_at: _,
+            loot_defensive_close_at: _, loot_open_unanswered: _, loot_reply_ambiguous_until: _,
             combat_anims: _, recent_attackers: _,
             task_offers: _,
 

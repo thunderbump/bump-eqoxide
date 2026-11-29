@@ -445,6 +445,20 @@ impl Host {
                     _ => Status::Unknown,
                 };
                 let evidence = match status {
+                    Status::Confirmed if event.reason == "attributed_swing" => {
+                        let swing = self.command.take_attack_confirmation(&id);
+                        Some(json!({
+                            "kind": "attributed_swing",
+                            "target_entity": swing.as_ref().map(|swing| swing.target),
+                            "target_command": swing.as_ref().and_then(|swing| swing.target_command.as_deref()),
+                            "combat_id": swing.as_ref().map(|swing| swing.combat_id),
+                            "ack_to_swing_ms": swing.as_ref().and_then(|swing| swing.timing.ack_to_swing_ms),
+                            "loss_since_on": swing.as_ref().map(|swing| json!({
+                                "inbound_gaps": swing.timing.inbound_gaps_since_on,
+                                "resent": swing.timing.resent_since_on,
+                            })),
+                        }))
+                    }
                     Status::Confirmed => Some(json!({"kind":"server_action_receipt","action":event.kind,"detail":event.reason})),
                     Status::AppliedLocal => Some(json!({"kind":event.reason,"cancels":event.related_command.as_deref()})),
                     _ => None,
@@ -688,6 +702,8 @@ impl Host {
                 let camp = explicit_camp || operation.is_camp_toggle();
                 let kind = if camp { "camp" } else if matches!(operation, Operation::Loot { .. }) {
                     "loot"
+                } else if matches!(operation, Operation::Attack { .. }) {
+                    "attack"
                 } else {
                     "headless_command"
                 };
@@ -1009,6 +1025,11 @@ async fn await_outcome<T: serde::Serialize>(
         Ok(Ok(ipc::CommandResult::EvidenceTimedOut)) | Err(_) => (
             Status::Unknown,
             Some("no_server_evidence_within_window".into()),
+            None,
+        ),
+        Ok(Ok(ipc::CommandResult::Ambiguous)) => (
+            Status::Unknown,
+            Some("attribution_ambiguous".into()),
             None,
         ),
     };
@@ -2004,7 +2025,7 @@ mod tests {
         gs.world.entities.insert(7, rat(7, 5.0));
         let swing = |id| CombatRecord { id, source_id: 1, target_id: 7, amount: 3, spell_id: (id == 2).then_some(13),
             damage_type: 1, result: CombatResult::Hit, source_name: Some("Me".into()),
-            target_name: Some("a_rat".into()), zone_epoch: 1, at: Instant::now() };
+            target_name: Some("a_rat".into()), trace_n: None, zone_epoch: 1, at: Instant::now() };
         gs.combat_records.push_back(swing(1));
         gs.combat_records.push_back(swing(2));
         host.update_knowledge(&gs);

@@ -2063,6 +2063,38 @@ pub struct ExplicitAttackOff {
 pub struct AttackWire {
     pub on: bool,
     pub origin: Option<Arc<str>>,
+    /// Bound by the network owner when it sends the on (design A2.4): the target and zone the
+    /// originating attack swings at. Only a swing at this target in this zone can confirm it.
+    pub target: Option<u32>,
+    pub zone_epoch: u64,
+    /// The bound target's name when it was bound: a deleted-and-reused spawn ID is not it.
+    pub target_name: Option<String>,
+    /// The `target` command whose drain set this target, when one did.
+    pub target_command: Option<Arc<str>>,
+    /// Set once, by the first attributed swing.
+    pub confirmation: Option<AttackConfirmation>,
+}
+
+/// The swing that confirmed the originating attack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttackConfirmation {
+    pub command: Arc<str>,
+    pub target: u32,
+    pub combat_id: u64,
+    pub target_command: Option<Arc<str>>,
+    pub timing: AttackSwingTiming,
+}
+
+/// What a consumer needs to judge an attributed swing (coordination, 2026-11-28): the rule
+/// cannot see tail loss, so the evidence reports the loss the session did see.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AttackSwingTiming {
+    /// Milliseconds from the server's cumulative ACK of the on to the swing's arrival.
+    pub ack_to_swing_ms: Option<u64>,
+    /// Inbound sequence gaps the session saw from the on to the confirmation.
+    pub inbound_gaps_since_on: u64,
+    /// Outbound retransmissions the session made from the on to the confirmation.
+    pub resent_since_on: u64,
 }
 
 /// The end of one attributed explicit attack-off.
@@ -2103,6 +2135,9 @@ pub struct CombatSlots {
     /// the `attack` lock when the request is taken, so a reader holding that lock sees it agree
     /// with the slot. Lock order: `attack`, then this.
     pub attack_wire: Arc<Mutex<AttackWire>>,
+    /// Confirmations waiting for the host, kept apart from `attack_wire` so an attack that ends
+    /// before the host reads its verdict still carries its evidence.
+    pub attack_confirmations: Arc<Mutex<Vec<AttackConfirmation>>>,
     pub cast:     CastReq,
     /// The honest awaited-cast slot (A3 Migration 3, #448) — sibling of `cast`. See [`CastAwaitReq`].
     pub cast_await: CastAwaitReq,

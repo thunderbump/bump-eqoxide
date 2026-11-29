@@ -72,6 +72,11 @@ pub struct SessionPacket {
 }
 
 impl SessionPacket {
+    /// When this row was captured, on the session clock: an inbound row's arrival.
+    pub fn at_ms(&self) -> u64 {
+        self.at_ms
+    }
+
     pub fn include_raw_payload(&mut self) {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut hex = String::with_capacity(self.payload.len() * 2);
@@ -223,7 +228,8 @@ impl SessionTrace {
         }
     }
 
-    fn clock_ms(&self, at: Instant) -> u64 {
+    /// `at` on this trace's clock, the one every row's `at_ms` uses.
+    pub fn clock_ms(&self, at: Instant) -> u64 {
         at.saturating_duration_since(self.started).as_millis() as u64
     }
 
@@ -264,6 +270,11 @@ impl SessionTrace {
         let mut state = self.lock_for_recording();
         state.counts.received += 1;
         PacketArrival { n: state.counts.received, at_ms: self.clock_ms(at) }
+    }
+
+    /// The session's transport counts so far.
+    pub fn counts(&self) -> TransportCounts {
+        self.lock_for_recording().counts
     }
 
     pub fn record_sequence_gap(&self) {

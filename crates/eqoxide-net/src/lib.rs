@@ -88,6 +88,74 @@ pub mod testkit {
         action_loop.tick_after_priority(stream, gs, priority_attack);
     }
 
+    /// Deliver a traced inbound packet through the gameplay receive path: apply it, then let the
+    /// action loop observe it, exactly as `run_gameplay_phase` does.
+    pub fn receive_gameplay_packet(
+        action_loop: &mut ActionLoop,
+        stream: &mut EqStream,
+        gs: &mut GameState,
+        opcode: u16,
+        payload: &[u8],
+    ) -> Option<u64> {
+        let packet = stream.capture_fixture_packet(opcode, payload);
+        gameplay::apply_gameplay_packet(stream, gs, &packet);
+        gameplay::observe_gameplay_packet(action_loop, stream, gs, &packet);
+        packet.trace_n
+    }
+
+    /// The server ACKs every reliable packet sent so far, as an `OP_ACK` of the latest sequence,
+    /// recorded as received at `at`.
+    pub fn ack_all_reliable(stream: &mut EqStream, at: std::time::Instant) {
+        stream.ack_all_for_fixture(at);
+    }
+
+    /// Let the riposte hold pass, then run the tick's attack-evidence step.
+    pub fn settle_attack_evidence(action_loop: &mut ActionLoop, stream: &EqStream, gs: &GameState) {
+        action_loop.age_attack_candidate(std::time::Duration::from_secs(1));
+        action_loop.settle_attack_evidence(stream, gs);
+    }
+
+    /// The server OutOfOrder-ACKs every reliable packet sent so far (received, behind a gap),
+    /// with any ACK time recorded dated `at`.
+    pub fn out_of_order_ack_all(stream: &mut EqStream, at: std::time::Instant) {
+        stream.out_of_order_ack_all_for_fixture(at);
+    }
+
+    /// An inbound hole is open: a later packet waits in the reorder buffer for a missing one.
+    pub fn open_inbound_hole(stream: &mut EqStream) {
+        stream.open_inbound_hole_for_fixture();
+    }
+
+    /// The transport saw a new run of missing inbound sequences.
+    pub fn note_inbound_gap(stream: &mut EqStream) {
+        stream.note_inbound_gap_for_fixture();
+    }
+
+    /// Age the swing held for a riposte notice past the hold, without settling it.
+    pub fn age_attack_candidate(action_loop: &mut ActionLoop) {
+        action_loop.age_attack_candidate(std::time::Duration::from_secs(1));
+    }
+
+    /// Run the tick's attack-evidence step without letting the riposte hold pass.
+    pub fn settle_attack_evidence_now(action_loop: &mut ActionLoop, stream: &EqStream, gs: &GameState) {
+        action_loop.settle_attack_evidence(stream, gs);
+    }
+
+    /// Deliver a traced shop reply the way `run_gameplay_phase` does: apply it, then let the
+    /// action loop settle any awaited merchant open or buy.
+    pub fn receive_shop_packet(
+        action_loop: &mut ActionLoop,
+        stream: &mut EqStream,
+        gs: &mut GameState,
+        opcode: u16,
+        payload: &[u8],
+    ) -> Option<u64> {
+        let packet = stream.capture_fixture_packet(opcode, payload);
+        gameplay::apply_gameplay_packet(stream, gs, &packet);
+        action_loop.observe_shop_packet(stream, gs, &packet);
+        packet.trace_n
+    }
+
     #[derive(Default)]
     pub struct LootFixture(crate::corpse_loot::CorpseLoot);
 
@@ -102,10 +170,11 @@ pub mod testkit {
             self.0.observe(gs, &packet, std::time::Instant::now());
         }
 
-        pub fn receive_traced(&mut self, stream: &mut EqStream, gs: &mut GameState, opcode: u16, payload: &[u8]) {
+        pub fn receive_traced(&mut self, stream: &mut EqStream, gs: &mut GameState, opcode: u16, payload: &[u8]) -> Option<u64> {
             let packet = stream.capture_fixture_packet(opcode, payload);
             gameplay::apply_gameplay_packet(stream, gs, &packet);
             self.0.observe(gs, &packet, std::time::Instant::now());
+            packet.trace_n
         }
 
         pub fn receive_catalog_item(&mut self, gs: &mut GameState) {
