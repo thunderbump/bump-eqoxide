@@ -2531,6 +2531,24 @@ async fn a_shop_end_with_a_ui_buy_unanswered_is_ambiguous() {
     session.assert_outcome("buy", Status::Unknown, "attribution_ambiguous");
 }
 
+/// Past the memory bound for unanswered UI buys, a forgotten one could still be echoed: a tagged
+/// buy is ambiguous until the zone changes.
+#[tokio::test]
+async fn a_tagged_buy_after_the_ui_buy_memory_overflows_is_ambiguous() {
+    let mut session = Session::new().await;
+    for slot in 0..33 {
+        assert!(session.host.command.request_merchant_buy(8, 100 + slot));
+        session.drain();
+    }
+    session.dispatch("buy", json!({"kind":"buy","slot":2,"quantity":1})).await;
+    session.drain();
+    receive_shop_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
+        OP_SHOP_PLAYER_BUY, &buy_echo());
+    let completion = session.host.completions.1.recv().await.unwrap();
+    session.host.apply_completion(completion);
+    session.assert_outcome("buy", Status::Unknown, "attribution_ambiguous");
+}
+
 /// A UI buy in the departed zone cannot be answered in this one.
 #[tokio::test]
 async fn a_zone_change_forgets_ui_buys() {

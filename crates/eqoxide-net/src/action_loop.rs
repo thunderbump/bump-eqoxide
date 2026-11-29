@@ -556,6 +556,8 @@ pub struct ActionLoop {
     /// be theirs until it arrives. A refusal can be silent, so some are never answered: they
     /// clear at a zone change. Bounded by `UNTAGGED_BUYS_MAX`, oldest dropped.
     untagged_buys:    std::collections::VecDeque<(u32, u32)>,
+    /// `untagged_buys` dropped an entry in this zone, so any echo could be a forgotten UI buy's.
+    untagged_buys_overflowed: bool,
     /// The entity the last target drain set, and the `target` command that set it (`None` for a
     /// UI or v1 target, or an automatic one).
     target_owner: Option<(u32, Option<std::sync::Arc<str>>)>,
@@ -750,6 +752,7 @@ impl ActionLoop {
             pending_cast: None,
             reaped_buy_keys: Vec::new(),
             untagged_buys: std::collections::VecDeque::new(),
+            untagged_buys_overflowed: false,
             target_owner: None,
             attack_candidate: None,
             attack_gaps_at_on: None,
@@ -975,6 +978,10 @@ impl ActionLoop {
         // A tagged buy shares its echo key with any recent UI buy of the same merchant and slot,
         // and the echo has no token: it is the UI buy's as plausibly as this one's. Design A2.1
         // (and coordination, P3): neither is attributable, so the tagged buy is `unknown`.
+        if pb.command.is_some() && self.untagged_buys_overflowed {
+            let _ = pb.tx.send(eqoxide_command::CommandResult::Ambiguous);
+            return;
+        }
         if pb.command.is_some() {
             if let Some(i) = self.untagged_buys.iter().position(|key| *key == (echo_merchant, echo_slot)) {
                 self.untagged_buys.remove(i);
@@ -998,7 +1005,7 @@ impl ActionLoop {
     /// shop end could be its refusal (P3).
     pub fn fulfill_buy_refused(&mut self) {
         if let Some(pb) = self.pending_buy.take() {
-            let result = if pb.command.is_some() && !self.untagged_buys.is_empty() {
+            let result = if pb.command.is_some() && (!self.untagged_buys.is_empty() || self.untagged_buys_overflowed) {
                 eqoxide_command::CommandResult::Ambiguous
             } else if pb.command.is_some() {
                 eqoxide_command::CommandResult::Unconfirmed
@@ -1452,6 +1459,7 @@ impl ActionLoop {
             self.reap_pending_buy();
             // The departed zone's merchant can no longer echo a UI buy here.
             self.untagged_buys.clear();
+            self.untagged_buys_overflowed = false;
             // eqoxide#479: same reasoning for an awaited merchant open still parked across the
             // crossing — the merchant is in the OLD zone, no OP_ShopRequest echo can ever arrive now.
             self.reap_pending_open();
@@ -2526,7 +2534,10 @@ impl ActionLoop {
         if let Some((merchant_id, slot)) = buy_req {
             send_shop_buy(stream, gs, merchant_id, slot, None);
             if self.untagged_buys.len() == UNTAGGED_BUYS_MAX {
+                // A forgotten UI buy could still be echoed: every tagged buy is ambiguous until
+                // the zone changes.
                 self.untagged_buys.pop_front();
+                self.untagged_buys_overflowed = true;
             }
             self.untagged_buys.push_back((merchant_id, slot));
         }
