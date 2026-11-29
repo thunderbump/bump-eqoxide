@@ -7,7 +7,7 @@ use axum::{
     http::{Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::get,
     Json, Router,
 };
 use eqoxide_net::packet_telemetry::SessionTrace;
@@ -20,9 +20,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
-
-#[path = "control_wait.rs"]
-mod wait;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -333,7 +330,7 @@ struct Entry {
     /// Digest of the canonical JSON payload, taken before f32 conversion, so a changed retry is
     /// caught the same way whether the receipt is retained or already evicted.
     payload: [u8; 16],
-    receipt: Arc<CommandReceipt>,
+    receipt: CommandReceipt,
     claim: Option<Arc<ClaimSlot>>,
     mailbox_busy: bool,
     /// The newest event cursor right after this command's admission event, for replays.
@@ -375,8 +372,7 @@ struct Journal {
     /// The session is over: nothing is admitted, safety commands included.
     closed: bool,
     revision: u64,
-    state: Arc<Value>,
-    state_bytes: usize,
+    state: Value,
     entries: HashMap<String, Entry>,
     /// Non-terminal entries. Bounded by `LIVE_LIMIT` for ordinary work, together with `owing`.
     live: HashSet<String>,
@@ -396,8 +392,7 @@ struct Journal {
     priority: VecDeque<String>,
     ordinary: VecDeque<String>,
     sequence: u64,
-    events: VecDeque<(u64, Arc<PlayerEvent>)>,
-    wait_history: wait::History,
+    events: VecDeque<(u64, PlayerEvent)>,
 }
 
 /// At most this many receipts may be non-terminal or owe a completion when an ordinary command is
@@ -417,15 +412,6 @@ struct Shared {
     mutation: Mutex<()>,
     journal: Mutex<Journal>,
     changed: watch::Sender<u64>,
-    wait_changed: watch::Sender<u64>,
-    wait_slots: Arc<tokio::sync::Semaphore>,
-    wait_worker: wait::Worker,
-    #[cfg(test)]
-    wait_inline: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
-    wait_probe: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
-    wait_evaluations: std::sync::atomic::AtomicUsize,
 }
 
 /// Clones share one journal and one action queue. A command ID is never reusable in a session:
@@ -472,7 +458,6 @@ impl Control {
             return Err("journal and event capacities must be positive".into());
         }
         let (changed, _) = watch::channel(0);
-        let (wait_changed, _) = watch::channel(0);
         Ok(Self {
             packet_trace: SessionTrace::new(started),
             shared: Arc::new(Shared {
@@ -484,23 +469,13 @@ impl Control {
                 event_capacity,
                 started,
                 changed,
-                wait_changed,
-                wait_slots: Arc::new(tokio::sync::Semaphore::new(wait::WAIT_LIMIT)),
-                wait_worker: wait::Worker::default(),
-                #[cfg(test)]
-                wait_inline: std::sync::atomic::AtomicBool::new(false),
-                #[cfg(test)]
-                wait_probe: Mutex::new(None),
-                #[cfg(test)]
-                wait_evaluations: std::sync::atomic::AtomicUsize::new(0),
                 mutation: Mutex::new(()),
                 journal: Mutex::new(Journal {
                     zone_epoch: 0,
                     ready: false,
                     dead: false,
                     revision: 0,
-                    state: Arc::new(json!({"phase":"starting","transactions_blocked_until_relog":false,"transactions_blocked_by":null})),
-                    state_bytes: 1024,
+                    state: json!({"phase":"starting","transactions_blocked_until_relog":false,"transactions_blocked_by":null}),
                     entries: HashMap::new(),
                     live: HashSet::new(),
                     owing: HashSet::new(),
@@ -516,7 +491,6 @@ impl Control {
                     ordinary: VecDeque::new(),
                     sequence: 0,
                     events: VecDeque::new(),
-                    wait_history: wait::History::default(),
                 }),
             }),
         })
@@ -533,10 +507,6 @@ impl Control {
             .route("/v2/player/commands/:id", get(get_command).put(put_command))
             .route("/v2/player/events", get(get_events))
             .route("/v2/player/packets", get(get_packets))
-            .route(
-                "/v2/player/wait",
-                post(wait::post_wait),
-            )
             .layer(DefaultBodyLimit::max(16 * 1024))
             .layer(middleware::from_fn_with_state(self.clone(), authenticate))
             .with_state(self.clone())
@@ -558,7 +528,6 @@ impl Control {
         if !state.is_object() {
             return Err("state must be a JSON object".into());
         }
-        let state_bytes = wait::value_charge(&state);
         let _mutation = self.mutation();
         let mut journal = self.journal();
         if zone_epoch < journal.zone_epoch {
@@ -568,10 +537,8 @@ impl Control {
             journal = self.fence(journal, "zone_epoch_changed", |op| !op.spans_fences());
             journal.zone_epoch = zone_epoch;
         }
-        journal.state = Arc::new(state);
-        journal.state_bytes = state_bytes;
+        journal.state = state;
         journal.revision += 1;
-        self.publish_wait_frame(&mut journal, None, None);
         Ok(())
     }
 
@@ -584,7 +551,6 @@ impl Control {
         if zone_epoch != journal.zone_epoch {
             journal = self.fence(journal, "zone_epoch_changed", |op| !op.spans_fences());
             journal.zone_epoch = zone_epoch;
-            self.publish_wait_frame(&mut journal, None, None);
         }
         Ok(())
     }
@@ -676,8 +642,22 @@ impl Control {
     }
 
     pub fn state(&self) -> Value {
-        let snapshot = wait::StateSnapshot::capture(&self.journal(), self.now_ms());
-        snapshot.view(&self.shared.session).into_value()
+        let journal = self.shared.journal.lock().unwrap();
+        let mut state = journal.state.clone();
+        let object = state.as_object_mut().unwrap();
+        object.insert("session".into(), json!(self.shared.session));
+        object.insert("zone_epoch".into(), json!(journal.zone_epoch));
+        object.insert("revision".into(), json!(journal.revision));
+        object.insert("event_cursor".into(), json!(self.cursor(journal.sequence)));
+        // The clock at read time, so no `*_at_ms` in a receipt or event can be newer than it.
+        object.insert("clock_ms".into(), json!(self.now_ms()));
+        let blocked = journal.inventory_uncertainty.as_ref()
+            .filter(|block| block.claim.inventory_send() == InventorySend::Accepted);
+        object.insert("transactions_blocked_until_relog".into(), json!(blocked.is_some()));
+        object.insert("transactions_blocked_by".into(), json!(blocked.map(|block| {
+            json!({"command":block.command,"reason":block.reason})
+        })));
+        state
     }
 
     /// Drain once per host tick, then recheck observed revisions before executing each command.
@@ -808,14 +788,13 @@ impl Control {
         }
         fields.insert("at_ms".into(), json!(now_ms));
         let completion = Value::Object(fields);
-        let receipt = Arc::make_mut(&mut entry.receipt);
-        receipt.completion = Some(completion.clone());
-        receipt.completion_pending = Some(false);
+        entry.receipt.completion = Some(completion.clone());
+        entry.receipt.completion_pending = Some(false);
         if journal.owing.remove(id) {
             journal.retained.push_back(id.to_owned());
             self.evict_locked(&mut journal);
         }
-        self.record_event(&mut journal, json!({"kind":"command_completed","command_id":id,"completion":completion}), Some(id));
+        self.event_locked(&mut journal, json!({"kind":"command_completed","command_id":id,"completion":completion}));
         Ok(completion)
     }
 
@@ -870,7 +849,7 @@ impl Control {
         let entry = journal.entries.get_mut(id).ok_or("unknown command id")?;
         let previous = entry.receipt.status;
         if previous == status && entry.receipt.reason == reason && entry.receipt.evidence == evidence {
-            return Ok((*entry.receipt).clone());
+            return Ok(entry.receipt.clone());
         }
         // A terminal receipt never changes (design A2.2): only `accepted` and `sent` move on.
         let allowed = match previous {
@@ -881,21 +860,20 @@ impl Control {
         if !allowed {
             return Err("invalid command status transition".into());
         }
-        let receipt = Arc::make_mut(&mut entry.receipt);
-        receipt.status = status;
-        receipt.terminal = status.terminal();
-        receipt.reason = reason;
-        receipt.evidence = evidence;
-        receipt.detail = detail;
-        receipt.updated_at_ms = now_ms;
+        entry.receipt.status = status;
+        entry.receipt.terminal = status.terminal();
+        entry.receipt.reason = reason;
+        entry.receipt.evidence = evidence;
+        entry.receipt.detail = detail;
+        entry.receipt.updated_at_ms = now_ms;
         if owes_completion {
-            receipt.completion_pending = Some(true);
+            entry.receipt.completion_pending = Some(true);
         }
-        let next = receipt.clone();
+        let next = entry.receipt.clone();
         if next.terminal {
             self.retire_locked(&mut journal, id, parcel_buy_ambiguous);
         }
-        self.record_event(&mut journal, json!({"kind":"command","command":next}), Some(id));
+        self.event_locked(&mut journal, json!({"kind":"command","command":next}));
         Ok(next)
     }
 
@@ -927,7 +905,7 @@ impl Control {
             .unwrap()
             .entries
             .get(id)
-            .map(|e| (*e.receipt).clone())
+            .map(|e| e.receipt.clone())
     }
 
     /// Identities consumed from the ordinary space, for tests.
@@ -968,7 +946,7 @@ impl Control {
     fn lookup(&self, id: &str) -> Result<CommandReceipt, ApiError> {
         let journal = self.shared.journal.lock().unwrap();
         if let Some(entry) = journal.entries.get(id) {
-            return Ok((*entry.receipt).clone());
+            return Ok(entry.receipt.clone());
         }
         match journal.tombstones.get(&digest(id.as_bytes())) {
             Some(tomb) => Err(expired(tomb)),
@@ -1014,11 +992,10 @@ impl Control {
         while journal.retained.len() > self.shared.retain_capacity {
             let Some(old) = journal.retained.pop_front() else { break };
             if let Some(entry) = journal.entries.remove(&old) {
-                journal.wait_history.evicted(&old);
                 journal.tombstones.insert(digest(old.as_bytes()), Tombstone {
                     payload: entry.payload,
                     status: entry.receipt.status,
-                    reason: entry.receipt.reason.clone(),
+                    reason: entry.receipt.reason,
                 });
             }
         }
@@ -1029,31 +1006,22 @@ impl Control {
     }
 
     fn event_locked(&self, journal: &mut Journal, event: Value) -> String {
-        self.record_event(journal, event, None)
-    }
-
-    fn record_event(&self, journal: &mut Journal, event: Value, command: Option<&str>) -> String {
         journal.sequence += 1;
         let cursor = self.cursor(journal.sequence);
-        let event = Arc::new(PlayerEvent { cursor: cursor.clone(), at_ms: self.now_ms(), event });
-        journal.events.push_back((journal.sequence, event.clone()));
+        let at_ms = self.now_ms();
+        journal.events.push_back((
+            journal.sequence,
+            PlayerEvent {
+                cursor: cursor.clone(),
+                at_ms,
+                event,
+            },
+        ));
         while journal.events.len() > self.shared.event_capacity {
             journal.events.pop_front();
         }
-        let receipt = command.and_then(|id| journal.entries.get(id)).map(|entry| entry.receipt.clone());
-        self.publish_wait_frame(journal, Some(event), receipt);
         self.shared.changed.send_replace(journal.sequence);
         cursor
-    }
-
-    fn publish_wait_frame(
-        &self, journal: &mut Journal, event: Option<Arc<PlayerEvent>>, receipt: Option<Arc<CommandReceipt>>,
-    ) {
-        if journal.wait_history.active() {
-            let state = wait::StateSnapshot::capture(journal, self.now_ms());
-            let serial = journal.wait_history.push(state, event, receipt);
-            self.shared.wait_changed.send_replace(serial);
-        }
     }
 
     /// Fences touch only non-terminal receipts (design A2.2). Never-dispatched work is refused;
@@ -1117,19 +1085,18 @@ impl Control {
             ClaimState::Cancelled(reason) => (CommandStatus::Refused, reason),
             _ => (CommandStatus::Unknown, reason),
         };
-        let receipt = Arc::make_mut(&mut entry.receipt);
-        receipt.status = status;
-        receipt.terminal = true;
-        receipt.reason = Some(reason.into());
-        receipt.evidence = if attack_off && status == CommandStatus::Refused {
+        entry.receipt.status = status;
+        entry.receipt.terminal = true;
+        entry.receipt.reason = Some(reason.into());
+        entry.receipt.evidence = if attack_off && status == CommandStatus::Refused {
             Some(attack_off_not_sent())
         } else {
-            Self::with_packets(receipt.evidence.take(), packets)
+            Self::with_packets(entry.receipt.evidence.take(), packets)
         };
-        receipt.updated_at_ms = self.now_ms();
-        let receipt = receipt.clone();
+        entry.receipt.updated_at_ms = self.now_ms();
+        let receipt = entry.receipt.clone();
         self.retire_locked(&mut journal, id, false);
-        self.record_event(&mut journal, json!({"kind":"command","command":receipt}), Some(id));
+        self.event_locked(&mut journal, json!({"kind":"command","command":receipt}));
     }
 
     fn with_packets(evidence: Option<Value>, packets: &[u64]) -> Option<Value> {
@@ -1153,12 +1120,11 @@ impl Control {
         {
             return;
         }
-        let receipt = Arc::make_mut(&mut entry.receipt);
-        receipt.status = CommandStatus::Sent;
-        receipt.evidence = Self::with_packets(None, &packets[..1]);
-        receipt.updated_at_ms = self.now_ms();
-        let receipt = receipt.clone();
-        self.record_event(journal, json!({"kind":"command","command":receipt}), Some(id));
+        entry.receipt.status = CommandStatus::Sent;
+        entry.receipt.evidence = Self::with_packets(None, &packets[..1]);
+        entry.receipt.updated_at_ms = self.now_ms();
+        let receipt = entry.receipt.clone();
+        self.event_locked(journal, json!({"kind":"command","command":receipt}));
     }
 
     fn conflict(journal: &Journal, operation: &Operation) -> Option<&'static str> {
@@ -1199,7 +1165,7 @@ impl Control {
         let now_ms = self.now_ms();
         if let Some(existing) = journal.entries.get(&id) {
             return if existing.payload == payload {
-                Ok((StatusCode::OK, (*existing.receipt).clone(), existing.event_cursor.clone()))
+                Ok((StatusCode::OK, existing.receipt.clone(), existing.event_cursor.clone()))
             } else {
                 Err(changed_payload())
             };
@@ -1325,18 +1291,18 @@ impl Control {
                 mailbox_busy: false,
                 request: Some(request),
                 payload,
-                receipt: Arc::new(receipt.clone()),
+                receipt: receipt.clone(),
                 event_cursor: String::new(),
             },
         );
+        let cursor = self.event_locked(&mut journal, json!({"kind":"command","command":receipt}));
+        if let Some(entry) = journal.entries.get_mut(&id) {
+            entry.event_cursor = cursor.clone();
+        }
         if status != CommandStatus::Accepted {
             // Terminal at birth: straight into the eviction queue, never live.
             journal.live.insert(id.clone());
             self.retire_locked(&mut journal, &id, false);
-        }
-        let cursor = self.record_event(&mut journal, json!({"kind":"command","command":receipt}), Some(&id));
-        if let Some(entry) = journal.entries.get_mut(&id) {
-            entry.event_cursor = cursor.clone();
         }
         Ok((
             if status == CommandStatus::Accepted {
@@ -1363,7 +1329,7 @@ impl Control {
                 .events
                 .iter()
                 .filter(|(seq, _)| *seq > after)
-                .map(|(_, e)| (**e).clone())
+                .map(|(_, e)| e.clone())
                 .collect(),
             cursor: self.cursor(journal.sequence),
             gap,
@@ -1458,19 +1424,6 @@ async fn get_command(
     control.lookup(&id).map(Json)
 }
 
-fn json_content_type(headers: &axum::http::HeaderMap) -> bool {
-    headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<mime::Mime>().ok())
-        // Exactly the test axum's `Json` extractor applies: `application/json` or
-        // `application/*+json`, parameters parsed (quoted values included), lists rejected.
-        .is_some_and(|m| {
-            m.type_() == mime::APPLICATION
-                && (m.subtype() == mime::JSON || m.suffix().is_some_and(|s| s == mime::JSON))
-        })
-}
-
 /// The receipt, plus `event_cursor`: the newest cursor once the command was recorded, so a wait
 /// on its events can pass it as `after` and miss nothing.
 async fn put_command(
@@ -1483,7 +1436,17 @@ async fn put_command(
     if !valid_command_id(&id) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_command_id".into(), None));
     }
-    let json = json_content_type(request.headers());
+    let json = request
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<mime::Mime>().ok())
+        // Exactly the test axum's `Json` extractor applies: `application/json` or
+        // `application/*+json`, parameters parsed (quoted values included), lists rejected.
+        .is_some_and(|m| {
+            m.type_() == mime::APPLICATION
+                && (m.subtype() == mime::JSON || m.suffix().is_some_and(|s| s == mime::JSON))
+        });
     if !json {
         return Err(ApiError(StatusCode::UNSUPPORTED_MEDIA_TYPE, "content_type_must_be_application_json".into(), None));
     }

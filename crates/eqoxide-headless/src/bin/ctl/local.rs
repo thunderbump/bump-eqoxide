@@ -47,11 +47,17 @@ impl Credentials {
 
     fn redact_fields(&self, body: &mut Value, diagnostic: bool) {
         match body {
+            Value::String(text) if text == &self.token || text == &self.account.password => {
+                *body = self.redaction();
+            }
             Value::String(text) if diagnostic => {
                 for credential in [&self.token, &self.account.password, &self.account.username] {
                     if !credential.is_empty() {
                         *text = text.replace(credential, "[redacted]");
                     }
+                }
+                if text.contains(&self.token) || text.contains(&self.account.password) {
+                    *body = self.redaction();
                 }
             }
             Value::Array(values) => values
@@ -72,6 +78,15 @@ impl Credentials {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn redaction(&self) -> Value {
+        let marker = "[redacted]";
+        if marker.contains(&self.token) || marker.contains(&self.account.password) {
+            Value::Null
+        } else {
+            json!(marker)
         }
     }
 }
@@ -641,6 +656,32 @@ fn proc_start_time(pid: u32) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a9_redacts_exact_credentials_in_machine_fields_and_arrays() {
+        let token = "b1".repeat(32);
+        let credentials = Credentials {
+            token: token.clone(),
+            account: Account {
+                username: "camp".into(),
+                password: token.clone(),
+            },
+        };
+        let path = format!("/private/{token}/run");
+        let mut output = json!({
+            "reason":"camp","id":token,"dir":path,"cursor":token,"resume":["--resume",token],
+            "detail":{"message":format!("unexpected {token}"),"code":"invalid_operation"}
+        });
+        credentials.redact(&mut output);
+        assert_eq!(
+            output,
+            json!({
+                "reason":"camp","id":"[redacted]","dir":path,"cursor":"[redacted]",
+                "resume":["--resume","[redacted]"],
+                "detail":{"message":"unexpected [redacted]","code":"invalid_operation"}
+            })
+        );
+    }
 
     #[test]
     fn a9_client_log_is_created_private_before_chmod() {

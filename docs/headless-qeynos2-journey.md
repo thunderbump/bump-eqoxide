@@ -1,10 +1,14 @@
 # Qeynos2 journey with the headless CLI
 
-This example uses the dry route in the [native Qeynos2 map fixture](../crates/eqoxide-headless/tests/native_qeynos_route.rs).
-Use a disposable character in the ordinary spawn room with native zone maps and a mode-0600
+This staged example uses the dry route in the [native Qeynos2 map fixture](../crates/eqoxide-headless/tests/native_qeynos_route.rs).
+Use a disposable character in the ordinary spawn room, native zone maps, and a mode-0600
 account file containing `{"username":"…","password":"…"}`. Set `CTL` to the
 `eqoxide-headless-ctl` binary beside `eqoxide-headless` after running `scripts/build-headless`.
 The shell examples use `jq` and Bash.
+
+Run each stage only after confirming the previous result. Predicate waits are deferred to
+central-6ly1.14. An event long-poll can return a page as soon as any event arrives, so a page
+without the desired event leaves the result unknown. It does not establish a command failure.
 
 ```bash
 set -euo pipefail
@@ -14,90 +18,118 @@ run=$("$CTL" launch --account "$ACCOUNT" --login "$LOGIN_HOST_PORT" \
   --character "$CHARACTER" --maps "$MAPS")
 dir=$(jq -er .dir <<<"$run")
 
-command_id() {
-  "$CTL" command --dir "$dir" "$@" | jq -er .id
+submit() {
+  "$CTL" command --dir "$dir" "$@"
 }
 
-await() {
-  "$CTL" wait --dir "$dir" "$1" --timeout-ms "${2:-10000}" |
-    jq -e 'if .result == "satisfied" then . else error(.result + ": " + (.detail // "")) end'
+events_after() {
+  local cursor
+  cursor=$(jq -er .event_cursor <<<"$1")
+  "$CTL" events --dir "$dir" --after "$cursor" --wait 10
 }
 
-completed() {
-  await "$(jq -nc --arg id "$1" --arg result "$2" \
-    '{command:$id,completed:true,result:$result}')"
+observe_completion() {
+  local id
+  id=$(jq -er .id <<<"$1")
+  events_after "$1" | jq -e --arg id "$id" --arg result "$2" '
+    select(.gap == false) | .events[].event |
+    select(.kind == "command_completed" and .command_id == $id and .completion.result == $result)'
 }
 
-status_is() {
-  await "$(jq -nc --arg id "$1" --arg status "$2" '{command:$id,status:[$status]}')"
-}
-
-await '{"all":[
-  {"state":{"pointer":"/phase","eq":"ready"}},
-  {"state":{"pointer":"/zone/name","eq":"qeynos2"}},
-  {"state":{"pointer":"/self/on_ground","eq":true}},
-  {"state":{"pointer":"/self/in_water","eq":false}}
-]}' >/dev/null
+"$CTL" state --dir "$dir" | jq -e '
+  .phase == "ready" and .zone.name == "qeynos2" and
+  .self.on_ground and (.self.in_water == false)'
 ```
 
-The census checks idle traffic, motion, facing, jump and landing, targeting, attack renewal and
-expiry, posture changes and camp. It also injects zone changes, death and obstructed movement
-through fixtures. The following steps use the dry route and an observed nearby NPC. The
-[census](../crates/eqoxide-headless/src/runtime_census_tests.rs) pins the packet counts for
-the injected cases.
+## Motion and facing
+
+Each observation below fetches one event page from the command's admission cursor. Continue
+only when the page shows the expected completion. If the observation has no match or reports
+a gap, stop this sequence. Inspect the saved receipt and events before continuing with the next
+leg. Issuing the same operation under a fresh command ID would start a new action.
 
 ```bash
-completed "$(command_id goto '{"x":296,"y":329,"timeout_ms":8000}')" arrived >/dev/null
-completed "$(command_id goto '{"x":270,"y":329,"timeout_ms":8000}')" arrived >/dev/null
-completed "$(command_id goto '{"x":270,"y":366,"timeout_ms":8000}')" arrived >/dev/null
-completed "$(command_id goto '{"x":340,"y":366,"timeout_ms":8000}')" arrived >/dev/null
-completed "$(command_id face '{"heading":90}')" heading_sent >/dev/null
+waypoint=$(submit goto '{"x":296,"y":329,"timeout_ms":8000}')
+observe_completion "$waypoint" arrived
+waypoint=$(submit goto '{"x":270,"y":329,"timeout_ms":8000}')
+observe_completion "$waypoint" arrived
+waypoint=$(submit goto '{"x":270,"y":366,"timeout_ms":8000}')
+observe_completion "$waypoint" arrived
+waypoint=$(submit goto '{"x":340,"y":366,"timeout_ms":8000}')
+observe_completion "$waypoint" arrived
+facing=$(submit face '{"heading":90}')
+observe_completion "$facing" heading_sent
+```
 
-# On clear ground, exercise a short manual movement lease.
-completed "$(command_id move_for '{"east":-1,"north":0,"duration_ms":100}')" expired >/dev/null
+On clear ground, the same observation can check the end of a short manual movement lease.
 
-# Take a fresh look at received NPCs and select a disposable test target in melee range.
+```bash
+movement=$(submit move_for '{"east":-1,"north":0,"duration_ms":100}')
+observe_completion "$movement" expired
+```
+
+## Target, attack, and posture
+
+Read the nearby roster and set `NPC_ID` to a disposable test NPC in melee range.
+
+```bash
 "$CTL" state --dir "$dir" | jq '.nearby.entities[] | select(.npc and (.dead | not))'
+target=$(submit target "$(jq -nc --argjson id "$NPC_ID" '{entity_id:$id}')")
+events_after "$target"
+"$CTL" state --dir "$dir" | jq -e --argjson npc "$NPC_ID" '.self.target_id == $npc'
 ```
 
-Set `NPC_ID` to the selected entity's ID before running the attack phase.
+Confirm the target receipt reached its documented `unknown` outcome and the state snapshot
+shows the expected target before starting an attack. A target command has no server receipt.
+Run the renewal only while the original attack is still on. The state reads below are point
+observations, so issue each operation only when its prerequisite is visible.
 
 ```bash
-target=$(command_id target "$(jq -nc --argjson id "$NPC_ID" '{entity_id:$id}')")
-await "$(jq -nc --arg id "$target" --argjson npc "$NPC_ID" '{all:[
-  {command:$id,status:["unknown"]},
-  {state:{pointer:"/self/target_id",eq:$npc}}
-]}')" >/dev/null
-
-attack=$(command_id attack '{"lease_ms":5000}')
-await '{"state":{"pointer":"/self/attack_on","eq":true}}' >/dev/null
-status_is "$(command_id attack '{"lease_ms":500}')" applied_local >/dev/null
-await "$(jq -nc --arg id "$attack" '{all:[
-  {command:$id,status:["confirmed","unknown"]},
-  {state:{pointer:"/self/attack_on",eq:false}}
-]}')" >/dev/null
-status_is "$(command_id attack_off)" applied_local >/dev/null
-
-command_id sit >/dev/null
-await '{"state":{"pointer":"/self/sitting","eq":true}}' >/dev/null
-command_id stand >/dev/null
-await '{"state":{"pointer":"/self/sitting","eq":false}}' >/dev/null
+attack=$(submit attack '{"lease_ms":5000}')
+"$CTL" state --dir "$dir" | jq -e '.self.attack_on == true'
+renewal=$(submit attack '{"lease_ms":500}')
+events_after "$renewal"
 ```
 
-Camp starts the ordinary camp timer. Wait for the supervisor's A6 exit record and check that
-it names the camp command.
+Check that the renewal reached `applied_local`. The original attack can end `confirmed` or
+`unknown`. An `unknown` attack supplies no evidence of a swing. Once a state read after
+expiry shows `attack_on: false`, exercise explicit attack-off and the posture changes.
+Check the receipt event after attack-off and the state after each posture change before proceeding.
 
 ```bash
-camp_id=$(command_id camp)
+"$CTL" state --dir "$dir" | jq -e '.self.attack_on == false'
+off=$(submit attack_off)
+events_after "$off"
+submit sit
+"$CTL" state --dir "$dir" | jq -e '.self.sitting == true'
+submit stand
+"$CTL" state --dir "$dir" | jq -e '.self.sitting == false'
+```
+
+## Camp
+
+Camp starts the ordinary camp timer. `wait-exit` blocks for the supervisor's local A6 record
+and verifies that the client exited for the camp command.
+
+```bash
+camp=$(submit camp)
+camp_id=$(jq -er .id <<<"$camp")
 "$CTL" wait-exit --dir "$dir" --timeout-ms 45000 |
   jq -e --arg id "$camp_id" '.status == "camped" and .command_id == $id'
 ```
 
-To end the fixture immediately, use `stop` in place of `camp`. The client handles SIGTERM as
-a normal logout.
+Use `stop` in place of camp to request immediate logout by SIGTERM.
 
-A successful command PUT records admission. Use a completion wait for motion, a status wait
-for a particular receipt status, or a state wait for an observed effect such as posture.
-`target` has no server receipt, so the example requires both the documented `unknown` status
-and the published target ID. An `unknown` attack alone supplies no evidence of a swing.
-See [terminal outcomes](headless-player.md#terminal-outcomes-by-operation) for the operation rules.
+## Steps that still need predicate waits
+
+An unattended version still needs central-6ly1.14 to wait across unrelated event pages for
+each goto arrival, facing completion, and movement lease expiry. It also needs a predicate
+wait for target settlement plus published target state, attack-on before renewal, renewal
+and attack-off receipt settlement, attack lease expiry, and the sit/stand state transitions.
+The initial post-launch state can be checked once. Waiting for that ready, dry, grounded
+Qeynos2 condition to become true would also require a predicate wait. Camp can already be
+verified end to end with `wait-exit`.
+
+See the [terminal outcomes reference](headless-player.md#terminal-outcomes-by-operation)
+for the operation rules and the [census](../crates/eqoxide-headless/src/runtime_census_tests.rs)
+for fixture packet counts.

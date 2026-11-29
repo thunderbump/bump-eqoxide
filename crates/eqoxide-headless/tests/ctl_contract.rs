@@ -479,7 +479,6 @@ async fn stub(State(stub): State<Stub>, request: Request<Body>) -> (StatusCode, 
             json!({"session":session,"zone_epoch":19,"event_cursor":format!("{session}:2"),
                    "detail":[&token,password,USERNAME,"reading region 1234",{"message":password}]})
         }
-        "/v2/player/wait" => json!({"result":"impossible","detail":[&token,password,USERNAME]}),
         "/v2/player/events" => json!({"events":[{"detail":[&token,password,USERNAME]}]}),
         "/v2/player/packets" => json!({"packets":[{"detail":[&token,password,USERNAME]}]}),
         _ => {
@@ -558,18 +557,11 @@ async fn a9_command_saves_before_send_and_reuses_identity_across_retry_and_resum
 }
 
 #[tokio::test]
-async fn a9_reads_forward_query_and_wait_body_without_leaking_credentials() {
+async fn a9_reads_forward_query_without_leaking_credentials() {
     let (fixture, calls) = api_fixture(0).await;
     let secret = token(&fixture.dir("run"));
     let replies = [
         fixture.call("run", "state", &[]).await,
-        fixture
-            .call(
-                "run",
-                "wait",
-                &[r#"{"command":"x","terminal":true}"#, "--timeout-ms", "120"],
-            )
-            .await,
         fixture
             .call(
                 "run",
@@ -618,19 +610,11 @@ async fn a9_reads_forward_query_and_wait_body_without_leaking_credentials() {
         (Method::GET, "/v2/player/state".into(), Value::Null)
     );
     assert_eq!(
-        calls.other[1],
-        (
-            Method::POST,
-            "/v2/player/wait".into(),
-            json!({"timeout_ms":120,"until":{"command":"x","terminal":true}})
-        )
-    );
-    assert_eq!(
-        calls.other[2].1,
+        calls.other[1].1,
         "/v2/player/events?after=start-session%3A6&wait=0.25"
     );
     assert_eq!(
-        calls.other[3].1,
+        calls.other[2].1,
         "/v2/player/packets?after=30&command=xyz&limit=4&opcode=OP+A&raw=1"
     );
 }
@@ -898,9 +882,9 @@ async fn a9_journey_command_examples_pass_real_router_validation() {
     let doc = include_str!("../../../docs/headless-qeynos2-journey.md");
     let mut count = 0;
     for line in doc.lines() {
-        let Some((_, command)) = line.split_once("$(command_id ").or_else(|| {
+        let Some((_, command)) = line.split_once("$(submit ").or_else(|| {
             line.trim_start()
-                .strip_prefix("command_id ")
+                .strip_prefix("submit ")
                 .map(|cmd| ("", cmd))
         }) else {
             continue;
@@ -956,4 +940,51 @@ fn a9_live_stop_gives_supervisor_grace_from_the_child_exit() {
     let result = fixture.invoke("run", "stop", &[]);
     println!("stop waited {:?} for late A6 record", start.elapsed());
     assert_eq!(output(&result, 0)["status"], "signal_logout");
+}
+
+#[tokio::test]
+async fn a9_wait_is_unavailable_without_accessing_the_api_or_run_directory() {
+    let (fixture, calls) = api_fixture(0).await;
+    let args = [
+        r#"{"state":{"pointer":"/phase","eq":"ready"}}"#,
+        "--timeout-ms",
+        "120",
+    ];
+    let expected = json!({
+        "error":"wait_not_available",
+        "detail":"POST /v2/player/wait is not in this build. See central-6ly1.14."
+    });
+    for dir in ["run", "never-created"] {
+        let result = fixture.call(dir, "wait", &args).await;
+        assert_eq!(output(&result, 8), expected);
+    }
+    assert!(calls.lock().unwrap().other.is_empty());
+    output(&fixture.invoke("run", "stop", &[]), 0);
+}
+
+#[test]
+fn a9_redacts_code_shaped_and_token_shaped_passwords_in_exit_reasons() {
+    let token_shaped = "aa09".repeat(16);
+    for password in [PASSWORD, token_shaped.as_str()] {
+        let fixture = Fixture::new();
+        write_private(
+            &fixture.dir("account.json"),
+            &json!({"username":USERNAME,"password":password}),
+        );
+        let reason = json!(password).to_string();
+        let launch = fixture.launch(
+            "run",
+            &[
+                ("FIXTURE_EXIT", "login_failed"),
+                ("FIXTURE_CODE", "4"),
+                ("FIXTURE_REASON", &reason),
+            ],
+        );
+        let stop = fixture.invoke("run", "stop", &[]);
+        for reply in [&launch, &stop] {
+            assert_eq!(output(reply, 4)["reason"], "[redacted]");
+            assert!(!String::from_utf8_lossy(&reply.stdout).contains(password));
+            assert!(!String::from_utf8_lossy(&reply.stderr).contains(password));
+        }
+    }
 }

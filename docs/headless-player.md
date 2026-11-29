@@ -114,7 +114,7 @@ Use `--dir DIR` on each of the following commands.
 | `packets [--after N] [--limit N] [--opcode NAME] [--command ID] [--raw 0\|1]` | Packet trace page |
 | `command KIND [JSON] [--inventory-revision N] [--merchant-revision N]` | Command receipt with the admission event cursor |
 | `command --resume ID` | Receipt for the exact saved command |
-| `wait PREDICATE_JSON [--timeout-ms N]` | A5 wait response, default timeout 30000 ms |
+| `wait` | Local `wait_not_available` error with exit code 8 |
 | `stop` | A6 exit record after SIGTERM, or the exit record for a child that already ended |
 | `wait-exit [--timeout-ms N]` | A6 exit record, without sending a signal. Defaults to 45000 ms |
 
@@ -134,10 +134,16 @@ never signals the client. Its timeout exits 4 with `timed out waiting for the A6
 The private run directory and all files stay on disk after stop, camp, and every other exit.
 It contains the account password and API token in `profile.json`. Remove the directory when
 you no longer need the run. CLI output redacts credential text inside diagnostics and preserves
-paths, identifiers, cursors, and reason codes.
+paths, identifiers, cursors, and reason codes except when the whole value equals the password
+or API token.
 
-Every public subcommand prints one JSON object. The CLI exits 0 for a successful API response,
-including all four wait results. Local usage errors exit 2, a gone process with no applicable
+`POST /v2/player/wait` is deferred to central-6ly1.14. In this build, `ctl wait` exits 8 with
+`{"error":"wait_not_available","detail":"POST /v2/player/wait is not in this build. See central-6ly1.14."}`.
+It returns locally before reading a profile or making an HTTP request. `ctl events --wait` remains
+an event long-poll. `wait-exit` still waits for the supervisor's local exit record.
+
+Every public subcommand prints one JSON object. The CLI exits 0 for a successful API response.
+Local usage errors exit 2, a gone process with no applicable
 record exits 3, and API, transport or supervisor errors exit 4. When launch finds an exit
 record before readiness, or stop or wait-exit finds one at any point, the record supplies the client's A6
 code from the [exit status table](#build-and-launch). For example, an observed `session_lost`
@@ -430,79 +436,13 @@ even though the client sends only its cleanup close and sends no item takes.
 A blocking outcome retains its block for the session. Late echoes cannot clear it. Use normal
 camp/save/relog to reconcile.
 
-### Wait for a predicate
-
-`POST /v2/player/wait` reads state, command receipts and buffered events. Send
-`{"timeout_ms":10000,"until":{"command":"walk-1","completed":true,"result":"arrived"}}`.
-The timeout must be an integer from 1 through 30000 ms. The wait route accepts JSON bodies
-up to 2 MiB. A predicate can contain up to 512 nodes, including groups and leaves. Groups
-have 1 to 16 children and the tree has at most four levels, including the root and leaves.
-Pointers have a limit of 512 UTF-8 bytes. At most 16 waits can be active per client process.
-Further waits return HTTP 429 `wait_limit_reached`.
-
-- `{"command":"ID","status":["confirmed","unknown"]}`, `{"command":"ID","terminal":true}`,
-  or `{"command":"ID","completed":true}`. A status list must contain at least one entry.
-  Only `completed` accepts an optional `result` string.
-  A completion wait requires a terminal receipt with `completion_pending: false` and a recorded
-  completion. A different finished result, a terminal receipt that owes no completion, a
-  terminal status outside the requested statuses, or an unknown or expired ID is impossible.
-- `{"event":{"kind":"combat","target_id":123},"after":"SESSION:N"}`. Each supplied field
-  must equal the corresponding top-level event field. The cursor is exclusive. Omitting
-  `after` starts with events published after the request begins. A cursor from another
-  session is impossible. A cursor that fell behind the buffer causes a gap.
-- `{"state":{"pointer":"/self/position","within":{"point":[340,366],"radius":3}}}`.
-  The pointer uses JSON Pointer syntax. Supply one operator. `eq` and `ne` compare JSON
-  values of the same type and compare numbers by value. For example, `90` equals `90.0`.
-  `lt`, `le`, `gt` and `ge` compare numbers.
-  `exists` takes a boolean and distinguishes a missing value from JSON null.
-  `within` compares numeric coordinate arrays using 2-D or 3-D distance as selected by the
-  length of `point`, including the radius boundary. A missing value or type mismatch makes
-  a comparison false, except for `exists`.
-- `{"all":[...]}` or `{"any":[...]}`. An all group is impossible if any child is impossible, then checks
-  for a gap, and is satisfied when every child is satisfied. An any group is satisfied
-  if any child is satisfied. Otherwise it stays pending while a child is pending, then
-  reports a gap if any child has one or impossible if every child is impossible.
-
-The endpoint parses, evaluates, and serializes wait replies on a dedicated thread. The host
-only enqueues shared references under the journal mutex. Work is limited to one frame per
-active wait per scheduler turn. Unchanged predicate inputs are coalesced, and the worker
-drains eligible publications in order, including ones published before the deadline that it
-reads afterward. A matching state that came and went can satisfy the wait. If the queue lost
-that publication, the wait reports a gap.
-
-The latency contract is **at most 5 ms each** for a cheap API request, host-tick lateness,
-and a `publish_state` call under the stress fixture's load. The fixture drives 16 maximum-size
-wait trees, a 70 KB state, a full 32,768-event buffer, and 1,000 events per second with a
-20 ms host tick. It prepares the synthetic states before timing and tests both one and
-two API workers with a separate TCP client. The
-standard `scripts/check-headless-crates` run executes these timing tests serially after the
-regular suite.
-
-Each result returns HTTP 200 with
-`result` (`satisfied`, `impossible`, `timeout` or `gap`), `at_ms`, `state`, `cursor`,
-`matches`, and nullable `detail`. `matches` includes the satisfied command receipts and
-event payloads. Each entry has a JSON Pointer `path` to the leaf (the root is the empty
-string), plus `command` or `event`. An event match has its own `cursor`. Chain the next
-wait from that match's cursor to keep buffered events that arrived later. The top-level
-cursor names the newest event at evaluation. A gap adds `gap_after`, the exclusive cursor
-after which the buffer has lost events for the first leaf contributing the gap. A matched event
-remains matched after the event buffer rolls over. Event field comparisons use numeric values.
-
-The publication queue retains no frames while idle. While waits are active, it keeps at most
-512 frames and 32 MiB of conservatively charged retained data. Frames share state allocations.
-The producer drops frames when either bound is reached. If a wait falls behind that queue, it
-returns a gap with both `gap_after_revision` and `gap_after` from the last snapshot it captured.
-The request and the `within` operand must be JSON objects. Malformed predicates and future
-cursors for the current session return 400 `invalid_predicate`.
-
 ### Completions
 
 `goto`, `face` and `move_for` (design A2.6) are `applied_local` as soon as the controller takes
 them, but what they did is known later. Their receipt then also owes a **completion**:
 
 - `completion_pending: true` appears on the receipt with its terminal status. When the completion
-  is written it becomes `false`. Only these three operations carry the field; a script, and the
-  wait endpoint, tell "terminal and running" (`true`) from "terminal and done" (`false`).
+  is written it becomes `false`. Only these three operations carry the field. A script can use it to tell "terminal and running" (`true`) from "terminal and done" (`false`).
 - `completion` is absent until written, then `{"result","at_ms",...}`. It is written exactly once
   and never changes; `status`, `reason` and `evidence` never change either.
 - A `command_completed` event carries `command_id` and the same `completion` object. Its wrapper
@@ -828,15 +768,15 @@ HTTP errors without a new receipt are listed under [HTTP control](#http-control)
 [outcome-sell]: ../crates/eqoxide-net/src/action_loop.rs#L1316
 [outcome-shop-end]: ../crates/eqoxide-net/src/action_loop.rs#L1389
 [outcome-sell-expire]: ../crates/eqoxide-net/src/action_loop.rs#L1288
-[outcome-poll]: ../crates/eqoxide-headless/src/control.rs#L724
-[outcome-fence]: ../crates/eqoxide-headless/src/control.rs#L578
-[outcome-retire]: ../crates/eqoxide-headless/src/control.rs#L981
-[outcome-admission]: ../crates/eqoxide-headless/src/control.rs#L1307
+[outcome-poll]: ../crates/eqoxide-headless/src/control.rs#L704
+[outcome-fence]: ../crates/eqoxide-headless/src/control.rs#L545
+[outcome-retire]: ../crates/eqoxide-headless/src/control.rs#L959
+[outcome-admission]: ../crates/eqoxide-headless/src/control.rs#L1273
 [outcome-step]: ../crates/eqoxide-headless/src/runtime.rs#L609
 [outcome-supersede]: ../crates/eqoxide-headless/src/runtime.rs#L461
 [outcome-halt]: ../crates/eqoxide-headless/src/runtime.rs#L569
 [outcome-goto]: ../crates/eqoxide-headless/src/runtime.rs#L162
-[outcome-validate]: ../crates/eqoxide-headless/src/control.rs#L184
+[outcome-validate]: ../crates/eqoxide-headless/src/control.rs#L181
 [outcome-face]: ../crates/eqoxide-headless/src/runtime.rs#L409
 [outcome-heading-send]: ../crates/eqoxide-net/src/action_loop.rs#L3709
 [outcome-tracker]: ../crates/eqoxide-headless/src/runtime.rs#L892
