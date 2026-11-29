@@ -333,7 +333,7 @@ struct Entry {
     /// Digest of the canonical JSON payload, taken before f32 conversion, so a changed retry is
     /// caught the same way whether the receipt is retained or already evicted.
     payload: [u8; 16],
-    receipt: CommandReceipt,
+    receipt: Arc<CommandReceipt>,
     claim: Option<Arc<ClaimSlot>>,
     mailbox_busy: bool,
     /// The newest event cursor right after this command's admission event, for replays.
@@ -375,7 +375,7 @@ struct Journal {
     /// The session is over: nothing is admitted, safety commands included.
     closed: bool,
     revision: u64,
-    state: Value,
+    state: Arc<Value>,
     entries: HashMap<String, Entry>,
     /// Non-terminal entries. Bounded by `LIVE_LIMIT` for ordinary work, together with `owing`.
     live: HashSet<String>,
@@ -395,7 +395,8 @@ struct Journal {
     priority: VecDeque<String>,
     ordinary: VecDeque<String>,
     sequence: u64,
-    events: VecDeque<(u64, PlayerEvent)>,
+    events: VecDeque<(u64, Arc<PlayerEvent>)>,
+    wait_history: wait::History,
 }
 
 /// At most this many receipts may be non-terminal or owe a completion when an ordinary command is
@@ -415,7 +416,10 @@ struct Shared {
     mutation: Mutex<()>,
     journal: Mutex<Journal>,
     changed: watch::Sender<u64>,
-    state_published: watch::Sender<u64>,
+    wait_changed: watch::Sender<u64>,
+    wait_slots: tokio::sync::Semaphore,
+    #[cfg(test)]
+    wait_probe: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Clones share one journal and one action queue. A command ID is never reusable in a session:
@@ -462,7 +466,7 @@ impl Control {
             return Err("journal and event capacities must be positive".into());
         }
         let (changed, _) = watch::channel(0);
-        let (state_published, _) = watch::channel(0);
+        let (wait_changed, _) = watch::channel(0);
         Ok(Self {
             packet_trace: SessionTrace::new(started),
             shared: Arc::new(Shared {
@@ -474,14 +478,17 @@ impl Control {
                 event_capacity,
                 started,
                 changed,
-                state_published,
+                wait_changed,
+                wait_slots: tokio::sync::Semaphore::new(wait::WAIT_LIMIT),
+                #[cfg(test)]
+                wait_probe: Mutex::new(None),
                 mutation: Mutex::new(()),
                 journal: Mutex::new(Journal {
                     zone_epoch: 0,
                     ready: false,
                     dead: false,
                     revision: 0,
-                    state: json!({"phase":"starting","transactions_blocked_until_relog":false,"transactions_blocked_by":null}),
+                    state: Arc::new(json!({"phase":"starting","transactions_blocked_until_relog":false,"transactions_blocked_by":null})),
                     entries: HashMap::new(),
                     live: HashSet::new(),
                     owing: HashSet::new(),
@@ -497,6 +504,7 @@ impl Control {
                     ordinary: VecDeque::new(),
                     sequence: 0,
                     events: VecDeque::new(),
+                    wait_history: wait::History::default(),
                 }),
             }),
         })
@@ -547,9 +555,9 @@ impl Control {
             journal = self.fence(journal, "zone_epoch_changed", |op| !op.spans_fences());
             journal.zone_epoch = zone_epoch;
         }
-        journal.state = state;
+        journal.state = Arc::new(state);
         journal.revision += 1;
-        self.shared.state_published.send_replace(journal.revision);
+        self.publish_wait_frame(&mut journal, None, None);
         Ok(())
     }
 
@@ -562,6 +570,7 @@ impl Control {
         if zone_epoch != journal.zone_epoch {
             journal = self.fence(journal, "zone_epoch_changed", |op| !op.spans_fences());
             journal.zone_epoch = zone_epoch;
+            self.publish_wait_frame(&mut journal, None, None);
         }
         Ok(())
     }
@@ -653,26 +662,8 @@ impl Control {
     }
 
     pub fn state(&self) -> Value {
-        let journal = self.shared.journal.lock().unwrap();
-        self.state_locked(&journal, self.now_ms())
-    }
-
-    fn state_locked(&self, journal: &Journal, now_ms: u64) -> Value {
-        let mut state = journal.state.clone();
-        let object = state.as_object_mut().unwrap();
-        object.insert("session".into(), json!(self.shared.session));
-        object.insert("zone_epoch".into(), json!(journal.zone_epoch));
-        object.insert("revision".into(), json!(journal.revision));
-        object.insert("event_cursor".into(), json!(self.cursor(journal.sequence)));
-        // The clock at read time, so no `*_at_ms` in a receipt or event can be newer than it.
-        object.insert("clock_ms".into(), json!(now_ms));
-        let blocked = journal.inventory_uncertainty.as_ref()
-            .filter(|block| block.claim.inventory_send() == InventorySend::Accepted);
-        object.insert("transactions_blocked_until_relog".into(), json!(blocked.is_some()));
-        object.insert("transactions_blocked_by".into(), json!(blocked.map(|block| {
-            json!({"command":block.command,"reason":block.reason})
-        })));
-        state
+        let snapshot = wait::StateSnapshot::capture(&self.journal(), self.now_ms());
+        snapshot.view(&self.shared.session).into_value()
     }
 
     /// Drain once per host tick, then recheck observed revisions before executing each command.
@@ -803,13 +794,14 @@ impl Control {
         }
         fields.insert("at_ms".into(), json!(now_ms));
         let completion = Value::Object(fields);
-        entry.receipt.completion = Some(completion.clone());
-        entry.receipt.completion_pending = Some(false);
+        let receipt = Arc::make_mut(&mut entry.receipt);
+        receipt.completion = Some(completion.clone());
+        receipt.completion_pending = Some(false);
         if journal.owing.remove(id) {
             journal.retained.push_back(id.to_owned());
             self.evict_locked(&mut journal);
         }
-        self.event_locked(&mut journal, json!({"kind":"command_completed","command_id":id,"completion":completion}));
+        self.record_event(&mut journal, json!({"kind":"command_completed","command_id":id,"completion":completion}), Some(id));
         Ok(completion)
     }
 
@@ -864,7 +856,7 @@ impl Control {
         let entry = journal.entries.get_mut(id).ok_or("unknown command id")?;
         let previous = entry.receipt.status;
         if previous == status && entry.receipt.reason == reason && entry.receipt.evidence == evidence {
-            return Ok(entry.receipt.clone());
+            return Ok((*entry.receipt).clone());
         }
         // A terminal receipt never changes (design A2.2): only `accepted` and `sent` move on.
         let allowed = match previous {
@@ -875,20 +867,21 @@ impl Control {
         if !allowed {
             return Err("invalid command status transition".into());
         }
-        entry.receipt.status = status;
-        entry.receipt.terminal = status.terminal();
-        entry.receipt.reason = reason;
-        entry.receipt.evidence = evidence;
-        entry.receipt.detail = detail;
-        entry.receipt.updated_at_ms = now_ms;
+        let receipt = Arc::make_mut(&mut entry.receipt);
+        receipt.status = status;
+        receipt.terminal = status.terminal();
+        receipt.reason = reason;
+        receipt.evidence = evidence;
+        receipt.detail = detail;
+        receipt.updated_at_ms = now_ms;
         if owes_completion {
-            entry.receipt.completion_pending = Some(true);
+            receipt.completion_pending = Some(true);
         }
-        let next = entry.receipt.clone();
+        let next = receipt.clone();
         if next.terminal {
             self.retire_locked(&mut journal, id, parcel_buy_ambiguous);
         }
-        self.event_locked(&mut journal, json!({"kind":"command","command":next}));
+        self.record_event(&mut journal, json!({"kind":"command","command":next}), Some(id));
         Ok(next)
     }
 
@@ -920,7 +913,7 @@ impl Control {
             .unwrap()
             .entries
             .get(id)
-            .map(|e| e.receipt.clone())
+            .map(|e| (*e.receipt).clone())
     }
 
     /// Identities consumed from the ordinary space, for tests.
@@ -961,7 +954,7 @@ impl Control {
     fn lookup(&self, id: &str) -> Result<CommandReceipt, ApiError> {
         let journal = self.shared.journal.lock().unwrap();
         if let Some(entry) = journal.entries.get(id) {
-            return Ok(entry.receipt.clone());
+            return Ok((*entry.receipt).clone());
         }
         match journal.tombstones.get(&digest(id.as_bytes())) {
             Some(tomb) => Err(expired(tomb)),
@@ -1007,10 +1000,11 @@ impl Control {
         while journal.retained.len() > self.shared.retain_capacity {
             let Some(old) = journal.retained.pop_front() else { break };
             if let Some(entry) = journal.entries.remove(&old) {
+                journal.wait_history.evicted.push(old.clone());
                 journal.tombstones.insert(digest(old.as_bytes()), Tombstone {
                     payload: entry.payload,
                     status: entry.receipt.status,
-                    reason: entry.receipt.reason,
+                    reason: entry.receipt.reason.clone(),
                 });
             }
         }
@@ -1021,22 +1015,29 @@ impl Control {
     }
 
     fn event_locked(&self, journal: &mut Journal, event: Value) -> String {
+        self.record_event(journal, event, None)
+    }
+
+    fn record_event(&self, journal: &mut Journal, event: Value, command: Option<&str>) -> String {
         journal.sequence += 1;
         let cursor = self.cursor(journal.sequence);
-        let at_ms = self.now_ms();
-        journal.events.push_back((
-            journal.sequence,
-            PlayerEvent {
-                cursor: cursor.clone(),
-                at_ms,
-                event,
-            },
-        ));
+        let event = Arc::new(PlayerEvent { cursor: cursor.clone(), at_ms: self.now_ms(), event });
+        journal.events.push_back((journal.sequence, event.clone()));
         while journal.events.len() > self.shared.event_capacity {
             journal.events.pop_front();
         }
+        let receipt = command.and_then(|id| journal.entries.get(id)).map(|entry| entry.receipt.clone());
+        self.publish_wait_frame(journal, Some(event), receipt);
         self.shared.changed.send_replace(journal.sequence);
         cursor
+    }
+
+    fn publish_wait_frame(
+        &self, journal: &mut Journal, event: Option<Arc<PlayerEvent>>, receipt: Option<Arc<CommandReceipt>>,
+    ) {
+        let state = wait::StateSnapshot::capture(journal, self.now_ms());
+        let serial = journal.wait_history.push(state, event, receipt);
+        self.shared.wait_changed.send_replace(serial);
     }
 
     /// Fences touch only non-terminal receipts (design A2.2). Never-dispatched work is refused;
@@ -1100,18 +1101,19 @@ impl Control {
             ClaimState::Cancelled(reason) => (CommandStatus::Refused, reason),
             _ => (CommandStatus::Unknown, reason),
         };
-        entry.receipt.status = status;
-        entry.receipt.terminal = true;
-        entry.receipt.reason = Some(reason.into());
-        entry.receipt.evidence = if attack_off && status == CommandStatus::Refused {
+        let receipt = Arc::make_mut(&mut entry.receipt);
+        receipt.status = status;
+        receipt.terminal = true;
+        receipt.reason = Some(reason.into());
+        receipt.evidence = if attack_off && status == CommandStatus::Refused {
             Some(attack_off_not_sent())
         } else {
-            Self::with_packets(entry.receipt.evidence.take(), packets)
+            Self::with_packets(receipt.evidence.take(), packets)
         };
-        entry.receipt.updated_at_ms = self.now_ms();
-        let receipt = entry.receipt.clone();
+        receipt.updated_at_ms = self.now_ms();
+        let receipt = receipt.clone();
         self.retire_locked(&mut journal, id, false);
-        self.event_locked(&mut journal, json!({"kind":"command","command":receipt}));
+        self.record_event(&mut journal, json!({"kind":"command","command":receipt}), Some(id));
     }
 
     fn with_packets(evidence: Option<Value>, packets: &[u64]) -> Option<Value> {
@@ -1135,11 +1137,12 @@ impl Control {
         {
             return;
         }
-        entry.receipt.status = CommandStatus::Sent;
-        entry.receipt.evidence = Self::with_packets(None, &packets[..1]);
-        entry.receipt.updated_at_ms = self.now_ms();
-        let receipt = entry.receipt.clone();
-        self.event_locked(journal, json!({"kind":"command","command":receipt}));
+        let receipt = Arc::make_mut(&mut entry.receipt);
+        receipt.status = CommandStatus::Sent;
+        receipt.evidence = Self::with_packets(None, &packets[..1]);
+        receipt.updated_at_ms = self.now_ms();
+        let receipt = receipt.clone();
+        self.record_event(journal, json!({"kind":"command","command":receipt}), Some(id));
     }
 
     fn conflict(journal: &Journal, operation: &Operation) -> Option<&'static str> {
@@ -1180,7 +1183,7 @@ impl Control {
         let now_ms = self.now_ms();
         if let Some(existing) = journal.entries.get(&id) {
             return if existing.payload == payload {
-                Ok((StatusCode::OK, existing.receipt.clone(), existing.event_cursor.clone()))
+                Ok((StatusCode::OK, (*existing.receipt).clone(), existing.event_cursor.clone()))
             } else {
                 Err(changed_payload())
             };
@@ -1306,18 +1309,18 @@ impl Control {
                 mailbox_busy: false,
                 request: Some(request),
                 payload,
-                receipt: receipt.clone(),
+                receipt: Arc::new(receipt.clone()),
                 event_cursor: String::new(),
             },
         );
-        let cursor = self.event_locked(&mut journal, json!({"kind":"command","command":receipt}));
-        if let Some(entry) = journal.entries.get_mut(&id) {
-            entry.event_cursor = cursor.clone();
-        }
         if status != CommandStatus::Accepted {
             // Terminal at birth: straight into the eviction queue, never live.
             journal.live.insert(id.clone());
             self.retire_locked(&mut journal, &id, false);
+        }
+        let cursor = self.record_event(&mut journal, json!({"kind":"command","command":receipt}), Some(&id));
+        if let Some(entry) = journal.entries.get_mut(&id) {
+            entry.event_cursor = cursor.clone();
         }
         Ok((
             if status == CommandStatus::Accepted {
@@ -1344,7 +1347,7 @@ impl Control {
                 .events
                 .iter()
                 .filter(|(seq, _)| *seq > after)
-                .map(|(_, e)| e.clone())
+                .map(|(_, e)| (**e).clone())
                 .collect(),
             cursor: self.cursor(journal.sequence),
             gap,

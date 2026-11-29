@@ -3,7 +3,7 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::{Arc, Mutex},
 };
 
@@ -22,8 +22,10 @@ const LAUNCHER: &str = r#"#!/bin/sh
 set -eu
 [ "$1" = --profile ]
 cat "$2" >&2
+printf "fixture child log\n" >&2
 exit_record() {
-    printf 'EQOXIDE_EXIT {"status":"%s","reason":null,"command_id":null,"observed":null,"clock_ms":19}\n' "$1"
+    reason=${FIXTURE_REASON:-null}
+    printf 'EQOXIDE_EXIT {"status":"%s","reason":%s,"command_id":null,"observed":null,"clock_ms":19}\n' "$1" "$reason"
     exit "$2"
 }
 if [ -n "${FIXTURE_EXIT:-}" ]; then
@@ -34,6 +36,10 @@ printf 'API_PORT=%s\n' "$PORT"
 trap 'exit_record signal_logout 0' TERM
 if [ "${FIXTURE_TIMEOUT:-}" != 1 ]; then
     printf 'EQOXIDE_READY {"api_port":%s,"session":"%s","zone_epoch":7}\n' "${FIXTURE_READY_PORT:-$PORT}" "${FIXTURE_SESSION:-start-session}"
+fi
+if [ -n "${FIXTURE_CAMP_DELAY:-}" ]; then
+    sleep "$FIXTURE_CAMP_DELAY"
+    exit_record camped 0
 fi
 count=0
 while [ "$count" -lt 400 ]; do
@@ -285,13 +291,21 @@ fn a9_launch_default_directory_and_create_profile() {
 #[test]
 fn a9_launch_redacts_echoed_credentials() {
     let fixture = Fixture::new();
-    let launch = fixture.launch("run", &[("FIXTURE_SESSION", PASSWORD)]);
+    let reason = json!(PASSWORD).to_string();
+    let launch = fixture.launch(
+        "run",
+        &[
+            ("FIXTURE_EXIT", "login_failed"),
+            ("FIXTURE_CODE", "4"),
+            ("FIXTURE_REASON", &reason),
+        ],
+    );
     let stop = fixture.invoke("run", "stop", &[]);
     let secret = token(&fixture.dir("run"));
     no_secrets(&launch, &secret);
     no_secrets(&stop, &secret);
-    assert_eq!(output(&launch, 0)["session"], "[redacted]");
-    output(&stop, 0);
+    assert_eq!(output(&launch, 4)["reason"], "[redacted]");
+    assert_eq!(output(&stop, 4)["reason"], "[redacted]");
 }
 
 #[test]
@@ -404,6 +418,13 @@ async fn stub(State(stub): State<Stub>, request: Request<Body>) -> (StatusCode, 
     let token = token(&stub.dir);
     assert_eq!(parts.headers["authorization"], format!("Bearer {token}"));
     let uri = parts.uri.to_string();
+    let profile = file(&stub.dir.join("profile.json"));
+    let password = profile["login"]["password"].as_str().unwrap();
+    let session = if password == "1234" {
+        "fresh-1234"
+    } else {
+        "fresh-session"
+    };
     if let Some(id) = parts.uri.path().strip_prefix("/v2/player/commands/") {
         assert_eq!(parts.method, Method::PUT);
         let pending = stub.dir.join("pending").join(format!("{id}.json"));
@@ -430,7 +451,7 @@ async fn stub(State(stub): State<Stub>, request: Request<Body>) -> (StatusCode, 
         return if refuse {
             (
                 StatusCode::CONFLICT,
-                Json(json!({"id":id,"status":"refused","detail":[&token,PASSWORD]})),
+                Json(json!({"id":id,"status":"refused","detail":[&token,password,USERNAME]})),
             )
         } else {
             (
@@ -446,11 +467,12 @@ async fn stub(State(stub): State<Stub>, request: Request<Body>) -> (StatusCode, 
         .push((parts.method, uri, data));
     let body = match parts.uri.path() {
         "/v2/player/state" => {
-            json!({"session":"fresh-session","zone_epoch":19,"echo":[&token,PASSWORD]})
+            json!({"session":session,"zone_epoch":19,"event_cursor":format!("{session}:2"),
+                   "detail":[&token,password,USERNAME,"reading region 1234",{"message":password}]})
         }
-        "/v2/player/wait" => json!({"result":"impossible","detail":format!("{token} {PASSWORD}")}),
-        "/v2/player/events" => json!({"events":[{"detail":format!("{token} {PASSWORD}")}]}),
-        "/v2/player/packets" => json!({"packets":[{"detail":format!("{token} {PASSWORD}")}]}),
+        "/v2/player/wait" => json!({"result":"impossible","detail":[&token,password,USERNAME]}),
+        "/v2/player/events" => json!({"events":[{"detail":[&token,password,USERNAME]}]}),
+        "/v2/player/packets" => json!({"packets":[{"detail":[&token,password,USERNAME]}]}),
         _ => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -462,7 +484,15 @@ async fn stub(State(stub): State<Stub>, request: Request<Body>) -> (StatusCode, 
 }
 
 async fn api_fixture(drops: usize) -> (Fixture, Arc<Mutex<Calls>>) {
+    api_fixture_with_password(drops, PASSWORD).await
+}
+
+async fn api_fixture_with_password(drops: usize, password: &str) -> (Fixture, Arc<Mutex<Calls>>) {
     let fixture = Fixture::new();
+    write_private(
+        &fixture.dir("account.json"),
+        &json!({"username":USERNAME,"password":password}),
+    );
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -594,4 +624,195 @@ async fn a9_reads_forward_query_and_wait_body_without_leaking_credentials() {
         calls.other[3].1,
         "/v2/player/packets?after=30&command=xyz&limit=4&opcode=OP+A&raw=1"
     );
+}
+
+#[test]
+fn a9_rejects_an_existing_directory_without_mode_0700() {
+    let fixture = Fixture::new();
+    let dir = fixture.dir("public");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let result = fixture.launch("public", &[]);
+    assert_eq!(
+        output(&result, 4)["error"],
+        "run directory must have mode 0700"
+    );
+    assert!(fs::read_dir(dir).unwrap().next().is_none());
+}
+
+#[test]
+fn a9_keeps_child_stderr_in_a_private_log() {
+    let fixture = Fixture::new();
+    let launch = fixture.launch("run", &[]);
+    let stop = fixture.invoke("run", "stop", &[]);
+    output(&stop, 0);
+    output(&launch, 0);
+    let log = fixture.dir("run").join("client.stderr.log");
+    assert_eq!(
+        fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(fs::read_to_string(log)
+        .unwrap()
+        .contains("fixture child log"));
+    assert!(!String::from_utf8_lossy(&launch.stderr).contains("fixture child log"));
+    no_secrets(&launch, &token(&fixture.dir("run")));
+}
+
+#[test]
+fn a9_retains_the_full_directory_when_it_contains_the_password() {
+    let fixture = Fixture::new();
+    let name = format!("run-{PASSWORD}");
+    let launch = fixture.launch(&name, &[]);
+    let stop = fixture.invoke(&name, "stop", &[]);
+    assert_eq!(output(&launch, 0)["dir"], json!(fixture.dir(&name)));
+    output(&stop, 0);
+}
+
+#[tokio::test]
+async fn a9_numeric_password_does_not_corrupt_machine_fields() {
+    let (fixture, _) = api_fixture_with_password(0, "1234").await;
+    let state = fixture.call("run", "state", &[]).await;
+    let command = fixture.call("run", "command", &["stop"]).await;
+    fixture.invoke("run", "stop", &[]);
+    let state = output(&state, 0);
+    assert_eq!(state["session"], "fresh-1234");
+    assert_eq!(state["event_cursor"], "fresh-1234:2");
+    assert_eq!(
+        state["detail"],
+        json!(["[redacted]", "[redacted]", "[redacted]", "reading region 1234",
+               {"message":"[redacted]"}])
+    );
+    assert!(output(&command, 0)["id"]
+        .as_str()
+        .unwrap()
+        .starts_with("fresh-1234-"));
+}
+
+#[tokio::test]
+async fn a9_reports_pending_id_and_resume_hint_when_retries_are_exhausted() {
+    let (fixture, calls) = api_fixture(4).await;
+    let failed = fixture.call("run", "command", &["stop"]).await;
+    fixture.invoke("run", "stop", &[]);
+    let calls = calls.lock().unwrap();
+    let id = &calls.puts[0].0;
+    assert_eq!(
+        output(&failed, 4),
+        json!({
+            "error":"control API transport failed","id":id,"resume":["--resume",id]
+        })
+    );
+    assert!(fixture
+        .dir("run")
+        .join("pending")
+        .join(format!("{id}.json"))
+        .is_file());
+}
+
+#[tokio::test]
+async fn a9_revision_flags_are_in_the_envelope_and_preserved_on_resume() {
+    let (fixture, calls) = api_fixture(0).await;
+    let command = fixture
+        .call(
+            "run",
+            "command",
+            &[
+                "buy",
+                r#"{"slot":1,"quantity":1}"#,
+                "--inventory-revision",
+                "22",
+                "--merchant-revision",
+                "41",
+            ],
+        )
+        .await;
+    let answer = output(&command, 0);
+    let id = answer["id"].as_str().unwrap();
+    let resumed = fixture.call("run", "command", &["--resume", id]).await;
+    let bad = fixture
+        .call(
+            "run",
+            "command",
+            &["--resume", id, "--inventory-revision", "5"],
+        )
+        .await;
+    let malformed = fixture
+        .call("run", "command", &["sell", "--merchant-revision", "-1"])
+        .await;
+    fixture.invoke("run", "stop", &[]);
+    output(&resumed, 0);
+    output(&bad, 2);
+    output(&malformed, 2);
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.puts.len(), 2);
+    assert_eq!(calls.puts[0], calls.puts[1]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&calls.puts[0].1).unwrap(),
+        json!({"session":"fresh-session","zone_epoch":19,"inventory_revision":22,
+               "merchant_revision":41,"operation":{"kind":"buy","slot":1,"quantity":1}})
+    );
+}
+
+#[test]
+fn a9_stop_waits_for_supervisor_record_after_child_reap() {
+    let fixture = Fixture::new();
+    let launch = fixture.launch(
+        "run",
+        &[("FIXTURE_EXIT", "session_lost"), ("FIXTURE_CODE", "5")],
+    );
+    let expected = output(&launch, 5);
+    let dir = fixture.dir("run");
+    fs::rename(dir.join("exit.json"), dir.join("delayed.json")).unwrap();
+    let mut child = Command::new(&fixture.ctl)
+        .args(["stop", "--dir"])
+        .arg(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Wait for the exit watcher or an early return before publishing the delayed record.
+    let fds = format!("/proc/{}/fd", child.id());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+    while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+        let watching = fs::read_dir(&fds)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| fs::read_link(entry.path()).ok())
+            .any(|link| link == Path::new("anon_inode:inotify"));
+        if watching {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    fs::rename(dir.join("delayed.json"), dir.join("exit.json")).unwrap();
+    let stop = child.wait_with_output().unwrap();
+    assert_eq!(output(&stop, 5), expected);
+    assert!(String::from_utf8_lossy(&stop.stderr).contains("were retained"));
+}
+
+#[test]
+fn a9_wait_exit_observes_camp_without_signaling() {
+    let fixture = Fixture::new();
+    output(
+        &fixture.launch("camp", &[("FIXTURE_CAMP_DELAY", "0.25")]),
+        0,
+    );
+    let exit = fixture.invoke("camp", "wait-exit", &["--timeout-ms", "1500"]);
+    let outcome = output(&exit, 0);
+    assert_eq!(outcome["status"], "camped");
+    assert_eq!(outcome, file(&fixture.dir("camp").join("exit.json")));
+}
+
+#[test]
+fn a9_wait_exit_times_out_without_signaling() {
+    let fixture = Fixture::new();
+    output(&fixture.launch("run", &[]), 0);
+    let timeout = fixture.invoke("run", "wait-exit", &["--timeout-ms", "25"]);
+    let stop = fixture.invoke("run", "stop", &[]);
+    assert_eq!(
+        output(&timeout, 4)["error"],
+        "timed out waiting for the A6 exit record"
+    );
+    assert_eq!(output(&stop, 0)["status"], "signal_logout");
 }

@@ -143,7 +143,7 @@ struct Pending {
 async fn command(api: &Api<'_>, mut args: Arguments) -> Result<Reply> {
     let dir = api.dir.join("pending");
     let pending = if let Some(id) = args.flags.remove("resume") {
-        if !args.positional.is_empty() || !valid_id(&id) {
+        if !args.flags.is_empty() || !args.positional.is_empty() || !valid_id(&id) {
             return Err(usage());
         }
         let saved: Pending = local::read_json(&dir.join(format!("{id}.json")))?
@@ -163,6 +163,16 @@ async fn command(api: &Api<'_>, mut args: Arguments) -> Result<Reply> {
         if operation.insert("kind".into(), json!(kind)).is_some() {
             return Err(usage());
         }
+        let mut body = json!({"operation":operation});
+        for (flag, field) in [
+            ("inventory-revision", "inventory_revision"),
+            ("merchant-revision", "merchant_revision"),
+        ] {
+            if let Some(revision) = args.flags.remove(flag) {
+                let revision = revision.parse::<u64>().map_err(|_| usage())?;
+                body[field] = json!(revision);
+            }
+        }
         let state = api.get("state").await?;
         if state.code != 0 {
             return Ok(state);
@@ -177,8 +187,9 @@ async fn command(api: &Api<'_>, mut args: Arguments) -> Result<Reply> {
         if !valid_id(&id) {
             return Err(local_error("state has an invalid session"));
         }
-        let body =
-            json!({"session":session,"zone_epoch":zone_epoch,"operation":operation}).to_string();
+        body["session"] = json!(session);
+        body["zone_epoch"] = json!(zone_epoch);
+        let body = body.to_string();
         let pending = Pending { id, body };
         local::write_json(&dir.join(format!("{}.json", pending.id)), &pending)
             .map_err(|_| local_error("cannot save pending command"))?;
@@ -192,6 +203,11 @@ async fn command(api: &Api<'_>, mut args: Arguments) -> Result<Reply> {
         3,
     )
     .await
+    .map_err(|mut reply| {
+        reply.body["id"] = json!(pending.id);
+        reply.body["resume"] = json!(["--resume", pending.id]);
+        reply
+    })
 }
 
 fn valid_id(id: &str) -> bool {

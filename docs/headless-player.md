@@ -96,11 +96,11 @@ eqoxide-headless-ctl launch --account /private/account.json --login 127.0.0.1:59
 
 The account file must have mode 0600 and contain `username` and `password`. Pass
 `--create JSON` to supply the optional character-creation object. An omitted `--dir` creates a
-private temporary directory. A supplied directory must be new or empty and private. The CLI
+private temporary directory. A supplied directory must be new, or empty with mode 0700. The CLI
 uses mode 0700 for the run and pending directories and 0600 for every file it creates. The
 supervisor starts the sibling executable with `api_port: 0`. It checks the bound `API_PORT`
 against `EQOXIDE_READY`, saves readiness in `ready.json`, and saves the final `EQOXIDE_EXIT`
-record in `exit.json`. Launch prints the directory, bound port, session and initial zone epoch.
+record in `exit.json` and keeps client stderr in the private `client.stderr.log`. Launch prints the directory, bound port, session and initial zone epoch.
 The default launch deadline is 180000 ms. `--timeout-ms` overrides it. On timeout, the
 supervisor continues recording the run and the error includes its directory.
 
@@ -111,18 +111,25 @@ Use `--dir DIR` on each of the following commands.
 | `state` | Current player snapshot |
 | `events --after CURSOR [--wait SECONDS]` | Event page, optionally long-polled |
 | `packets [--after N] [--limit N] [--opcode NAME] [--command ID] [--raw 0\|1]` | Packet trace page |
-| `command KIND [JSON]` | Command receipt with the admission event cursor |
+| `command KIND [JSON] [--inventory-revision N] [--merchant-revision N]` | Command receipt with the admission event cursor |
 | `command --resume ID` | Receipt for the exact saved command |
 | `wait PREDICATE_JSON [--timeout-ms N]` | A5 wait response, default timeout 30000 ms |
-| `stop` | A6 exit record after SIGTERM, or the record already saved by the supervisor |
+| `stop` | A6 exit record after SIGTERM, or the exit record for a child that already ended |
+| `wait-exit [--timeout-ms N]` | A6 exit record, without sending a signal. Defaults to 45000 ms |
 
 A new command reads the current session and zone epoch and adds a random 64-bit hex suffix to
-the session to make its ID. The CLI saves the exact PUT body in `pending/ID.json` before sending.
+the session to make its ID. Pass both revision flags for `buy` and `sell`, and the inventory
+revision flag for `inventory_move`. Use the revisions from the state you used to choose the action.
+The CLI saves the exact PUT body in `pending/ID.json` before sending.
 Up to three transport retries reuse the same ID and body, as does `--resume ID`. An API response
-ends the retry. Use the same ID after an uncertain transaction.
+ends the retry. If the PUT cannot return a receipt because of a transport error, the error JSON
+includes `id` and `resume`, an argument array such as `["--resume","ID"]`. Use the same ID after
+an uncertain transaction.
 
 `stop` checks both the recorded PID and its Linux process start time before signaling.
-It waits for the supervisor's exit record, which it also prints if the process already exited.
+It waits for the supervisor's exit record, with a one-second grace period if the verified child
+is already gone. `wait-exit` waits for the file through Linux filesystem notifications and
+never signals the client. Its timeout exits 4 with `timed out waiting for the A6 exit record`.
 The private run directory and all files stay on disk after stop, camp, and every other exit.
 It contains the account password and API token in `profile.json`. Remove the directory when
 you no longer need the run.
@@ -130,7 +137,7 @@ you no longer need the run.
 Every public subcommand prints one JSON object. The CLI exits 0 for a successful API response,
 including all four wait results. Local usage errors exit 2, a gone process with no applicable
 record exits 3, and API, transport or supervisor errors exit 4. When launch finds an exit
-record before readiness, or stop finds one at any point, the record supplies the client's A6
+record before readiness, or stop or wait-exit finds one at any point, the record supplies the client's A6
 code from the [exit status table](#build-and-launch). For example, an observed `session_lost`
 exits 5 and an observed `never_ready` exits 7.
 
@@ -426,10 +433,14 @@ camp/save/relog to reconcile.
 `POST /v2/player/wait` reads state, command receipts and buffered events. Send
 `{"timeout_ms":10000,"until":{"command":"walk-1","completed":true,"result":"arrived"}}`.
 The timeout must be an integer from 1 through 30000 ms. The wait route accepts JSON bodies
-up to 2 MiB. A predicate can use the following nodes.
+up to 2 MiB. A predicate can contain up to 512 nodes, including groups and leaves. Groups
+have 1 to 16 children and the tree has at most four levels, including the root and leaves.
+Pointers have a limit of 512 UTF-8 bytes. At most 16 waits can be active per client process.
+Further waits return HTTP 429 `wait_limit_reached`.
 
 - `{"command":"ID","status":["confirmed","unknown"]}`, `{"command":"ID","terminal":true}`,
-  or `{"command":"ID","completed":true}`. Only `completed` accepts an optional `result` string.
+  or `{"command":"ID","completed":true}`. A status list must contain at least one entry.
+  Only `completed` accepts an optional `result` string.
   A completion wait requires a terminal receipt with `completion_pending: false` and a recorded
   completion. A different finished result, a terminal receipt that owes no completion, a
   terminal status outside the requested statuses, or an unknown or expired ID is impossible.
@@ -439,25 +450,34 @@ up to 2 MiB. A predicate can use the following nodes.
   session is impossible. A cursor that fell behind the buffer causes a gap.
 - `{"state":{"pointer":"/self/position","within":{"point":[340,366],"radius":3}}}`.
   The pointer uses JSON Pointer syntax. Supply one operator. `eq` and `ne` compare JSON
-  values of the same type. `lt`, `le`, `gt` and `ge` compare numbers.
+  values of the same type and compare numbers by value. For example, `90` equals `90.0`.
+  `lt`, `le`, `gt` and `ge` compare numbers.
   `exists` takes a boolean and distinguishes a missing value from JSON null.
   `within` compares numeric coordinate arrays using 2-D or 3-D distance as selected by the
   length of `point`, including the radius boundary. A missing value or type mismatch makes
   a comparison false, except for `exists`.
-- `{"all":[...]}` or `{"any":[...]}`, with at most 16 children per group and four levels
-  including the leaf. An all group is impossible if any child is impossible, then checks
+- `{"all":[...]}` or `{"any":[...]}`. An all group is impossible if any child is impossible, then checks
   for a gap, and is satisfied when every child is satisfied. An any group is satisfied
   if any child is satisfied. Otherwise it stays pending while a child is pending, then
   reports a gap if any child has one or impossible if every child is impossible.
 
-The endpoint re-evaluates on state publications and events. Each result returns HTTP 200 with
+The endpoint evaluates state publications and events in order. It snapshots shared data under
+the journal mutex and performs predicate evaluation and event scans outside it. An event leaf
+scans the initial retained events once and checks new events as they are published. The
+stress fixture fills the event buffer, drives 16 maximum-size waits concurrently, and requires
+a `publish_state` call to finish in under 5 ms. Only publications before the deadline can
+satisfy a wait.
+
+Each result returns HTTP 200 with
 `result` (`satisfied`, `impossible`, `timeout` or `gap`), `at_ms`, `state`, `cursor`,
 `matches`, and nullable `detail`. `matches` includes the satisfied command receipts and
 event payloads. Each entry has a JSON Pointer `path` to the leaf (the root is the empty
 string), plus `command` or `event`. An event match has its own `cursor`. Chain the next
 wait from that match's cursor to keep buffered events that arrived later. The top-level
 cursor names the newest event at evaluation. A gap adds `gap_after`, the exclusive cursor
-after which the buffer has lost events for the first leaf contributing the gap.
+after which the buffer has lost events for the first leaf contributing the gap. The publication
+history retains the 512 most recent state or event updates. If a wait falls behind that history,
+it returns a gap with both `gap_after_revision` and `gap_after` from the last snapshot it captured.
 Malformed predicates and future cursors for the current session return 400 `invalid_predicate`.
 
 ### Completions
@@ -793,10 +813,10 @@ HTTP errors without a new receipt are listed under [HTTP control](#http-control)
 [outcome-sell]: ../crates/eqoxide-net/src/action_loop.rs#L1316
 [outcome-shop-end]: ../crates/eqoxide-net/src/action_loop.rs#L1389
 [outcome-sell-expire]: ../crates/eqoxide-net/src/action_loop.rs#L1288
-[outcome-poll]: ../crates/eqoxide-headless/src/control.rs#L719
-[outcome-fence]: ../crates/eqoxide-headless/src/control.rs#L556
-[outcome-retire]: ../crates/eqoxide-headless/src/control.rs#L974
-[outcome-admission]: ../crates/eqoxide-headless/src/control.rs#L1288
+[outcome-poll]: ../crates/eqoxide-headless/src/control.rs#L710
+[outcome-fence]: ../crates/eqoxide-headless/src/control.rs#L564
+[outcome-retire]: ../crates/eqoxide-headless/src/control.rs#L967
+[outcome-admission]: ../crates/eqoxide-headless/src/control.rs#L1291
 [outcome-step]: ../crates/eqoxide-headless/src/runtime.rs#L609
 [outcome-supersede]: ../crates/eqoxide-headless/src/runtime.rs#L461
 [outcome-halt]: ../crates/eqoxide-headless/src/runtime.rs#L569

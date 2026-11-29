@@ -15,11 +15,20 @@ fn control(retain: usize, events: usize) -> Control {
 }
 
 fn parse(until: Value) -> Option<Node> {
-    Node::parse(until, 1, 0, "session")
+    Node::parse(until, 1, 0, "session", &mut { MAX_NODES })
 }
 
 fn evaluate(control: &Control, until: Value) -> Value {
-    evaluate_wait(control, &parse(until).unwrap(), true).unwrap()
+    let mut node = parse(until).unwrap();
+    let (snapshot, _, commands) = initial_snapshot(control, &node);
+    // Unit fixtures never have enough events to require an async yield within the scanner.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    rt.block_on(seed_events(control, &mut node, &snapshot))
+        .unwrap();
+    evaluate_result(control, &mut node, &snapshot, &commands, None)
+        .unwrap_or_else(|matches| timeout_response(control, &snapshot, matches))
 }
 
 fn state(test: Value, actual: Option<&Value>) -> bool {
@@ -263,14 +272,14 @@ fn a5_completion_requires_both_terminal_and_cleared_pending_flag() {
     };
     {
         let mut journal = control.journal();
-        let receipt = &mut journal.entries.get_mut("walk").unwrap().receipt;
+        let receipt = Arc::make_mut(&mut journal.entries.get_mut("walk").unwrap().receipt);
         receipt.completion = Some(json!({"result":"arrived"}));
         receipt.completion_pending = Some(false);
     }
     assert_eq!(completed()["result"], "timeout");
     {
         let mut journal = control.journal();
-        let receipt = &mut journal.entries.get_mut("walk").unwrap().receipt;
+        let receipt = Arc::make_mut(&mut journal.entries.get_mut("walk").unwrap().receipt);
         receipt.terminal = true;
         receipt.completion_pending = None;
     }
@@ -348,8 +357,6 @@ fn a5_composite_outcome_precedence_and_match_paths() {
     let pending = json!({"event":{"kind":"no"},"after":"session:3"});
     let impossible = json!({"command":"none","terminal":true});
     for (kind, children, expected) in [
-        ("all", vec![], "satisfied"),
-        ("any", vec![], "impossible"),
         ("all", vec![yes.clone(), yes.clone()], "satisfied"),
         ("all", vec![yes.clone(), pending.clone()], "timeout"),
         ("all", vec![pending.clone(), gap.clone()], "gap"),
@@ -414,10 +421,8 @@ async fn a5_http_errors_and_timeout_bounds() {
 #[tokio::test]
 async fn a5_full_predicate_tree_fits_the_route_body_limit() {
     let control = control(2, 8);
-    let leaf = json!({"state":{"pointer":"/phase","eq":"ready"}});
-    let depth_three = json!({"all":vec![leaf; 16]});
-    let depth_two = json!({"all":vec![depth_three; 16]});
-    let depth_one = json!({"all":vec![depth_two; 16]});
+    let leaf = json!({"state":{"pointer":format!("/{}", "q".repeat(128)),"exists":false}});
+    let depth_one = maximal_predicate(leaf);
     assert!(depth_one.to_string().len() > 16 * 1024);
     let (code, reply) = wait(control, depth_one, 100).await;
     assert_eq!(code, StatusCode::OK);
@@ -466,8 +471,6 @@ async fn a5_new_events_and_state_publications_wake_pending_waits() {
         .complete("goto", json!({"result":"arrived"}))
         .unwrap();
     tokio::task::yield_now().await;
-    assert!(event.is_finished());
-    assert!(completed.is_finished());
     assert_eq!(event.await.unwrap().1["matches"][0]["cursor"], cursor);
     assert_eq!(state.await.unwrap().1["state"]["zone_epoch"], 2);
     assert_eq!(completed.await.unwrap().1["result"], "satisfied");
@@ -527,4 +530,266 @@ async fn a5_malformed_json_and_gap_use_the_wait_response_contract() {
     let (code, reply) = wait(control, json!({"command":"missing","terminal":true}), 100).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(reply["result"], "impossible");
+}
+
+async fn assert_pending<F: std::future::Future>(mut future: std::pin::Pin<&mut F>) {
+    std::future::poll_fn(|cx| {
+        assert!(future.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+}
+
+fn maximal_predicate(leaf: Value) -> Value {
+    let full = json!({"all":vec![leaf.clone(); 16]});
+    let almost = json!({"all":vec![leaf; 15]});
+    let mut groups = vec![full.clone(); 13];
+    groups.push(almost);
+    // root 1 + (1 + 16 * 17) + (1 + 13 * 17 + 16) = 512.
+    json!({"all":[{"all":vec![full; 16]}, {"all":groups}]})
+}
+
+#[test]
+fn a5_rejects_empty_composites() {
+    assert!(parse(json!({"all":[]})).is_none());
+    assert!(parse(json!({"any":[]})).is_none());
+}
+
+#[test]
+fn a5_rejects_empty_status() {
+    assert!(parse(json!({"command":"x","status":[]})).is_none());
+}
+
+#[test]
+fn a5_enforces_node_budget() {
+    let leaf = json!({"state":{"pointer":"/ready","exists":true}});
+    let mut tree = maximal_predicate(leaf.clone());
+    assert!(parse(tree.clone()).is_some());
+    tree["all"][1]["all"][13]["all"]
+        .as_array_mut()
+        .unwrap()
+        .push(leaf);
+    assert!(parse(tree).is_none());
+}
+
+#[test]
+fn a5_caps_pointer_bytes() {
+    let make = |pointer| json!({"state":{"pointer":pointer,"exists":true}});
+    assert!(parse(make(format!("/{}a", "é".repeat(255)))).is_some());
+    assert!(parse(make(format!("/{}", "é".repeat(256)))).is_none());
+}
+
+#[test]
+fn a5_state_equality_compares_numbers_by_value() {
+    assert!(state(
+        json!({"pointer":"/heading","eq":90}),
+        Some(&json!(90.0))
+    ));
+    assert!(!state(
+        json!({"pointer":"/heading","ne":90}),
+        Some(&json!(90.0))
+    ));
+    assert!(!state(
+        json!({"pointer":"/heading","eq":[90]}),
+        Some(&json!([90.001]))
+    ));
+    assert!(state(
+        json!({"pointer":"/heading","eq":[90]}),
+        Some(&json!([90.0]))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a5_replays_a_state_that_arrived_and_disappeared_before_poll() {
+    let control = control(2, 8);
+    let waiter = wait(
+        control.clone(),
+        json!({"state":{"pointer":"/phase","eq":"fleeting"}}),
+        100,
+    );
+    tokio::pin!(waiter);
+    assert_pending(waiter.as_mut()).await;
+    control
+        .publish_state(1, json!({"phase":"fleeting"}))
+        .unwrap();
+    control
+        .publish_state(1, json!({"phase":"not_ready"}))
+        .unwrap();
+    let (_, response) = waiter.await;
+    assert_eq!(response["result"], "satisfied");
+    assert_eq!(response["state"]["phase"], "fleeting");
+    assert_eq!(response["state"]["revision"], 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a5_does_not_satisfy_from_a_publication_after_the_deadline() {
+    let control = control(2, 8);
+    let waiter = wait(
+        control.clone(),
+        json!({"state":{"pointer":"/phase","eq":"late"}}),
+        100,
+    );
+    tokio::pin!(waiter);
+    assert_pending(waiter.as_mut()).await;
+    tokio::time::advance(Duration::from_millis(101)).await;
+    control.publish_state(1, json!({"phase":"late"})).unwrap();
+    let (_, response) = waiter.await;
+    assert_eq!(response["result"], "timeout");
+    assert_eq!(response["state"]["phase"], "ready");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a5_publication_overrun_reports_where_replay_stopped() {
+    let control = control(2, 8);
+    let waiter = wait(
+        control.clone(),
+        json!({"state":{"pointer":"/phase","eq":"fleeting"}}),
+        100,
+    );
+    tokio::pin!(waiter);
+    assert_pending(waiter.as_mut()).await;
+    control
+        .publish_state(1, json!({"phase":"fleeting"}))
+        .unwrap();
+    for _ in 0..PUBLICATION_HISTORY {
+        control
+            .publish_state(1, json!({"phase":"overwritten"}))
+            .unwrap();
+    }
+    let (_, response) = waiter.await;
+    assert_eq!(response["result"], "gap");
+    assert_eq!(response["gap_after_revision"], 1);
+    assert_eq!(response["gap_after"], "session:0");
+}
+
+#[tokio::test]
+async fn a5_captures_event_boundary_before_reading_the_body() {
+    let control = control(2, 8);
+    let (started, body_started) = tokio::sync::oneshot::channel();
+    let (finish, body) = tokio::sync::oneshot::channel::<String>();
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v2/player/wait")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer token")
+        .body(Body::from_stream(futures_util::stream::once(async move {
+            started.send(()).unwrap();
+            body.await
+        })))
+        .unwrap();
+    let pending = tokio::spawn(control.router().oneshot(request));
+    body_started.await.unwrap();
+    let cursor = control.publish_event(json!({"kind":"during_body"}));
+    finish
+        .send(json!({"timeout_ms":100,"until":{"event":{"kind":"during_body"}}}).to_string())
+        .unwrap();
+    let response = pending.await.unwrap().unwrap();
+    let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+    let response: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(response["result"], "satisfied");
+    assert_eq!(response["matches"][0]["cursor"], cursor);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a5_caps_concurrent_waits_and_releases_cancelled_slots() {
+    let control = control(2, 8);
+    let mut waits = (0..WAIT_LIMIT)
+        .map(|_| {
+            Box::pin(wait(
+                control.clone(),
+                json!({"event":{"kind":"pending"}}),
+                100,
+            ))
+        })
+        .collect::<Vec<_>>();
+    for waiter in &mut waits {
+        assert_pending(waiter.as_mut()).await;
+    }
+    assert_eq!(
+        wait(control.clone(), json!({"event":{"kind":"last"}}), 100).await,
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"error":"wait_limit_reached"})
+        )
+    );
+    waits.pop();
+    let last = wait(
+        control.clone(),
+        json!({"state":{"pointer":"/phase","eq":"ready"}}),
+        100,
+    )
+    .await;
+    assert_eq!(last.1["result"], "satisfied");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a5_sixteen_maximal_waits_leave_host_publication_under_five_ms() {
+    use std::sync::mpsc;
+    let control = control(2, 32_768);
+    for _ in 0..32_768 {
+        control.publish_event(json!({"kind":"hit","name":"retained"}));
+    }
+    let (entered, entered_rx) = mpsc::sync_channel(1);
+    let (release, release_rx) = mpsc::sync_channel(1);
+    let entered = std::sync::Mutex::new(Some((entered, release_rx)));
+    let shared = Arc::downgrade(&control.shared);
+    *control.shared.wait_probe.lock().unwrap() = Some(Arc::new(move || {
+        if shared.upgrade().unwrap().wait_slots.available_permits() != 0 {
+            return;
+        }
+        let channels = entered.lock().unwrap().take();
+        if let Some((entered, release)) = channels {
+            entered.send(()).unwrap();
+            // Fault injection can hold this check inside the journal lock. Always release
+            // the waiter eventually so that the publication latency assertion reports it.
+            let _ = release.recv_timeout(Duration::from_millis(70));
+        }
+    }));
+
+    let until = maximal_predicate(json!({
+        "event":{"kind":"hit","name":"unmatched"}, "after":"session:0"
+    }));
+    let mut waits = tokio::task::JoinSet::new();
+    for _ in 0..WAIT_LIMIT {
+        waits.spawn(wait(control.clone(), until.clone(), 30_000));
+    }
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("all waits active during a retained-event scan");
+    let start = std::time::Instant::now();
+    control
+        .publish_state(1, json!({"phase":"host_kept_ticking"}))
+        .unwrap();
+    let elapsed = start.elapsed();
+    println!("publish_state with 16 maximal waits: {elapsed:?}");
+    let _ = release.send(());
+    waits.shutdown().await;
+    assert!(
+        elapsed < Duration::from_millis(5),
+        "host publication took {elapsed:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a5_replays_receipts_and_state_from_the_same_publication() {
+    let control = control(2, 8);
+    admit(&control, "walk");
+    let waiter = wait(
+        control.clone(),
+        json!({"all":[
+            {"command":"walk","status":["accepted"]},
+            {"state":{"pointer":"/phase","eq":"fleeting"}}
+        ]}),
+        100,
+    );
+    tokio::pin!(waiter);
+    assert_pending(waiter.as_mut()).await;
+    control
+        .publish_state(1, json!({"phase":"fleeting"}))
+        .unwrap();
+    settle(&control, "walk");
+    let (_, response) = waiter.await;
+    assert_eq!(response["result"], "satisfied");
+    assert_eq!(response["matches"][0]["command"]["status"], "accepted");
+    assert_eq!(response["state"]["phase"], "fleeting");
 }

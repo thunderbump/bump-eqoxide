@@ -1,9 +1,11 @@
 use std::{
+    ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions, Permissions},
     io::{self, BufRead, BufReader, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
+            ffi::OsStrExt,
             fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
             process::CommandExt,
         },
@@ -40,20 +42,37 @@ pub(super) struct Credentials {
 
 impl Credentials {
     pub fn redact(&self, body: &mut Value) {
+        self.redact_fields(body, false);
+    }
+
+    fn redact_fields(&self, body: &mut Value, diagnostic: bool) {
         match body {
-            Value::String(text) => {
-                // The account name may also occur in an unrelated path or character name.
-                if *text == self.account.username {
+            Value::String(text) if diagnostic => {
+                if [&self.token, &self.account.password, &self.account.username].contains(&&*text) {
                     *text = "[redacted]".into();
                 }
-                for secret in [&self.token, &self.account.password] {
-                    if !secret.is_empty() {
-                        *text = text.replace(secret, "[redacted]");
-                    }
+            }
+            Value::Array(values) => values
+                .iter_mut()
+                .for_each(|value| self.redact_fields(value, diagnostic)),
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    self.redact_fields(
+                        value,
+                        diagnostic
+                            || matches!(
+                                key.as_str(),
+                                "username"
+                                    | "password"
+                                    | "control_token"
+                                    | "error"
+                                    | "detail"
+                                    | "reason"
+                                    | "observed"
+                            ),
+                    );
                 }
             }
-            Value::Array(values) => values.iter_mut().for_each(|value| self.redact(value)),
-            Value::Object(fields) => fields.values_mut().for_each(|value| self.redact(value)),
             _ => {}
         }
     }
@@ -340,12 +359,18 @@ pub(super) fn supervise(dir: PathBuf) -> u8 {
 
 fn supervise_child(dir: &Path, binary: &Path) -> io::Result<u8> {
     check_dir(dir)?;
+    let log = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.join("client.stderr.log"))?;
+    log.set_permissions(Permissions::from_mode(0o600))?;
     let mut child = Command::new(binary)
         .arg("--profile")
         .arg(dir.join(PROFILE))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(log)
         .spawn()?;
     let result = capture(dir, &mut child);
     if result.is_err() {
@@ -417,7 +442,7 @@ pub(super) fn stop(dir: &Path) -> Result<Reply> {
         return Ok(reply);
     }
     let Some(pidfd) = recorded_pid(dir)? else {
-        return read_exit(dir)?.ok_or_else(gone);
+        return wait_for_exit(dir, Duration::from_secs(1))?.ok_or_else(gone);
     };
     // SAFETY: the fd stays open and the optional siginfo pointer is null.
     if unsafe {
@@ -433,20 +458,96 @@ pub(super) fn stop(dir: &Path) -> Result<Reply> {
     {
         return Err(local_error("cannot signal target process"));
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if let Some(reply) = read_exit(dir)? {
-            return Ok(reply);
-        }
-        thread::sleep(POLL);
-    }
-    read_exit(dir)?.ok_or_else(|| {
+    wait_for_exit(dir, Duration::from_secs(10))?.ok_or_else(|| {
         if running(dir) {
-            local_error("timed out waiting for the A6 exit record")
+            exit_timeout()
         } else {
             gone()
         }
     })
+}
+
+fn exit_timeout() -> Reply {
+    local_error("timed out waiting for the A6 exit record")
+}
+
+pub(super) fn wait_exit(dir: &Path, timeout: Duration) -> Result<Reply> {
+    wait_for_exit(dir, timeout)?.ok_or_else(exit_timeout)
+}
+
+fn wait_for_exit(dir: &Path, timeout: Duration) -> Result<Option<Reply>> {
+    if let Some(reply) = read_exit(dir)? {
+        return Ok(Some(reply));
+    }
+    let notification =
+        watch_exit(dir).map_err(|_| local_error("cannot watch for the A6 exit record"))?;
+    // Register before re-reading. The supervisor publishes exit.json by atomic rename.
+    let start = Instant::now();
+    let mut pending = libc::pollfd {
+        fd: notification.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        if let Some(reply) = read_exit(dir)? {
+            return Ok(Some(reply));
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        let millis = (remaining.as_millis() + 1).min(i32::MAX as u128) as i32;
+        // SAFETY: poll borrows one initialized pollfd, whose descriptor remains live.
+        let ready = unsafe { libc::poll(&mut pending, 1, millis) };
+        if ready == 0 && start.elapsed() >= timeout {
+            return Ok(None);
+        }
+        if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return Err(local_error("cannot watch for the A6 exit record"));
+        }
+        if ready > 0 {
+            let mut events = [0u8; 4096];
+            // SAFETY: the owned fd is nonblocking and the buffer is valid for the declared size.
+            let count = unsafe {
+                libc::read(
+                    notification.as_raw_fd(),
+                    events.as_mut_ptr().cast(),
+                    events.len(),
+                )
+            };
+            if count < 0
+                && !matches!(
+                    io::Error::last_os_error().kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                )
+            {
+                return Err(local_error("cannot read the exit notification"));
+            }
+        }
+    }
+}
+
+fn watch_exit(dir: &Path) -> io::Result<OwnedFd> {
+    let path = CString::new(dir.as_os_str().as_bytes())?;
+    // SAFETY: the flags request an owned inotify descriptor without retaining pointers.
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: inotify_init1 returned a new file descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: the descriptor and NUL-terminated path are valid for the duration of the call.
+    if unsafe {
+        libc::inotify_add_watch(
+            fd.as_raw_fd(),
+            path.as_ptr(),
+            libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
 }
 
 pub(super) fn running(dir: &Path) -> bool {

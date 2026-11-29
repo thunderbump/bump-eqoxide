@@ -8,7 +8,8 @@ use std::{collections::BTreeMap, path::PathBuf, process::ExitCode};
 
 use serde_json::{json, Value};
 
-const USAGE: &str = "usage: eqoxide-headless-ctl <launch|command|wait|state|events|packets|stop>";
+const USAGE: &str =
+    "usage: eqoxide-headless-ctl <launch|command|wait|state|events|packets|stop|wait-exit>";
 
 type Result<T> = std::result::Result<T, Reply>;
 
@@ -87,8 +88,12 @@ fn run(verb: &str, args: Vec<String>) -> Result<Reply> {
             ],
             0..=0,
         ),
-        "command" => (&["dir", "resume"], 0..=2),
+        "command" => (
+            &["dir", "resume", "inventory-revision", "merchant-revision"],
+            0..=2,
+        ),
         "wait" => (&["dir", "timeout-ms"], 1..=1),
+        "wait-exit" => (&["dir", "timeout-ms"], 0..=0),
         "state" | "stop" => (&["dir"], 0..=0),
         "events" => (&["dir", "after", "wait"], 0..=0),
         "packets" => (
@@ -108,6 +113,9 @@ fn run(verb: &str, args: Vec<String>) -> Result<Reply> {
     let info = local::Run::open(dir)?;
     let mut reply = if verb == "stop" {
         local::stop(&info.dir)
+    } else if verb == "wait-exit" {
+        let timeout = args.timeout(45_000, u64::MAX)?;
+        local::wait_exit(&info.dir, std::time::Duration::from_millis(timeout))
     } else {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

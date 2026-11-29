@@ -84,10 +84,17 @@ command_id stand >/dev/null
 await '{"state":{"pointer":"/self/sitting","eq":false}}' >/dev/null
 ```
 
-Issue `"$CTL" command --dir "$dir" camp` for the ordinary camp timer. The supervisor writes
-`exit.json` when camp completes. It contains `status: "camped"` and the camp command ID.
-After that, `"$CTL" stop --dir "$dir"` prints the saved exit record. To end the fixture
-immediately, use `stop` in place of `camp`. The client handles SIGTERM as a normal logout.
+Camp starts the ordinary camp timer. Wait for the supervisor's A6 exit record and check that
+it names the camp command.
+
+```bash
+camp_id=$(command_id camp)
+"$CTL" wait-exit --dir "$dir" --timeout-ms 45000 |
+  jq -e --arg id "$camp_id" '.status == "camped" and .command_id == $id'
+```
+
+To end the fixture immediately, use `stop` in place of `camp`. The client handles SIGTERM as
+a normal logout.
 
 A successful command PUT records admission. Use a completion wait for motion, a status wait
 for a particular receipt status, or a state wait for an observed effect such as posture.
