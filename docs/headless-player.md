@@ -249,6 +249,13 @@ attributable veto settles `refused` with `sell_vetoed`. Invalid inputs, out-of-r
 missing items, no-drop items and invalid stack quantities return without a sell echo. A missing
 item record or instance can also emit red chat
 (`eqemu:zone/client_packet.cpp@cd66dd0a6:14374-14429`).
+A slotless echo with a nonzero quantity or price is not native's veto and settles nothing.
+A veto names only the merchant: it answers one unanswered UI sell of that merchant, but not
+which one when there are several, so those stay unanswered until the vetoes counted for the
+merchant cover all of them. An echo that arrives after the six-second evidence window is never
+the sell's evidence, even if the window's sweep has not run yet. The expired sell's key is then
+kept as an unanswered sale, so its late echo makes the next sell of that key
+`attribution_ambiguous` instead of confirming it.
 
 `target` still sends `OP_TargetMouse` and ends `unknown` with `no_server_receipt_in_protocol`
 after its send. An attack that turns attack on waits for its first attributed swing (see

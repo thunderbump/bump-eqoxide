@@ -8,7 +8,7 @@ use eqoxide_net::{
     action_loop::ActionLoop,
     packet_telemetry::SessionTrace,
     protocol::*,
-    testkit::{ack_all_reliable, age_attack_candidate, note_inbound_gap, open_inbound_hole, out_of_order_ack_all, drain_gameplay_commands, receive_gameplay_packet, settle_attack_evidence, settle_attack_evidence_now, receive_shop_packet, test_stream_with_peer, LootFixture},
+    testkit::{ack_all_reliable, age_attack_candidate, expire_pending_sell, note_inbound_gap, open_inbound_hole, out_of_order_ack_all, drain_gameplay_commands, receive_gameplay_packet, settle_attack_evidence, settle_attack_evidence_now, receive_shop_packet, test_stream_with_peer, LootFixture},
     transport::{with_packet_trace, EqStream},
 };
 use serde_json::{json, Value};
@@ -2588,14 +2588,17 @@ async fn a_buy_after_the_ui_buy_was_answered_confirms() {
 }
 
 fn receive_sell_echo(session: &mut Session, merchant: u32, slot: i16) -> u64 {
+    let (quantity, price) = if slot >= 0 { (1, 10) } else { (0, 0) };
+    receive_sell_echo_shaped(session, merchant, slot, quantity, price)
+}
+
+fn receive_sell_echo_shaped(session: &mut Session, merchant: u32, slot: i16, quantity: u32, price: u32) -> u64 {
     let mut echo = [0; 20];
     echo[..4].copy_from_slice(&merchant.to_le_bytes());
     echo[4..6].copy_from_slice(&slot.to_le_bytes());
     echo[6..10].fill(255); // top-level slot, no augment
-    if slot >= 0 {
-        echo[12..16].copy_from_slice(&1u32.to_le_bytes());
-        echo[16..20].copy_from_slice(&10u32.to_le_bytes());
-    }
+    echo[12..16].copy_from_slice(&quantity.to_le_bytes());
+    echo[16..20].copy_from_slice(&price.to_le_bytes());
     receive_gameplay_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
         OP_SHOP_PLAYER_SELL, &echo).unwrap()
 }
@@ -2750,6 +2753,101 @@ async fn sell_slotless_veto_is_refused_only_when_attributable() {
             assert_transaction_block(&session, Value::Null);
         }
     }
+}
+
+/// A slotless veto answers one UI sell of the merchant but not which: with two unanswered, a
+/// later v2 sell of either slot stays ambiguous after one veto, and is attributable once two
+/// vetoes have answered both.
+#[tokio::test]
+async fn sell_vetoes_answer_ui_sells_only_when_they_cover_all_of_them() {
+    for vetoes in [1, 2] {
+        let mut session = Session::new().await;
+        send_ui_sell(&mut session, 23);
+        send_ui_sell(&mut session, 24);
+        for _ in 0..vetoes {
+            receive_sell_echo(&mut session, 8, -1);
+        }
+        send_sell(&mut session, "sell", 23).await;
+        receive_sell_echo(&mut session, 8, 23);
+        session.host.update_knowledge(&session.gs);
+        if vetoes == 1 {
+            session.assert_outcome("sell", Status::Unknown, "attribution_ambiguous");
+        } else {
+            assert_eq!(session.host.control.command("sell").unwrap().status, Status::Confirmed);
+        }
+    }
+}
+
+/// A slotless echo that is not native's veto shape (quantity and price zero) is no verdict.
+#[tokio::test]
+async fn sell_slotless_echo_with_a_price_is_not_a_veto() {
+    let mut session = Session::new().await;
+    send_sell(&mut session, "sell", 23).await;
+    receive_sell_echo_shaped(&mut session, 8, -1, 1, 10);
+    session.host.update_knowledge(&session.gs);
+    assert_eq!(session.host.control.command("sell").unwrap().status, Status::Sent);
+}
+
+/// An echo after the evidence deadline is never the sell's, even before the sweep runs; and the
+/// expired sell's key stays unanswered, so its late echo cannot confirm the next sell.
+#[tokio::test]
+async fn sell_echo_after_the_deadline_is_not_attributed() {
+    let mut session = Session::new().await;
+    send_sell(&mut session, "late", 23).await;
+    expire_pending_sell(&mut session.action_loop);
+    receive_sell_echo(&mut session, 8, 23);
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("late", Status::Unknown, "no_server_evidence_within_window");
+
+    let mut session = Session::new().await;
+    send_sell(&mut session, "late", 23).await;
+    expire_pending_sell(&mut session.action_loop);
+    session.drain();
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("late", Status::Unknown, "no_server_evidence_within_window");
+    // The late echo of that sell arrives while the next sell of the same key waits.
+    session.host.transaction_blocking_command = None; // relog stand-in: admit the next sell
+    send_sell(&mut session, "next", 23).await;
+    receive_sell_echo(&mut session, 8, 23);
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("next", Status::Unknown, "attribution_ambiguous");
+}
+
+/// The overflow outlives the queue: after it drains, a shop end is still ambiguous.
+#[tokio::test]
+async fn sell_shop_end_after_a_drained_overflow_is_ambiguous() {
+    let mut session = Session::new().await;
+    for slot in 0..33 {
+        send_ui_sell(&mut session, 100 + slot);
+    }
+    for slot in 1..33 {
+        receive_sell_echo(&mut session, 8, 100 + slot as i16);
+    }
+    send_sell(&mut session, "sell", 23).await;
+    receive_gameplay_packet(&mut session.action_loop, &mut session.stream, &mut session.gs,
+        OP_SHOP_END_CONFIRM, &[]);
+    session.host.update_knowledge(&session.gs);
+    session.assert_outcome("sell", Status::Unknown, "attribution_ambiguous");
+}
+
+/// The block's cause reaches `GET /v2/player/state`, not only the in-process snapshot.
+#[tokio::test]
+async fn the_state_route_names_the_blocking_transaction() {
+    let mut session = Session::new().await;
+    send_sell(&mut session, "pending-sell", 23).await;
+    session.host.publish_state(json!({"phase":"ready"})).unwrap();
+    let response = session.host.control.router().oneshot(
+        Request::get("/v2/player/state")
+            .header("authorization", "Bearer test-credential")
+            .body(Body::empty())
+            .unwrap(),
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let state: Value = serde_json::from_slice(&body).unwrap();
+    let state = state.get("state").unwrap_or(&state);
+    assert_eq!(state["transactions_blocked_until_relog"], true, "{state}");
+    assert_eq!(state["transactions_blocked_by"], json!({"command":"pending-sell","reason":"transaction_pending"}), "{state}");
 }
 
 #[tokio::test]

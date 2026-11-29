@@ -569,6 +569,9 @@ pub struct ActionLoop {
     pending_sell: Option<PendingSell>,
     untagged_sells: std::collections::VecDeque<(u32, i16)>,
     untagged_sells_overflowed: bool,
+    /// Slotless vetoes per merchant that answered some UI sell of that merchant, though not which
+    /// one. When they cover every unanswered UI sell of the merchant, all of them are answered.
+    sell_veto_credit: std::collections::HashMap<u32, usize>,
     /// The entity the last target drain set, and the `target` command that set it (`None` for a
     /// UI or v1 target, or an automatic one).
     target_owner: Option<(u32, Option<std::sync::Arc<str>>)>,
@@ -768,6 +771,7 @@ impl ActionLoop {
             pending_sell: None,
             untagged_sells: std::collections::VecDeque::new(),
             untagged_sells_overflowed: false,
+            sell_veto_credit: std::collections::HashMap::new(),
             target_owner: None,
             attack_candidate: None,
             attack_gaps_at_on: None,
@@ -1098,6 +1102,7 @@ impl ActionLoop {
             self.sell_epoch = epoch;
             self.untagged_sells.clear();
             self.untagged_sells_overflowed = false;
+            self.sell_veto_credit.clear();
             self.finish_sell("unconfirmed", "zone_epoch_changed");
         }
     }
@@ -1108,6 +1113,32 @@ impl ActionLoop {
         }
     }
 
+    /// A tagged sell past its evidence deadline ends `unknown`. Its echo may still come, with no
+    /// time bound, so its key is kept as an unanswered sale: a later echo of that key answers it
+    /// and cannot confirm the next tagged sell.
+    fn expire_sell(&mut self) {
+        if let Some(sell) = self.pending_sell.as_ref().filter(|sell| sell.sent_at.elapsed() >= SHOP_PENDING_REAP) {
+            let key = (sell.merchant_id, sell.slot);
+            self.finish_sell("unconfirmed", "no_server_evidence_within_window");
+            self.remember_untagged_sell(key);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub(crate) fn expire_pending_sell_for_fixture(&mut self) {
+        if let Some(sell) = self.pending_sell.as_mut() {
+            sell.sent_at = Instant::now() - SHOP_PENDING_REAP;
+        }
+    }
+
+    fn remember_untagged_sell(&mut self, key: (u32, i16)) {
+        if self.untagged_sells.len() == UNANSWERED_SHOP_LIMIT {
+            self.untagged_sells.pop_front();
+            self.untagged_sells_overflowed = true;
+        }
+        self.untagged_sells.push_back(key);
+    }
+
     fn observe_sell_echo(&mut self, payload: &[u8], trace: Option<(&EqStream, u64)>) {
         if payload.len() != 20 { return; }
         let merchant = u32::from_le_bytes(payload[..4].try_into().unwrap());
@@ -1115,6 +1146,10 @@ impl ActionLoop {
         let subindex = i16::from_le_bytes([payload[6], payload[7]]);
         let augment = i16::from_le_bytes([payload[8], payload[9]]);
         if subindex != -1 || augment != -1 { return; }
+        let quantity = u32::from_le_bytes(payload[12..16].try_into().unwrap());
+        let price = u32::from_le_bytes(payload[16..20].try_into().unwrap());
+        // An echo past the deadline is never this sell's evidence (`expire_sell`).
+        self.expire_sell();
 
         // The native success echo follows payment and inventory removal. Presell script vetoes
         // echo slot -1 (merchant only), while validation failures return without a sell echo.
@@ -1122,7 +1157,10 @@ impl ActionLoop {
         // eqemu:zone/client_packet.cpp@cd66dd0a6:14464
         // eqemu:zone/client_packet.cpp@cd66dd0a6:14556-14579
         // eqemu:common/patches/rof2.cpp@cd66dd0a6:3676-3688
+        // A native veto zeroes quantity and price (client_packet.cpp@cd66dd0a6:14419-14425);
+        // a slotless echo of any other shape is not one, and settles nothing.
         let vetoed = slot == -1;
+        if vetoed && (quantity != 0 || price != 0) { return; }
         let matches = |(npc, inv_slot)| npc == merchant && (vetoed || inv_slot == slot);
         let mut ui_matches = self.untagged_sells.iter().copied().enumerate()
             .filter(|&(_, key)| matches(key));
@@ -1143,11 +1181,26 @@ impl ActionLoop {
                 }
             }
         } else if let Some((index, _)) = first_ui {
-            // The key still has an unanswered UI sell after a slotless veto if more than one
-            // slot could have generated it. When the key is exact, one reply answers one sell.
-            if !vetoed || ui_matches.next().is_none() {
+            // A slotless veto answers one UI sell of the merchant, but not which one when there
+            // are several: it is counted, and only once the count covers all of them are they
+            // all answered. An exact echo answers its own sale.
+            if !vetoed {
                 self.untagged_sells.remove(index);
+            } else if ui_matches.next().is_none() {
+                self.untagged_sells.remove(index);
+            } else {
+                *self.sell_veto_credit.entry(merchant).or_default() += 1;
             }
+            self.settle_veto_credit(merchant);
+        }
+    }
+
+    fn settle_veto_credit(&mut self, merchant: u32) {
+        let unanswered = self.untagged_sells.iter().filter(|(npc, _)| *npc == merchant).count();
+        let credit = self.sell_veto_credit.get(&merchant).copied().unwrap_or(0);
+        if credit > 0 && credit >= unanswered {
+            self.untagged_sells.retain(|(npc, _)| *npc != merchant);
+            self.sell_veto_credit.remove(&merchant);
         }
     }
 
@@ -1270,9 +1323,7 @@ impl ActionLoop {
     /// #475 closed, and what the `fulfill_*` side does about it.
     fn reap_expired_pending(&mut self) {
         let now = Instant::now();
-        if self.pending_sell.as_ref().is_some_and(|sell| sell.sent_at.elapsed() >= SHOP_PENDING_REAP) {
-            self.finish_sell("unconfirmed", "no_server_evidence_within_window");
-        }
+        self.expire_sell();
         if self.pending_buy.as_ref().is_some_and(|p| p.sent_at.elapsed() >= SHOP_PENDING_REAP) {
             let p = self.pending_buy.take().unwrap();
             self.reaped_buy_keys.push(((p.merchant_id, p.slot), now + ECHO_QUARANTINE));
@@ -2699,11 +2750,7 @@ impl ActionLoop {
                 self.command.actions().hold_drained(Action::MerchantSell, 0);
                 self.pending_sell = Some(PendingSell { command, merchant_id, slot, sent_at: Instant::now() });
             } else {
-                if self.untagged_sells.len() == UNANSWERED_SHOP_LIMIT {
-                    self.untagged_sells.pop_front();
-                    self.untagged_sells_overflowed = true;
-                }
-                self.untagged_sells.push_back((merchant_id, slot));
+                self.remember_untagged_sell((merchant_id, slot));
             }
             tracing::info!("EQ: shop sell — merchant_id={} slot={} qty={}", merchant_id, slot, quantity);
             // No optimistic "Sold" log: the server's OP_ShopPlayerSell echo (apply_shop_player_sell)
