@@ -250,10 +250,17 @@ confirmation. Readiness loss, death or zone departure stops loot item takes and 
 cleanup close. A tagged loot request still waiting to open is dropped on death. Confirmed loot evidence names `action: "loot"` and comes from the reply to the
 execution that opened the corpse. Buy, sell and merchant-open confirmation use the correlated
 server echo. An empty `OP_ShopEndConfirm` refuses a pending buy with `server_refused` only when
-the merchant's RoF2 open reply has a known tab mask without Parcel, the client has no retained
-parcel engagement, every other shop request has been answered, and no UI or v1 buy or client
-`OP_ShopEnd` remains unanswered. Any other shape
-leaves the buy `unknown` / `attribution_ambiguous`.
+the merchant's RoF2 open reply has a known tab mask without Parcel, parcel engagement is
+clear, and no UI or v1 buy or client `OP_ShopEnd` remains unanswered. An unanswered
+`OP_ShopRequest` does not prevent refusal. Native's handler sends only `OP_ShopRequest`
+replies or returns silently. It never calls `SendMerchantEnd`, and replies travel in order
+(`eqemu:zone/client_packet.cpp@cd66dd0a6:14589-14708`,
+`eqemu:zone/client.cpp@cd66dd0a6:13276-13286`). Other shop-end shapes leave the buy
+`unknown` / `attribution_ambiguous`.
+
+A fence that wins after buy claim and before the first send suppresses the entire buy.
+At `3b6fbbd` a claimed buy in that window sent `OP_ShopRequest` and suppressed
+`OP_ShopPlayerBuy`. Now it sends neither packet, as with `dispatch_timeout`.
 The native buy handler's three shop-end paths return before debiting coin
 (`eqemu:zone/client_packet.cpp@cd66dd0a6:14144-14153`,
 `eqemu:zone/client_packet.cpp@cd66dd0a6:14188-14196`,
@@ -298,7 +305,10 @@ its packets appear in `evidence.packets`. Silence ends the move `unknown` /
 `no_server_receipt_in_protocol`, without a relog block or stale revision.
 A later move overlapping unanswered slots in the same zone still applies locally, and resync
 packets still update the inventory. Those packets cannot settle the later receipt because a
-prior move could have caused them. `eqemu:zone/inventory.cpp@cd66dd0a6:2238-2310`.
+prior move could have caused them. Bag-content moves share the resync slot of their
+parent bag, including the cursor. This applies to v2 moves and moves from the UI or v1.
+`eqemu:common/inventory_profile.cpp@cd66dd0a6:1061-1083`,
+`eqemu:zone/inventory.cpp@cd66dd0a6:2238-2310`.
 
 #### Which unknown outcomes require relog
 
@@ -312,8 +322,8 @@ A pre-claim `refused` / `not_ready` never sets the flag.
 
 | Operation | Unknown reason | Inventory-changing request sent? | Blocks? | Can block without timeout, death, zone change or disconnect? |
 | --- | --- | --- | --- | --- |
-| `buy` | `attribution_ambiguous` on empty shop end with retained Parcel engagement or unknown tabs | Yes | **No**, deliberate exception | — |
-| `buy` retry | `attribution_ambiguous` on an echo shared only with an unanswered Parcel-exception buy | Yes | **No**, deliberate exception | — |
+| `buy` | `attribution_ambiguous` on an empty shop end with retained Parcel engagement and no competing buy or own shop end | Yes | **No**, deliberate exception | — |
+| `buy` retry | `attribution_ambiguous` on an echo shared only with an unanswered Parcel-exception buy, while parcel-engaged and with no unanswered UI or v1 buy | Yes | **No**, deliberate exception | — |
 | `buy` | Other `attribution_ambiguous` | Yes | Yes | Yes, competing UI or v1 shop traffic |
 | `buy` | `tracking_lost` | Check the send if the response channel closes or the fence wins | If sent | No, loss of the response path |
 | `buy` | `no_server_evidence_within_window` | Yes on network expiry. Check the send on host deadline. | If sent | No |
@@ -353,6 +363,10 @@ camp/save/relog to reconcile.
   - a v2 `buy` whose echo matches a UI buy of the same merchant and slot sent in this zone and not yet answered by its own echo, or whose `OP_ShopEndConfirm` arrives while any UI buy is unanswered. A late echo has no time bound, so a UI buy stays unanswered until its echo or a zone change. A silently refused UI buy (lore conflict, no room, level) therefore leaves later v2 buys of that merchant and slot `unknown` for the rest of the zone. Past 32 unanswered UI buys in a zone, every v2 buy is `unknown` until the zone changes.
   - a v2 `sell` whose echo matches an unanswered UI or v1 sell in the same zone. For a successful echo the key is merchant and slot. For a slot-`-1` veto, any unanswered sell to that merchant could explain it. A shop end is ambiguous while any UI or v1 sell is unanswered. After more than 32 unanswered sells, every otherwise matching tagged sell reply is ambiguous until the zone changes.
   The reply is then not listed as the command's evidence. Ambiguity is judged when the reply arrives.
+- **Silently dropped merchant closes.** A later `merchant_open` for the same NPC may end
+  `unknown` / `attribution_ambiguous` until the zone changes. The open reply carries only
+  the NPC ID, so the client cannot tell whether it answered the earlier close. This does
+  not set the relog flag or prevent a later buy from being refused by an empty shop end.
 - **Parcel merchant buy exceptions.** A Parcel-tab or unknown-tab open marks the client as
   possibly engaged with a Parcel merchant. Opening a regular merchant leaves that state set.
   Native sets engagement through `SendBulkParcels` at
@@ -361,18 +375,23 @@ camp/save/relog to reconcile.
   (`eqemu:zone/client.cpp@cd66dd0a6:13276-13286`), cancel-trade
   (`eqemu:zone/client_packet.cpp@cd66dd0a6:4345-4348`), or the prune handler
   (`eqemu:zone/worldserver.cpp@cd66dd0a6:3680-3694`). The client clears its engagement
-  only on `OP_ShopEndConfirm`. V2 `merchant_close` sends `OP_ShopRequest`, so it does not clear it.
-  - An empty shop end with retained Parcel engagement or unknown tabs settles the buy
-    `unknown` / `attribution_ambiguous` without a relog block. In a v2-only session, the
+  on `OP_ShopEndConfirm` and at zone-in. Native initializes it to false when constructing
+  the new Client (`eqemu:zone/client.cpp@cd66dd0a6:686`). V2 `merchant_close` sends
+  `OP_ShopRequest`, so it does not clear it.
+  - An empty shop end during retained Parcel engagement settles the buy
+    `unknown` / `attribution_ambiguous` without a relog block if no UI or v1 buy or
+    client `OP_ShopEnd` is unanswered. UI buy history overflow also disables the
+    exception. In a v2-only session, the
     buy could have succeeded only if that shop end came from a parcel prune, which requires
     the non-default prune rule and the world timer below.
   - After that outcome, no later v2 buy of the same merchant and slot can confirm while the
     key is kept. If an echo arrives while a retry is outstanding and the only competing
     key is from the Parcel exception, the retry also ends `unknown` /
-    `attribution_ambiguous` without a relog block. One unanswered key remains after that
+    `attribution_ambiguous` without a relog block if parcel engagement is still set
+    and there is no unanswered UI or v1 buy or overflow. One unanswered key remains after that
     shared echo. A matching echo with no pending buy of that key clears one kept entry.
-    A zone change clears them all. A shop end does not clear keys. After more than 32
-    unanswered entries, overflow suppresses confirmations until the zone changes.
+    A zone change clears them all. A shop end does not clear keys. Parcel keys are tracked
+    individually, so distinct unanswered Parcel buys do not affect fresh slots.
     Late server packets still update inventory and coin. Terminal receipts stay `unknown`.
     Chat text does not decide attribution.
 - **Parcel-prune shop end for sell.** With `Parcel:EnableParcelMerchants` (default true) and

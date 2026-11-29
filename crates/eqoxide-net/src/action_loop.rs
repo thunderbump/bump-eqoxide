@@ -351,7 +351,17 @@ struct PendingMove {
 }
 
 fn move_slot(slot: u32) -> u64 {
-    if slot <= SLOT_CURSOR { 1 << slot } else { 0 }
+    // SwapItemResync sends the containing bag for a failed sub-slot move.
+    // eqemu:common/inventory_profile.cpp@cd66dd0a6:1061-1083
+    // eqemu:zone/inventory.cpp@cd66dd0a6:2246-2248
+    // eqemu:zone/inventory.cpp@cd66dd0a6:2288-2290
+    let parent = match slot {
+        0..=SLOT_CURSOR => slot,
+        251..=350 => eqoxide_core::game_state::bag_wire_parent(slot as i32).unwrap().0 as u32,
+        351..=360 => SLOT_CURSOR,
+        _ => return 0,
+    };
+    1 << parent
 }
 
 struct PendingSell {
@@ -583,11 +593,11 @@ pub struct ActionLoop {
     untagged_buys:    std::collections::VecDeque<(u32, u32)>,
     /// `untagged_buys` dropped an entry in this zone, so any echo could be a forgotten UI buy's.
     untagged_buys_overflowed: bool,
-    parcel_buys: std::collections::VecDeque<(u32, u32)>,
-    parcel_buys_overflowed: bool,
+    // Exact counts keep one merchant/slot's ambiguity from spreading to other slots.
+    parcel_buys: std::collections::HashMap<(u32, u32), usize>,
     prior_move_slots: u64,
     pending_move: Option<PendingMove>,
-    shop_requests: std::collections::VecDeque<(u32, bool)>,
+    shop_requests: std::collections::VecDeque<u32>,
     shop_requests_overflowed: bool,
     // The last server-confirmed open and its RoF2 tab mask. Missing or unknown means unsafe.
     merchant_tabs: Option<(u32, u32)>,
@@ -794,8 +804,7 @@ impl ActionLoop {
             reaped_buy_keys: Vec::new(),
             untagged_buys: std::collections::VecDeque::new(),
             untagged_buys_overflowed: false,
-            parcel_buys: std::collections::VecDeque::new(),
-            parcel_buys_overflowed: false,
+            parcel_buys: std::collections::HashMap::new(),
             prior_move_slots: 0,
             pending_move: None,
             shop_requests: std::collections::VecDeque::new(),
@@ -1021,24 +1030,22 @@ impl ActionLoop {
         let correlates = self.pending_buy.as_ref()
             .is_some_and(|pb| pb.merchant_id == echo_merchant && pb.slot == echo_slot);
         let key = (echo_merchant, echo_slot);
-        let parcel_reply = self.parcel_buys.iter().position(|&pending| pending == key);
-        if let Some(index) = parcel_reply {
-            self.parcel_buys.remove(index);
-        }
-        if correlates && (parcel_reply.is_some() || self.parcel_buys_overflowed) {
+        let parcel_reply = self.parcel_buys.contains_key(&key);
+        if correlates && parcel_reply {
             let pending = self.pending_buy.take().unwrap();
-            // The echo answered one of the identical keys. Retain one key for the purchase
-            // that still has no answer. The packet already updated state before attribution.
-            self.remember_parcel_buy(key);
-            let legacy_overlap = self.untagged_buys_overflowed || self.untagged_buys.contains(&key);
-            let result = if pending.command.is_some() && !legacy_overlap {
+            // One of the identical keys was answered, so the unanswered count stays the same.
+            // State already applied the packet before attribution.
+            let result = if pending.command.is_some() && self.parcel_engaged
+                && self.no_unanswered_legacy_buys()
+            {
                 CommandResult::ParcelBuyAmbiguous
             } else {
                 CommandResult::Ambiguous
             };
             let _ = pending.tx.send(result);
             return;
-        } else if parcel_reply.is_some() {
+        } else if parcel_reply {
+            self.answer_parcel_buy(key);
             // One echo answers one kept key. It cannot also answer an earlier UI buy.
             return;
         }
@@ -1084,20 +1091,22 @@ impl ActionLoop {
 
     fn finish_buy_on_shop_end(&mut self, own_shop_end: bool, empty: bool) {
         if let Some(pb) = self.pending_buy.take() {
-            let nonparcel = !self.parcel_engaged && self.merchant_tabs.is_some_and(|(merchant, tabs)| merchant == pb.merchant_id && tabs & 4 == 0);
+            let nonparcel = self.merchant_tabs.is_some_and(|(merchant, tabs)| {
+                merchant == pb.merchant_id && tabs & 4 == 0
+            });
             let result = if pb.command.is_none() {
                 CommandResult::Refused("merchant refused".into())
-            } else if empty && !nonparcel {
-                // An empty shop end can precede the actual buy echo if it came from a
-                // parcel prune. Remember the key even though v2 releases the inventory class.
+            } else if !empty || own_shop_end || !self.no_unanswered_legacy_buys() {
+                CommandResult::Ambiguous
+            } else if self.parcel_engaged {
+                // An empty shop end can precede the buy echo if it came from a parcel prune.
                 self.remember_parcel_buy((pb.merchant_id, pb.slot));
                 CommandResult::ParcelBuyAmbiguous
-            } else if empty && !own_shop_end
-                && self.shop_requests.iter().all(|(_, buy_prepare)| *buy_prepare) && !self.shop_requests_overflowed
-                && self.pending_sell.is_none()
-                && self.untagged_sells.is_empty() && !self.untagged_sells_overflowed
-                && self.untagged_buys.is_empty() && !self.untagged_buys_overflowed
-            {
+            } else if nonparcel {
+                // An unanswered ShopRequest cannot explain a shop end. This handler replies
+                // only with ShopRequest or returns silently, on the ordered zone stream.
+                // eqemu:zone/client_packet.cpp@cd66dd0a6:14589-14708
+                // eqemu:zone/client.cpp@cd66dd0a6:13276-13286
                 // Native buy's shop-end failures return before taking money.
                 // eqemu:zone/client_packet.cpp@cd66dd0a6:14144-14153
                 // eqemu:zone/client_packet.cpp@cd66dd0a6:14188-14196
@@ -1176,14 +1185,14 @@ impl ActionLoop {
         }
     }
 
-    fn note_shop_request(&mut self, merchant: u32, buy_prepare: bool) {
+    fn note_shop_request(&mut self, merchant: u32) {
         // Merchant 0 cannot reply.
         if merchant == 0 { return; }
         if self.shop_requests.len() == UNANSWERED_SHOP_LIMIT {
             self.shop_requests.pop_front();
             self.shop_requests_overflowed = true;
         }
-        self.shop_requests.push_back((merchant, buy_prepare));
+        self.shop_requests.push_back(merchant);
         if let Some(open) = self.pending_open.as_mut().filter(|open| {
             open.command.is_some() && open.merchant_id == merchant
         }) {
@@ -1195,36 +1204,47 @@ impl ActionLoop {
         if payload.len() < 12 { return; }
         let merchant = u32::from_le_bytes(payload[..4].try_into().unwrap());
         let command = u32::from_le_bytes(payload[8..12].try_into().unwrap());
-        if let Some(index) = self.shop_requests.iter().position(|(id, _)| *id == merchant) {
+        if let Some(index) = self.shop_requests.iter().position(|&id| id == merchant) {
             // RoF2 shop requests reply synchronously on the ordered zone stream. A reply to
-            // this request proves older unmatched prepares will not produce a later reply.
+            // this request proves older unmatched requests will not produce a later reply.
             self.shop_requests.drain(..=index);
         }
+        if command != 1 { return; }
         // eqemu:common/patches/rof2_structs.h@cd66dd0a6:2252-2260
         // eqemu:common/eq_packet_structs.h@cd66dd0a6:1559-1567
         self.merchant_tabs = payload.get(16..20)
             .map(|tabs| u32::from_le_bytes(tabs.try_into().unwrap()))
-            .filter(|tabs| command == 1 && *tabs <= 7)
+            .filter(|tabs| *tabs <= 7)
             .map(|tabs| (merchant, tabs));
         // Opening another merchant does not clear native parcel engagement. A Parcel
         // window sets it through SendBulkParcels. Native clears it in SendMerchantEnd,
-        // cancel-trade, or the prune handler. Require a shop-end packet to clear our copy.
+        // cancel-trade, or the prune handler. Clear our copy on a shop end or zone-in.
         // eqemu:zone/client_packet.cpp@cd66dd0a6:14693-14704
         // eqemu:zone/parcels.cpp@cd66dd0a6:31-34
         // eqemu:zone/client.cpp@cd66dd0a6:13276-13286
         // eqemu:zone/client_packet.cpp@cd66dd0a6:4345-4348
         // eqemu:zone/worldserver.cpp@cd66dd0a6:3680-3694
-        if command == 1 && self.merchant_tabs.is_none_or(|(_, tabs)| tabs & 4 != 0) {
+        if self.merchant_tabs.is_none_or(|(_, tabs)| tabs & 4 != 0) {
             self.parcel_engaged = true;
         }
     }
 
     fn remember_parcel_buy(&mut self, key: (u32, u32)) {
-        if self.parcel_buys.len() == UNANSWERED_SHOP_LIMIT {
-            self.parcel_buys.pop_front();
-            self.parcel_buys_overflowed = true;
+        *self.parcel_buys.entry(key).or_default() += 1;
+    }
+
+    fn answer_parcel_buy(&mut self, key: (u32, u32)) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.parcel_buys.entry(key) {
+            if *entry.get() == 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
         }
-        self.parcel_buys.push_back(key);
+    }
+
+    fn no_unanswered_legacy_buys(&self) -> bool {
+        self.untagged_buys.is_empty() && !self.untagged_buys_overflowed
     }
 
     fn remember_untagged_buy(&mut self, key: (u32, u32)) {
@@ -1243,10 +1263,11 @@ impl ActionLoop {
             self.shop_requests.clear();
             self.shop_requests_overflowed = false;
             self.merchant_tabs = None;
+            // A new native Client starts disengaged. eqemu:zone/client.cpp@cd66dd0a6:686
+            self.parcel_engaged = false;
             self.untagged_buys.clear();
             self.untagged_buys_overflowed = false;
             self.parcel_buys.clear();
-            self.parcel_buys_overflowed = false;
             self.untagged_sells.clear();
             self.untagged_sells_overflowed = false;
             self.sell_veto_credit.clear();
@@ -2863,7 +2884,7 @@ impl ActionLoop {
         let buy_req = self.command.take_merchant_buy();
         if let Some((merchant_id, slot)) = buy_req {
             send_shop_buy(stream, gs, merchant_id, slot, None);
-            self.note_shop_request(merchant_id, false);
+            self.note_shop_request(merchant_id);
             self.remember_untagged_buy((merchant_id, slot));
         }
 
@@ -2898,8 +2919,7 @@ impl ActionLoop {
                 let _ = tx.send(CommandResult::Refused(reason.into()));
                 tracing::info!("EQ: awaited shop buy REJECTED — one already in flight (merchant_id={merchant_id} slot={slot})");
             } else if send_shop_buy(stream, gs, merchant_id, slot, command_id.as_ref()) {
-                for (_, buy_prepare) in &mut self.shop_requests { *buy_prepare = false; }
-                self.note_shop_request(merchant_id, command_id.is_some());
+                self.note_shop_request(merchant_id);
                 self.pending_buy = Some(PendingBuy {
                     command: command_id, tx, merchant_id, slot, sent_at: Instant::now(),
                 });
@@ -2938,7 +2958,7 @@ impl ActionLoop {
             // price @16 = 0: the server charges its own buy-back price.
             if stream.send_inventory_packets(&[(OP_SHOP_REQUEST, &open), (OP_SHOP_PLAYER_SELL, &sell)], command_id.as_ref()) {
                 gs.begin_shop_open_for(merchant_id);
-                self.note_shop_request(merchant_id, false);
+                self.note_shop_request(merchant_id);
             let slot = slot as i16;
             if let Some(command) = command_id {
                 self.command.actions().hold_drained(Action::MerchantSell, 0);
@@ -2971,7 +2991,7 @@ impl ActionLoop {
             }
             let open = merchant_click(merchant_id, gs.player_id, command);
             stream.send_app_packet_with_command(OP_SHOP_REQUEST, &open, command_id.as_ref());
-            self.note_shop_request(merchant_id, false);
+            self.note_shop_request(merchant_id);
             tracing::info!("EQ: shop {} — merchant_id={}", if command == 1 { "open" } else { "close" }, merchant_id);
             if command == 0 { gs.merchant_open = None; gs.merchant_items.clear(); }
         }
@@ -3004,8 +3024,8 @@ impl ActionLoop {
                 // only the merchant ID, so either request could explain the first echo.
                 // eqemu:zone/client_packet.cpp@cd66dd0a6:14623-14635
                 let shared_shop_key = command_id.is_some() && (self.shop_requests_overflowed
-                    || self.shop_requests.iter().any(|(id, _)| *id == merchant_id));
-                self.note_shop_request(merchant_id, false);
+                    || self.shop_requests.contains(&merchant_id));
+                self.note_shop_request(merchant_id);
                 self.pending_open = Some(PendingOpen {
                     command: command_id, tx, shared_shop_key, merchant_id, sent_at: Instant::now(),
                 });
@@ -6434,7 +6454,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_shop_end_cannot_be_attributed_to_a_tagged_buy() {
+    async fn empty_shop_end_without_an_open_is_not_a_parcel_exception() {
         let mut nav = new_loop();
         let (mut stream, _rx) = crate::transport::test_stream(0, 0).await;
         let mut gs = seed_buy_gs();
@@ -6444,8 +6464,83 @@ mod tests {
         nav.drain_merchant(&mut stream, &mut gs);
         let packet = crate::AppPacket { trace_n: None, opcode: OP_SHOP_END_CONFIRM, payload: vec![] };
         nav.observe_shop_packet(&mut stream, &gs, &packet);
-        assert!(matches!(resp.await.unwrap(), eqoxide_command::CommandResult::ParcelBuyAmbiguous));
+        assert!(matches!(resp.await.unwrap(), eqoxide_command::CommandResult::Ambiguous));
         assert!(nav.pending_buy.is_none());
+    }
+
+    #[test]
+    fn bag_moves_track_the_native_resync_parent() {
+        for (slot, parent) in [(251, 23), (260, 23), (261, 24), (350, 32), (351, 33), (360, 33)] {
+            assert_eq!(move_slot(slot), 1 << parent, "slot {slot}");
+        }
+        assert_eq!(move_slot(361), 0);
+    }
+
+    #[tokio::test]
+    async fn legacy_overflow_disables_both_parcel_exceptions() {
+        for retry in [false, true] {
+            let mut nav = new_loop();
+            let (mut stream, _rx) = crate::transport::test_stream(0, 0).await;
+            let mut gs = seed_buy_gs();
+            nav.sync_shop_and_move_epoch(gs.zone_epoch);
+            for slot in 0..=UNANSWERED_SHOP_LIMIT {
+                nav.remember_untagged_buy((11, slot as u32));
+            }
+            for slot in 1..=UNANSWERED_SHOP_LIMIT {
+                nav.fulfill_buy_ok(&gs, &buy_echo(11, slot as u32, 5));
+            }
+            assert!(nav.untagged_buys.is_empty());
+            let mut reply = open_echo(11, 1);
+            reply[16..20].copy_from_slice(&5u32.to_le_bytes());
+            nav.note_shop_reply(&reply);
+            if retry {
+                nav.remember_parcel_buy((11, 3));
+            }
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let context = nav.command.actions().begin("buy").with_packet_command("tagged-buy");
+            assert!(context.scope(async { nav.command.request_buy_await(11, 3, tx) }).await);
+            nav.drain_merchant(&mut stream, &mut gs);
+            if retry {
+                nav.fulfill_buy_ok(&gs, &buy_echo(11, 3, 5));
+            } else {
+                nav.finish_buy_on_shop_end(false, true);
+            }
+            assert!(matches!(rx.await.unwrap(), CommandResult::Ambiguous), "retry={retry}");
+        }
+    }
+
+    #[tokio::test]
+    async fn buy_fenced_after_claim_sends_neither_prepare_nor_mutation() {
+        let nav = new_loop();
+        let trace = crate::packet_telemetry::SessionTrace::new(Instant::now());
+        let (mut stream, _rx) = crate::transport::with_packet_trace(
+            trace, crate::transport::test_stream(0, 0),
+        ).await;
+        let mut gs = seed_buy_gs();
+        let tracker = nav.command.actions();
+        stream.bind_command_actions(tracker.clone());
+        let id = std::sync::Arc::from("fenced-buy");
+        let now = Instant::now();
+        let claim = std::sync::Arc::new(eqoxide_command::ClaimSlot::new(gs.zone_epoch, now));
+        let _context = tracker.begin_claim("buy", &id, claim.clone(), false);
+        claim.try_claim(gs.zone_epoch, now).unwrap();
+        claim.try_cancel("not_ready");
+
+        assert!(!send_shop_buy(&mut stream, &mut gs, 11, 3, Some(&id)));
+        let outbound: Vec<_> = stream.sent_app_packets().iter().map(|(opcode, _)| *opcode).collect();
+        assert_eq!(outbound, Vec::<u16>::new());
+    }
+
+    #[test]
+    fn one_uncontested_echo_answers_one_of_multiple_parcel_buys_of_the_same_slot() {
+        let mut nav = new_loop();
+        nav.remember_parcel_buy((11, 3));
+        nav.remember_parcel_buy((11, 3));
+        nav.fulfill_buy_ok(&seed_buy_gs(), &buy_echo(11, 3, 5));
+        assert_eq!(nav.parcel_buys.get(&(11, 3)), Some(&1));
+        nav.fulfill_buy_ok(&seed_buy_gs(), &buy_echo(11, 3, 5));
+        assert!(!nav.parcel_buys.contains_key(&(11, 3)));
     }
 
     #[test]
