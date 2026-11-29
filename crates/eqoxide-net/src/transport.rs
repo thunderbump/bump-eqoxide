@@ -550,6 +550,7 @@ pub struct EqStream {
     out_of_order_rows: std::collections::VecDeque<(u16, u64)>,
     /// New runs of missing inbound sequences seen so far (traced streams only).
     inbound_gaps: u64,
+    unanswered_shop_ends: usize,
     command_actions: Option<eqoxide_command::ActionTracker>,
     capture_zone_packets: bool,
     pending_packet_acks: VecDeque<(u16, u64)>,
@@ -604,6 +605,7 @@ impl EqStream {
             out_of_order_rows: std::collections::VecDeque::new(),
             inbound_gaps: 0,
             command_actions: None,
+            unanswered_shop_ends: 0,
             capture_zone_packets,
             pending_packet_acks: VecDeque::new(),
             incoming_high_water: None,
@@ -864,6 +866,43 @@ impl EqStream {
                 .is_some_and(|claim| !claim.permits_follow_up())
         {
             return;
+        }
+        self.send_reliable_app(opcode, payload, command);
+    }
+
+    /// The merchant prepare packet and its mutation are one committed send. A fence that wins
+    /// before it emits neither packet, so a later command cannot inherit a stray shop reply.
+    pub(crate) fn send_inventory_packets(
+        &mut self,
+        packets: &[(u16, &[u8])],
+        command: Option<&Arc<str>>,
+    ) -> bool {
+        let claim = match (self.command_actions.as_ref(), command) {
+            (Some(actions), Some(command)) => {
+                let Some(claim) = actions.claim_slot(command) else { return false; };
+                if !claim.begin_inventory_send() { return false; }
+                Some(claim)
+            }
+            _ => None,
+        };
+        for &(opcode, payload) in packets {
+            self.send_reliable_app(opcode, payload, command);
+        }
+        if let Some(claim) = claim { claim.accept_inventory_send(); }
+        true
+    }
+
+    pub(crate) fn shop_end_outstanding(&self) -> bool {
+        self.unanswered_shop_ends != 0
+    }
+
+    pub(crate) fn answer_shop_end(&mut self) {
+        self.unanswered_shop_ends = self.unanswered_shop_ends.saturating_sub(1);
+    }
+
+    fn send_reliable_app(&mut self, opcode: u16, payload: &[u8], command: Option<&Arc<str>>) {
+        if opcode == crate::protocol::OP_SHOP_END {
+            self.unanswered_shop_ends = self.unanswered_shop_ends.saturating_add(1);
         }
         // Telemetry boundary (#525): record BEFORE send_reliable assigns the sequence, so `send_seq`
         // is the sequence this packet's first datagram will carry. Zero cost when disabled.
@@ -2115,6 +2154,7 @@ pub(crate) async fn test_stream_with_health(
         out_of_order_rows: std::collections::VecDeque::new(),
         inbound_gaps: 0,
             command_actions: None,
+            unanswered_shop_ends: 0,
         capture_zone_packets: true,
         pending_packet_acks: VecDeque::new(),
         incoming_high_water: None,
@@ -2154,6 +2194,7 @@ pub async fn test_stream_with_peer(
         out_of_order_rows: std::collections::VecDeque::new(),
         inbound_gaps: 0,
             command_actions: None,
+            unanswered_shop_ends: 0,
         capture_zone_packets: true,
         pending_packet_acks: VecDeque::new(),
         incoming_high_water: None,
@@ -2194,6 +2235,7 @@ pub(crate) async fn test_stream_with_peer_encoded(
         out_of_order_rows: std::collections::VecDeque::new(),
         inbound_gaps: 0,
             command_actions: None,
+            unanswered_shop_ends: 0,
         capture_zone_packets: true,
         pending_packet_acks: VecDeque::new(),
         incoming_high_water: None,

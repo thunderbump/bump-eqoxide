@@ -1751,9 +1751,9 @@ pub struct GameState {
     /// `OP_LootComplete` for the close arrives, it has already sent any reply to the open.
     pub loot_open_unanswered: bool,
     /// Coordination, P1: the defensive close of an unanswered open was never acked, so
-    /// that open's reply may still arrive. A reply carries no corpse ID, so until this passes, a
-    /// reply cannot be attributed to a tagged loot (design A2.1).
-    pub loot_reply_ambiguous_until: Option<std::time::Instant>,
+    /// that open's reply may still arrive. A reply carries no corpse ID, so it remains
+    /// unattributable to a tagged loot for this zone (design A2.1).
+    pub loot_reply_unattributed: bool,
 
     /// Server echoes that settle a queued HTTP action (#347). Packet handlers are pure and cannot
     /// reach the action tracker, so they record the echo here and `ActionLoop::tick` drains it.
@@ -2101,7 +2101,7 @@ impl GameState {
         self.loot_defensive_close_at = None;
         // A late reply from the departed zone's server cannot reach this zone's connection.
         self.loot_open_unanswered = false;
-        self.loot_reply_ambiguous_until = None;
+        self.loot_reply_unattributed = false;
         // Both are HashMaps keyed by spawn id. Neither is HTTP-exposed; both feed behaviour.
         // `combat_anims` also keys the PLAYER's own id, which is the one id that does NOT change
         // across a zone line — so an un-cleared entry replays the departed zone's swing on the
@@ -2457,7 +2457,7 @@ impl GameState {
 
     /// Coordination, P1: whether a loot reply now could be a timed-out open's late one.
     pub fn loot_reply_ambiguous(&self) -> bool {
-        self.loot_reply_ambiguous_until.is_some_and(|until| std::time::Instant::now() < until)
+        self.loot_reply_unattributed
     }
 
     pub fn remove_entity(&mut self, spawn_id: u32) {
@@ -4259,18 +4259,10 @@ pub(crate) mod tests {
     fn zone_in_ends_the_loot_reply_window() {
         let mut gs = GameState::new();
         gs.loot_open_unanswered = true;
-        gs.loot_reply_ambiguous_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+        gs.loot_reply_unattributed = true;
         assert!(gs.loot_reply_ambiguous());
         gs.begin_zone_in();
         assert!(!gs.loot_open_unanswered);
-        assert!(!gs.loot_reply_ambiguous());
-    }
-
-    /// The window is a deadline: once it passes, a reply is attributable again.
-    #[test]
-    fn the_loot_reply_window_ends_at_its_deadline() {
-        let mut gs = GameState::new();
-        gs.loot_reply_ambiguous_until = Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
         assert!(!gs.loot_reply_ambiguous());
     }
 
@@ -4634,7 +4626,7 @@ pub(crate) mod tests {
             pet_id: _,
             pending_loot: _, loot_session_active: _, loot_confirmed: _, loot_current_corpse: _, loot_command_id: _,
             loot_last_activity: _, loot_end_requested_at: _, loot_queued_at: _,
-            loot_defensive_close_at: _, loot_open_unanswered: _, loot_reply_ambiguous_until: _,
+            loot_defensive_close_at: _, loot_open_unanswered: _, loot_reply_unattributed: _,
             combat_anims: _, recent_attackers: _,
             task_offers: _,
 

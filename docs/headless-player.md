@@ -117,8 +117,8 @@ A command ID is never reusable in a session, including an ID refused at admissio
   revision it changed: the network owner resolves the request before it publishes the new state.
   Applying the outcome forces a state publication. Before the next transaction, wait until state
   shows the changed revision (central-6ly1.7 will close this window).
-- An awaited outcome still pending when the session becomes not ready or changes zone ends
-  `unknown`, and transactions stay blocked until relog.
+- A fence before claim refuses the command. A fence after claim leaves its outcome unknown.
+  The inventory table below explains when an unknown outcome requires a relog.
 - A `Content-Type` of `application/json` or `application/*+json` is accepted.
 - A malformed body consumes nothing and returns 422 `invalid_command_payload`. That covers a body
   that is not JSON, a payload of the wrong shape, and a unit operation such as `stop` with extra
@@ -130,12 +130,25 @@ A command ID is never reusable in a session, including an ID refused at admissio
 
 Do not retry an uncertain transaction under a new ID.
 
-In state, `transactions_blocked_until_relog` is true while a buy, sell or inventory move
-waits for a verdict, and stays true if its receipt ends `unknown`.
-`transactions_blocked_by` is then `{"command":"<id>","reason":"<code>"}`.
-Its reason is `transaction_pending` during execution and the receipt's reason once the outcome
-is known to be uncertain. Confirmation or definite refusal clears the block and sets
-`transactions_blocked_by` to null. An evicted receipt still supplies its final reason.
+**Breaking state meaning.** `transactions_blocked_until_relog` is true only for a sent
+inventory-changing request whose unknown outcome requires a relog. `transactions_blocked_by`
+names that command and its receipt reason, even after the receipt is evicted. Both fields are
+clear while work is pending. An inventory conflict returns HTTP 409 with `busy_inventory`.
+Silent moves, ambiguous Parcel shop ends and their same-key retries are documented exceptions below.
+
+Commands can run concurrently unless they share a conflict class. Admission checks merchant,
+inventory, same-kind and lifecycle conflicts in that order. A member of multiple classes must
+pass each check.
+
+| Class | v2 operations and admission rule |
+| --- | --- |
+| Merchant | `merchant_open`, `merchant_close`, `buy`, `sell`. One non-terminal receipt. Refusals use `busy_merchant`. |
+| Inventory | `buy`, `sell`, `inventory_move`, `loot`. One execution, including loot takes and cleanup after the loot receipt confirms. Refusals use `busy_inventory`, also used for a relog block. |
+| Same reply kind | `target` (including its network consider), `say`, and `tell`. One non-terminal receipt per kind. Refusals use `busy_same_kind`. The current v2 API has no separate consider verb. |
+| Attack | An active attack lease can renew alongside unrelated commands. The network owner still decides whether an attack starts or renews. |
+| Lifecycle | A non-terminal `camp` prevents ordinary admission and cancels unclaimed ordinary work on start, with `lifecycle_pending`. Claimed work can run on. `stop`, `attack_off` and `say "/camp"` remain available. |
+| Other | No conflict class. |
+
 
 The CPU owner expires movement after 1–2000ms and attack after a 1–5000ms lease independently of
 caller silence. A new `attack` while attack is on renews the lease: it sends nothing (`OP_AutoAttack 1` goes out only when attack turns on), needs no target, and its receipt is `applied_local` with evidence `{"kind":"lease_extended","extends":<the attack that turned it on>,"lease_ms":N}`. "On" is the network owner's record of its last attack request: an `attack` behind an off or an on still queued is not a renewal. A renewal sets the lease to end `lease_ms` from now, so it can also shorten it. `extends` is null when attack was turned on by a v1 or UI toggle; from then on the lease owns that attack. The lease stays the safety stop: when it ends, `OP_AutoAttack 0` is sent.
@@ -236,8 +249,32 @@ available for later execution packets, such as loot item takes and the close aft
 confirmation. Readiness loss, death or zone departure stops loot item takes and allows the
 cleanup close. A tagged loot request still waiting to open is dropped on death. Confirmed loot evidence names `action: "loot"` and comes from the reply to the
 execution that opened the corpse. Buy, sell and merchant-open confirmation use the correlated
-server echo. An empty `OP_ShopEndConfirm` cannot identify a tagged buy or sell and leaves it
-`unknown`.
+server echo. An empty `OP_ShopEndConfirm` refuses a pending buy with `server_refused` only when
+the merchant's RoF2 open reply has a known tab mask without Parcel, parcel engagement is
+clear, and no UI or v1 buy or client `OP_ShopEnd` remains unanswered. An unanswered
+`OP_ShopRequest` does not prevent refusal. Native's handler sends only `OP_ShopRequest`
+replies or returns silently. It never calls `SendMerchantEnd`, and replies travel in order
+(`eqemu:zone/client_packet.cpp@cd66dd0a6:14589-14708`,
+`eqemu:zone/client.cpp@cd66dd0a6:13276-13286`). Other shop-end shapes leave the buy
+`unknown` / `attribution_ambiguous`.
+
+A fence that wins after buy claim and before the first send suppresses the entire buy.
+At `3b6fbbd` a claimed buy in that window sent `OP_ShopRequest` and suppressed
+`OP_ShopPlayerBuy`. Now it sends neither packet, as with `dispatch_timeout`.
+The native buy handler's three shop-end paths return before debiting coin
+(`eqemu:zone/client_packet.cpp@cd66dd0a6:14144-14153`,
+`eqemu:zone/client_packet.cpp@cd66dd0a6:14188-14196`,
+`eqemu:zone/client_packet.cpp@cd66dd0a6:14250-14261`). The same packet answers a client
+`OP_ShopEnd` and a trader end, and can be sent by parcel pruning
+(`eqemu:zone/client_packet.cpp@cd66dd0a6:14121-14123`,
+`eqemu:zone/client_packet.cpp@cd66dd0a6:15804-15818`,
+`eqemu:zone/worldserver.cpp@cd66dd0a6:3680-3694`).
+
+A tagged merchant open that shares an unanswered request's merchant ID ends
+`unknown` / `attribution_ambiguous`. The reply carries no request ID. In particular,
+native can answer the v2 `merchant_close` packet, an `OP_ShopRequest` with command 0,
+with Open. That reply alone cannot confirm a subsequent open for the same NPC.
+`eqemu:zone/client_packet.cpp@cd66dd0a6:14623-14635`.
 
 A sell confirms when `OP_ShopPlayerSell` echoes the merchant and top-level inventory slot.
 The receipt includes the echo in `evidence.packets`. The native handler credits coin and removes
@@ -260,25 +297,113 @@ kept as an unanswered sale, so its late echo makes the next sell of that key
 `target` still sends `OP_TargetMouse` and ends `unknown` with `no_server_receipt_in_protocol`
 after its send. An attack that turns attack on waits for its first attributed swing (see
 Attack receipts).
-An elapsed receipt deadline, including a loot open timeout or the
-network's six-second merchant evidence window, reports
-`unknown` with `no_server_evidence_within_window`. A live merchant wait abandoned before its deadline
-reports `unknown` with `tracking_lost`. Local attack toggles do not prove landed melee, and local
-chat echoes do not prove delivery. An inventory move without a receipt, or an uncertain buy or
-sell, blocks further transactions until a fresh process. A buy that exceeds the eight-second receipt wait stays blocked
-until a fresh process, even if a later zone fence proves that no packet was sent. Late in-process
-transaction recovery is unsupported in this POC. Use normal camp/save/relog to reconcile. This
-process provides no exactly-once guarantee across a crash.
+An inventory move is applied locally. It waits up to 500 ms for an attributable resync of the
+moved slots. The resync is an `OP_ItemPacket` with `ItemPacketTrade` and placeholder item 22292,
+followed by another item packet for the actual slot contents or `OP_DeleteItem` for an empty slot.
+The server inventory wins. An attributable resync ends the move `refused` / `server_refused` and
+its packets appear in `evidence.packets`. Silence ends the move `unknown` /
+`no_server_receipt_in_protocol`, without a relog block or stale revision.
+A later move overlapping unanswered slots in the same zone still applies locally, and resync
+packets still update the inventory. Those packets cannot settle the later receipt because a
+prior move could have caused them. Bag-content moves share the resync slot of their
+parent bag, including the cursor. This applies to v2 moves and moves from the UI or v1.
+`eqemu:common/inventory_profile.cpp@cd66dd0a6:1061-1083`,
+`eqemu:zone/inventory.cpp@cd66dd0a6:2238-2310`.
+
+#### Which unknown outcomes require relog
+
+A reliable send counts when it enters the transport's resend window. At a fence, the outcome
+depends on whether the inventory-changing request reached that window. A claim alone does not
+count. A failed socket attempt that remains queued can still reach the server. Readiness drops
+at 500 ms without a network tick or 15 s without a datagram
+(`crates/eqoxide-headless/src/runtime.rs`, `host_ready` and the link ages in `run_host`).
+The `not_ready` reason covers the readiness fence, including shutdown before disconnect.
+A pre-claim `refused` / `not_ready` never sets the flag.
+
+| Operation | Unknown reason | Inventory-changing request sent? | Blocks? | Can block without timeout, death, zone change or disconnect? |
+| --- | --- | --- | --- | --- |
+| `buy` | `attribution_ambiguous` on an empty shop end with retained Parcel engagement and no competing buy or own shop end | Yes | **No**, deliberate exception | — |
+| `buy` retry | `attribution_ambiguous` on an echo shared only with an unanswered Parcel-exception buy, with no unanswered UI or v1 buy (current engagement does not matter) | Yes | **No**, deliberate exception | — |
+| `buy` | Other `attribution_ambiguous` | Yes | Yes | Yes, competing UI or v1 shop traffic |
+| `buy` | `tracking_lost` | Check the send if the response channel closes or the fence wins | If sent | No, loss of the response path |
+| `buy` | `no_server_evidence_within_window` | Yes on network expiry. Check the send on host deadline. | If sent | No |
+| `buy` | `dead` | Depends on fence timing | If sent | No |
+| `buy` | `zone_epoch_changed` | Depends on fence timing | If sent | No |
+| `buy` | `not_ready` | Depends on fence timing | If sent | No for a stall, shutdown or disconnect. |
+| `sell` | `attribution_ambiguous` | Yes | Yes | Yes, competing UI or v1 sell |
+| `sell` | `tracking_lost` | Yes, empty shop end | Yes | Yes, see parcel-prune exception below |
+| `sell` | `no_server_evidence_within_window` | Yes | Yes | No |
+| `sell` | `dead` | Depends on fence timing | If sent | No |
+| `sell` | `zone_epoch_changed` | Depends on fence timing. A network epoch reap follows a send. | If sent | No |
+| `sell` | `not_ready` | Depends on fence timing | If sent | No for a stall, shutdown or disconnect. |
+| `inventory_move` | `no_server_receipt_in_protocol` | Yes on the normal drain. A winning pre-send fence suppresses the move. | No | — |
+| `inventory_move` | `dead` | Depends on fence timing | No | — |
+| `inventory_move` | `zone_epoch_changed` | Depends on fence timing | No | — |
+| `inventory_move` | `not_ready` | Depends on fence timing | No | — |
+| `give` | — | No v2 operation | No | — |
+| `loot` | `attribution_ambiguous` | Yes, `OP_LootRequest`. Only cleanup follows. | Yes | No, requires an earlier unanswered open and defensive close |
+| `loot` | `no_server_evidence_within_window` | Yes on open timeout. A queued timeout can precede the open. | If sent | No |
+| `loot` | `dead` | Depends on whether the open was sent | If sent | No |
+| `loot` | `zone_epoch_changed` | Depends on whether the open was sent | If sent | No |
+| `loot` | `not_ready` | Depends on whether the open was sent | If sent | No for a stall, shutdown or disconnect. |
+
+A loot open can transfer or split coin before the server replies. The native handler credits the coin,
+removes cash from the corpse, then saves
+(`eqemu:zone/corpse.cpp@cd66dd0a6:1285-1303`). An ambiguous open therefore requires relog
+even though the client sends only its cleanup close and sends no item takes.
+A blocking outcome retains its block for the session. Late echoes cannot clear it. Use normal
+camp/save/relog to reconcile.
 
 ### Known windows
 
 - A merchant receipt and the snapshot with its inventory or merchant change travel on separate
   channels. A confirmed receipt can precede publication of the new revision.
 - **Unattributable loot, buy and sell replies** (central-6ly1.7). Their replies carry no request token, so these end `unknown` / `attribution_ambiguous`:
-  - a v2 `loot` answered (opened or refused) within 30 s after an earlier open (legacy or v2) timed out and its defensive close timed out too. That open's late reply would look the same (design A2.1). If the server acks the defensive close, or the late reply arrives during it, nothing of that open is still in flight, so there is no window. A zone change ends the window;
+  - a v2 `loot` answered (opened or refused) after an earlier open (legacy or v2) timed out and its defensive close timed out too, in the same zone. That open's late reply would look the same (design A2.1). If the server acks the defensive close, or the late reply arrives during it, nothing of that open is still in flight, so there is no window. A zone change ends the window;
   - a v2 `buy` whose echo matches a UI buy of the same merchant and slot sent in this zone and not yet answered by its own echo, or whose `OP_ShopEndConfirm` arrives while any UI buy is unanswered. A late echo has no time bound, so a UI buy stays unanswered until its echo or a zone change. A silently refused UI buy (lore conflict, no room, level) therefore leaves later v2 buys of that merchant and slot `unknown` for the rest of the zone. Past 32 unanswered UI buys in a zone, every v2 buy is `unknown` until the zone changes.
   - a v2 `sell` whose echo matches an unanswered UI or v1 sell in the same zone. For a successful echo the key is merchant and slot. For a slot-`-1` veto, any unanswered sell to that merchant could explain it. A shop end is ambiguous while any UI or v1 sell is unanswered. After more than 32 unanswered sells, every otherwise matching tagged sell reply is ambiguous until the zone changes.
   The reply is then not listed as the command's evidence. Ambiguity is judged when the reply arrives.
+- **Silently dropped merchant closes.** A later `merchant_open` for the same NPC may end
+  `unknown` / `attribution_ambiguous` until the zone changes. The open reply carries only
+  the NPC ID, so the client cannot tell whether it answered the earlier close. This does
+  not set the relog flag or prevent a later buy from being refused by an empty shop end.
+- **Parcel merchant buy exceptions.** A Parcel-tab or unknown-tab open marks the client as
+  possibly engaged with a Parcel merchant. Opening a regular merchant leaves that state set.
+  Native sets engagement through `SendBulkParcels` at
+  `eqemu:zone/client_packet.cpp@cd66dd0a6:14693-14704` and `eqemu:zone/parcels.cpp@cd66dd0a6:31-34`.
+  The ordinary-open path has no clear. Native clears engagement in `SendMerchantEnd`
+  (`eqemu:zone/client.cpp@cd66dd0a6:13276-13286`), cancel-trade
+  (`eqemu:zone/client_packet.cpp@cd66dd0a6:4345-4348`), or the prune handler
+  (`eqemu:zone/worldserver.cpp@cd66dd0a6:3680-3694`). The client clears its engagement
+  on `OP_ShopEndConfirm` and at zone-in. Native initializes it to false when constructing
+  the new Client (`eqemu:zone/client.cpp@cd66dd0a6:686`). V2 `merchant_close` sends
+  `OP_ShopRequest`, so it does not clear it.
+  - An empty shop end during retained Parcel engagement settles the buy
+    `unknown` / `attribution_ambiguous` without a relog block if no UI or v1 buy or
+    client `OP_ShopEnd` is unanswered. UI buy history overflow also disables the
+    exception. In a v2-only session, the
+    buy could have succeeded only if that shop end came from a parcel prune, which requires
+    the non-default prune rule and the world timer below.
+  - After that outcome, no later v2 buy of the same merchant and slot can confirm while the
+    key is kept. If an echo arrives while a retry is outstanding and the only competing
+    key is from the Parcel exception, the retry also ends `unknown` /
+    `attribution_ambiguous` without a relog block if there is no unanswered UI or v1 buy or
+    overflow. Current engagement does not matter: the kept key's buy could only have succeeded
+    through the prune, and the shop end that answered it also cleared engagement, so a retry
+    at a regular reopen is still the exception. One unanswered key remains after that
+    shared echo. A matching echo with no pending buy of that key clears one kept entry.
+    A zone change clears them all. A shop end does not clear keys. Parcel keys are tracked
+    individually, so distinct unanswered Parcel buys do not affect fresh slots.
+    Late server packets still update inventory and coin. Terminal receipts stay `unknown`.
+    Chat text does not decide attribution.
+- **Parcel-prune shop end for sell.** With `Parcel:EnableParcelMerchants` (default true) and
+  `Parcel:EnablePruning` (default false), the 24-hour world prune timer can produce an empty
+  `OP_ShopEndConfirm` while a v2-only sale is pending. The sale remains
+  `unknown` / `tracking_lost`, keeps its key unanswered, and blocks until relog.
+  The server rules are at `eqemu:common/ruletypes.h@cd66dd0a6:1165-1168`.
+  The timer and broadcast are at `eqemu:world/main.cpp@cd66dd0a6:139-140` and
+  `eqemu:world/main.cpp@cd66dd0a6:393-404`. The zone response is
+  `eqemu:zone/worldserver.cpp@cd66dd0a6:3680-3694`.
 - **Attack attribution under packet loss** (central-6ly1.7, carried in central-6ly1.7.1). `confirmed` on `attack` means "the first attributable swing, with no loss observed". It is not proof against loss the client cannot detect. Use `ack_to_swing_ms` and `loss_since_on` in the evidence, or an independent observer, to judge a receipt. The client cannot close these cases. The first two need a lost packet at the end of a burst (tail loss), where no later packet exposes a gap:
   - a swing the server sent just before it handled the on is lost and resent more than 400 ms after the on's ACK;
   - a riposte notice is lost while its counter-hit arrives, and the resend comes after the 250 ms hold.

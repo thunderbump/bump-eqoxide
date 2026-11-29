@@ -1006,29 +1006,15 @@ fn apply_shop_player_buy(gs: &mut GameState, p: &[u8]) {
     // review — FIX 1). `coin_verified()` is computed, so there is no field to wrongly set here.
 }
 
-/// OP_ShopEndConfirm (server→client, 0-byte body) — EQEmu's SendMerchantEnd() (zone/client.cpp
-/// 13276-13286). For THIS client it is unambiguously a buy refusal. Every call site is either a
-/// buy-path early return — bad merchant / not-a-merchant / qty<1 / out-of-range
-/// (eqemu:zone/client_packet.cpp@ca704c7f8:14151), a stale-or-removed item slot (:14194), or a negative price
-/// (:14254) — or Handle_OP_ShopEnd (:14123), which only ever runs in response to a client-sent
-/// OP_ShopEnd that eqoxide never sends (its merchant close is OP_ShopRequest with cmd=0).
-///
-/// This must NOT be gated on `merchant_open`. Handle_OP_ShopRequest returns SILENTLY, with no echo,
-/// for a non-merchant target (:14605-14607) and for an out-of-range one (:14610-14612) — so in
-/// exactly the case where this refusal is the only signal the server ever sends, `merchant_open` was
-/// never set. Gating on it would drop the one honest packet on the floor and leave the agent unable
-/// to tell "refused" from "no reply" — a quieter lie, but still a lie (#345 review).
-///
-/// Insufficient funds sends neither this nor the OP_ShopPlayerBuy echo, so the absence of BOTH still
-/// genuinely means "no reply". Silence is acceptable; a fabricated success is not.
+/// Empty shop end closes the local window. It can be a buy failure, a reply to our own
+/// close, or a server-initiated notification. The action loop judges receipt attribution.
+/// eqemu:zone/client.cpp@cd66dd0a6:13276-13286
+/// eqemu:zone/worldserver.cpp@cd66dd0a6:3680-3694
 fn apply_shop_end_confirm(gs: &mut GameState, _p: &[u8]) {
     gs.merchant_open = None;
     gs.merchant_items.clear();
-    // Deliberately does NOT clear coin_verified. No coin was taken on any path reaching this handler
-    // (see the doc comment above), so THIS buy cost nothing — but that is a relative fact about one
-    // buy, and cannot rule out an EARLIER silent refusal having already diverged the balance. Only
-    // `reconcile_coin` (a real OP_PlayerProfile) restores trust; a refusal echo must not (#361
-    // review — FIX 1).
+    // Only reconcile_coin on a real profile can verify the absolute balance. Keep the
+    // legacy merchant message for callers that consume the original shop event.
     let msg = "Merchant refused the purchase (session ended)";
     gs.log_msg("merchant", msg);
     gs.push_event("merchant", "refused", "", true, msg);
@@ -3321,18 +3307,6 @@ fn loot_refusal_reason(response: u8) -> Option<&'static str> {
 /// mask the existing regression tests that prove LootAll(6) is not treated as a refusal (#414 review).
 /// A tagged loot's reply is judged ambiguous when it arrives (coordination, P1), so a later
 /// settlement cannot see a window that has since closed.
-fn loot_reply_ack(
-    gs: &GameState,
-    corpse_id: u32,
-    command_id: Option<std::sync::Arc<str>>,
-    ack: impl FnOnce(Option<std::sync::Arc<str>>) -> ServerAck,
-) -> ServerAck {
-    match command_id {
-        Some(command) if gs.loot_reply_ambiguous() => ServerAck::LootAmbiguous { corpse_id, command },
-        command_id => ack(command_id),
-    }
-}
-
 fn apply_money_on_corpse(gs: &mut GameState, payload: &[u8]) {
     // MoneyOnCorpse_Struct: response(u8) + 3×pad + platinum(u32) + gold(u32) + silver(u32) + copper(u32)
     if payload.len() < 20 { return; }
@@ -3355,6 +3329,14 @@ fn apply_money_on_corpse(gs: &mut GameState, payload: &[u8]) {
         // LootAll trails an earlier open. A tagged request waits for its own opening reply.
         return;
     }
+    if let Some(command) = command_id.as_ref().filter(|_| !gs.loot_confirmed && gs.loot_reply_ambiguous()) {
+        if let Some(corpse_id) = gs.loot_current_corpse {
+            gs.push_ack(ServerAck::LootAmbiguous { corpse_id, command: command.clone() });
+        }
+        // No attributable open: keep the pipeline unconfirmed so it cannot send item takes.
+        // The gameplay owner fences this execution and sends its cleanup close.
+        return;
+    }
     if let Some(reason) = loot_refusal_reason(response) {
         // The corpse never opened — say so honestly (distinct from "Looting complete") instead of
         // letting the auto-loot timer silently declare the session done with zero items (#346).
@@ -3365,7 +3347,7 @@ fn apply_money_on_corpse(gs: &mut GameState, payload: &[u8]) {
         gs.loot_last_activity = None;
         gs.loot_end_requested_at = None;
         if let Some(corpse_id) = corpse_id {
-            gs.push_ack(loot_reply_ack(gs, corpse_id, command_id, |command_id| ServerAck::LootRefused { corpse_id, command_id, reason }));
+            gs.push_ack(ServerAck::LootRefused { corpse_id, command_id, reason });
         }
         let msg = format!("Loot refused: {reason}");
         gs.log_msg("loot", &msg);
@@ -3380,7 +3362,7 @@ fn apply_money_on_corpse(gs: &mut GameState, payload: &[u8]) {
     // Normal(1) / Normal2(3) / LootAll(6) — the server accepted the request.
     if let Some(corpse_id) = gs.loot_current_corpse {
         if command_id.is_none() || !gs.loot_confirmed {
-            gs.push_ack(loot_reply_ack(gs, corpse_id, command_id, |command_id| ServerAck::LootOpened { corpse_id, command_id }));
+            gs.push_ack(ServerAck::LootOpened { corpse_id, command_id });
         }
     }
     gs.loot_confirmed = true;
