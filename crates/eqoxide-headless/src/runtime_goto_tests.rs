@@ -1068,8 +1068,11 @@ async fn only_a_rest_sent_after_the_end_is_named() {
     s.ticks(3);
     let earlier = record_update(&trace, "go", "rest", 7);
     s.command("halt", json!({"kind":"stop"})).await;
+    assert!(s.host.controller_slots.controller_view.lock().unwrap().rest_request.is_none(),
+        "not published before the next step's view write");
+    s.ticks(1);
     assert_eq!(s.host.controller_slots.controller_view.lock().unwrap().rest_request.as_deref(), Some("go"),
-        "the end asks for a rest");
+        "the end asks for a rest, published with that step");
     s.ticks(5);
     assert!(s.completion("go").is_none(), "the rest from before the end ({earlier}) is not named");
     let after = record_update(&trace, "go", "rest", 8);
@@ -1130,23 +1133,54 @@ async fn a_death_while_ready_names_the_gotos_stop() {
         "and stops stepping once the rest is named");
 }
 
-/// Finding 6: a `say "/camp"` that starts a camp interrupts a goto like `camp` does.
+/// Finding 6, as ruled in round 2: a `say "/camp"` that starts a camp interrupts a goto,
+/// `interrupted` / `camp`, through the seat the network owner gives it (`gs.sitting`). It arms no
+/// claim halt, so a `move_for` and the attack lease run on exactly as at 76e27a0.
 ///
-/// MUTATION CHECK: arm the halt for an explicit camp only → RED.
+/// MUTATION CHECKS: arm the claim halt for a toggle → RED (the move stops); read the seat as `sit`
+/// regardless of the camp → RED.
 #[tokio::test]
-async fn a_camp_toggle_interrupts_a_goto() {
+async fn a_camp_toggle_interrupts_a_goto_and_nothing_else() {
     let mut s = Session::new(flat());
     s.command("go", goto(80.0, 0.0, 10_000)).await;
     s.ticks(2);
     s.command("toggle", json!({"kind":"say","text":"/camp"})).await;
-    let (claim, reason) = s.host.halt_on_claim.clone().expect("the toggle arms the halt");
-    assert_eq!(reason, "camp");
-    let _ = claim.try_claim(1, Instant::now()); // the network owner's claim and send
-    claim.packet(1);
-    claim.finish();
+    assert!(s.host.halt_on_claim.is_none(), "a toggle arms no claim halt");
+    s.gs.sitting = true; // the network owner seats the camping player
     s.ticks(1);
     let done = s.until_completed("go", 100);
     assert_eq!((&done["result"], &done["reason"]), (&json!("interrupted"), &json!("camp")), "{done}");
+
+    let mut s = Session::new(flat());
+    s.command("walk", json!({"kind":"move_for","east":1,"north":0,"duration_ms":1000})).await;
+    s.host.attack_until = Some(s.now + Duration::from_millis(500));
+    s.command("toggle", json!({"kind":"say","text":"/camp"})).await;
+    s.gs.sitting = true;
+    s.ticks(5);
+    assert!(s.host.motion.is_some(), "the move runs on, as at 76e27a0");
+    assert!(s.host.attack_until.is_some(), "and so does the attack lease");
+}
+
+/// PR #18 round 2: a sit the server applies (its OP_SpawnAppearance sets `gs.sitting`) interrupts
+/// a goto with `sit`; a `move_for` walks on, as at 76e27a0.
+///
+/// MUTATION CHECK: drop the `gs.sitting` check → RED.
+#[tokio::test]
+async fn a_server_sit_interrupts_a_goto_but_not_a_move() {
+    let mut s = Session::new(flat());
+    s.command("go", goto(80.0, 0.0, 10_000)).await;
+    s.ticks(2);
+    s.gs.sitting = true;
+    s.ticks(1);
+    assert!(s.host.goto.is_none(), "ended in that tick");
+    let done = s.until_completed("go", 100);
+    assert_eq!((&done["result"], &done["reason"]), (&json!("interrupted"), &json!("sit")), "{done}");
+
+    let mut s = Session::new(flat());
+    s.command("walk", json!({"kind":"move_for","east":1,"north":0,"duration_ms":1000})).await;
+    s.gs.sitting = true;
+    s.ticks(5);
+    assert!(s.host.motion.is_some(), "a move walks on while server-sat, as before");
 }
 
 /// Finding 7: host teardown completes every owing receipt: a goto, a move, a face, and a goto
@@ -1176,4 +1210,73 @@ async fn session_teardown_completes_every_owing_receipt() {
     s.host.finish_session(&s.gs.clone());
     assert_eq!(s.completion("walk").unwrap(), json!({"result":"interrupted","reason":"not_ready",
         "at_ms":s.completion("walk").unwrap()["at_ms"]}));
+}
+
+// ---------------------------------------------------------------------------------------------
+// PR #18 round 2
+// ---------------------------------------------------------------------------------------------
+
+/// GPT High (race): a goto that ends on the step a jump starts asks for its rest in the same view
+/// write that publishes the body airborne, never beside the previous step's grounded state.
+///
+/// MUTATION CHECK: write the request in `finish_goto` itself → RED (in
+/// `only_a_rest_sent_after_the_end_is_named`, and here the request would precede the step).
+#[tokio::test]
+async fn a_rest_request_is_published_with_its_steps_airborne_state() {
+    let mut s = Session::new(flat());
+    s.command("hop", json!({"kind":"jump"})).await;
+    s.command("short", goto(80.0, 0.0, 20)).await;
+    assert!(s.host.controller_slots.controller_view.lock().unwrap().rest_request.is_none());
+    s.ticks(1);
+    assert!(s.ended("short").is_some(), "ended on its first step");
+    let view = s.host.controller_slots.controller_view.lock().unwrap().clone();
+    assert_eq!((view.rest_request.as_deref(), view.airborne), (Some("short"), true),
+        "the request and the airborne state of the same step");
+}
+
+/// Opus F3: a correction against a wall after the goto is 1 s old restarts the window: it does
+/// not end `blocked` sooner than 1 s after the correction.
+///
+/// MUTATION CHECK: drop `.filter(|(at, _)| *at <= start)` → RED.
+#[tokio::test]
+async fn a_correction_against_a_wall_waits_a_full_window() {
+    let mut s = Session::new(walled());
+    s.host.body.as_mut().unwrap().teleport([-40.0, 0.0, 0.0]);
+    s.ticks(5);
+    s.command("go", goto(20.0, 0.0, 10_000)).await;
+    s.ticks(55); // 1.1 s, still gaining on the goal
+    assert!(s.ended("go").is_none());
+    *s.host.controller_slots.pos_correction.lock().unwrap() = Some([3.9, 0.0, 0.0]); // at the wall
+    s.ticks(49);
+    assert!(s.ended("go").is_none(), "less than 1 s after the correction: {:?}", s.ended("go"));
+    s.ticks(3);
+    let done = s.ended("go").expect("blocked a full window after the correction");
+    assert_eq!(done["result"], "blocked");
+    assert!(done["elapsed_ms"].as_u64().unwrap() >= 2100, "{done}");
+}
+
+/// Opus F4: a goto whose completion says no rest came withdraws its rest request, so no forced
+/// rest follows it; a zone or readiness loss withdraws any request, waits or none.
+///
+/// MUTATION CHECKS: drop the withdrawal at the lapse → RED; drop the clear in
+/// `abandon_rest_waits` → RED.
+#[tokio::test]
+async fn a_completed_goto_leaves_no_rest_request_behind() {
+    let mut s = Session::new(flat());
+    s.command("go", goto(80.0, 0.0, 10_000)).await;
+    s.ticks(2);
+    s.command("halt", json!({"kind":"stop"})).await;
+    s.ticks(1);
+    assert_eq!(s.host.controller_slots.controller_view.lock().unwrap().rest_request.as_deref(), Some("go"));
+    let done = s.until_completed("go", 100);
+    assert_eq!(done["rest_update_missing"], "no_rest_within_1000_ms");
+    assert!(s.host.controller_slots.controller_view.lock().unwrap().rest_request.is_none(),
+        "withdrawn with the completion");
+
+    let mut s = Session::new(flat());
+    s.host.controller_slots.controller_view.lock().unwrap().rest_request = Some("stale".into());
+    s.host.rest_request = Some("queued".into());
+    s.host.halt("zone_entry", None);
+    assert!(s.host.controller_slots.controller_view.lock().unwrap().rest_request.is_none());
+    assert!(s.host.rest_request.is_none());
 }

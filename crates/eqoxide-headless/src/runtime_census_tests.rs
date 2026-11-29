@@ -247,9 +247,16 @@ impl Census {
                         let seq = row["fields"]["sequence"].as_u64().unwrap() as u16;
                         let reason = *self.reasons.get(&seq)
                             .unwrap_or_else(|| panic!("no recorded reason for position update {row}"));
-                        // The trace row carries the same reason the sender recorded.
-                        assert_eq!(row["fields"]["reason"], reason.as_str(), "{row}");
+                        // The trace row carries the same reason the sender recorded, except a
+                        // goto's requested rest, whose row says `rest_requested`.
+                        let requested = row["fields"]["reason"] == "rest_requested";
+                        if requested {
+                            assert_eq!(reason, Reason::Rest, "{row}");
+                        } else {
+                            assert_eq!(row["fields"]["reason"], reason.as_str(), "{row}");
+                        }
                         match (reason, command) {
+                            (Reason::Rest, Some(id)) if requested => format!("OP_CLIENT_UPDATE rest_requested ({id})"),
                             (Reason::Moving, _) => MOVING.into(),
                             (Reason::Keepalive, _) => KEEPALIVE.into(),
                             (Reason::Rest, Some(id)) => format!("OP_CLIENT_UPDATE rest ({id})"),
@@ -610,10 +617,12 @@ async fn goto_face_jump_session(resume: Resume) {
     s.put("goto-blocked", json!({"kind":"goto","x":-80.0,"y":0.0,"timeout_ms":20000})).await;
     let done = s.until_completed("goto-blocked", 400).await;
     assert_eq!(done["result"], "blocked", "{done}");
-    s.assert_names_row("goto-blocked", &done["rest_update"], "rest");
-    // Two rests: the stop flush's when the body came to rest at the wall, during the goto, and the
-    // one the goto's end asks for, which its completion names (never a row from before the end).
-    assert_eq!(exact(&s.phase("goto blocked")), expect(&[("OP_CLIENT_UPDATE rest (goto-blocked)", 2)]));
+    s.assert_names_row("goto-blocked", &done["rest_update"], "rest_requested");
+    // Two rests at the same position: the stop flush's when the body came to rest at the wall,
+    // during the goto, and the one the goto's end asks for (trace reason `rest_requested`), which
+    // its completion names (never a row from before the end).
+    assert_eq!(exact(&s.phase("goto blocked")), expect(&[("OP_CLIENT_UPDATE rest (goto-blocked)", 1),
+        ("OP_CLIENT_UPDATE rest_requested (goto-blocked)", 1)]));
 
     s.put("goto-timeout", json!({"kind":"goto","x":80.0,"y":0.0,"timeout_ms":300})).await;
     let done = s.until_completed("goto-timeout", 100).await;
@@ -696,6 +705,17 @@ async fn goto_face_jump_session(resume: Resume) {
     s.assert_names_row("walk-b", &done["rest_update"], "rest");
     assert_eq!(exact(&s.phase("stop then goto in one tick")), expect(&[("OP_CLIENT_UPDATE rest (walk-b)", 1)]));
 
+    // GPT round 2: goto A is moving, then a 20 ms goto B supersedes it. B's stop is owned by B
+    // and named by B's completion; only A is told no stop is owed.
+    s.put("long-a", json!({"kind":"goto","x":0.0,"y":-40.0,"timeout_ms":10_000})).await;
+    s.ticks(20).await;
+    s.put("short-b", json!({"kind":"goto","x":0.0,"y":-80.0,"timeout_ms":20})).await;
+    let done = s.until_completed("short-b", 100).await;
+    assert_eq!(done["result"], "timeout", "{done}");
+    s.assert_names_row("short-b", &done["rest_update"], "rest");
+    assert_eq!(s.host.control.command("long-a").unwrap().completion.unwrap()["result"], "superseded");
+    assert_eq!(exact(&s.phase("goto superseded by a short goto")), expect(&[("OP_CLIENT_UPDATE rest (short-b)", 1)]));
+
     // Death during a goto while the session stays ready: the goto's stop goes out and is named.
     s.put("doomed", json!({"kind":"goto","x":0.0,"y":40.0,"timeout_ms":10_000})).await;
     s.ticks(15).await;
@@ -735,4 +755,34 @@ async fn census_goto_ending_in_water_names_its_rest() {
     s.assert_names_row("swim", &done["rest_update"], "rest");
     let swam = s.phase("goto in water");
     assert_eq!(exact(&swam), expect(&[("OP_CLIENT_UPDATE rest (swim)", 1)]), "{swam:?}");
+}
+
+/// PR #18 round 2: `say "/camp"` must leave the legacy sequences exactly as at 76e27a0. This test
+/// uses only operations that exist there and is run against it to compare.
+#[tokio::test]
+async fn census_legacy_move_for_then_say_camp() {
+    let mut s = Census::new(Resume::AfterGeometry).await;
+    s.enter_zone("qeynos2").await;
+    s.ticks(5).await;
+    s.put("walk", json!({"kind":"move_for","east":1.0,"north":0.0,"duration_ms":1000})).await;
+    s.ticks(10).await;
+    s.put("toggle", json!({"kind":"say","text":"/camp"})).await;
+    s.ticks(60).await;
+    let counts = s.phase("legacy move_for then say camp");
+    println!("census legacy move_for end x: {:.1}", s.host.body.as_ref().unwrap().pos[0]);
+    assert_eq!(exact(&counts), expect(&[("OP_CAMP", 1), ("OP_CLIENT_UPDATE rest (walk)", 1), ("OP_SPAWN_APPEARANCE", 1)]));
+}
+
+#[tokio::test]
+async fn census_legacy_attack_lease_then_say_camp() {
+    let mut s = Census::new(Resume::AfterGeometry).await;
+    s.enter_zone("qeynos2").await;
+    s.ticks(5).await;
+    s.put("attack", json!({"kind":"attack","lease_ms":300})).await;
+    s.ticks(3).await;
+    s.put("toggle", json!({"kind":"say","text":"/camp"})).await;
+    s.ticks(30).await;
+    let counts = s.phase("legacy attack lease then say camp");
+    assert_eq!(exact(&counts), expect(&[("OP_AUTO_ATTACK off", 1), ("OP_AUTO_ATTACK on (attack)", 1), ("OP_CAMP", 1),
+        ("OP_SPAWN_APPEARANCE", 1)]));
 }

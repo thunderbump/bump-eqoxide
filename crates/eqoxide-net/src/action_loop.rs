@@ -3736,17 +3736,23 @@ impl ActionLoop {
             if self.last_sent_moving {
                 commands.merge(self.last_position_commands.clone());
             }
+            // This rest is the stop of the goto whose end asked for one, if one asked. That goto
+            // owns it, even when the window also holds a motion it superseded: the superseded
+            // motion was told at once that no stop is owed to it (central-6ly1.4, PR #18 round 2).
+            if let Some(requested) = self.controller.controller_view.lock().unwrap().rest_request.take() {
+                commands = eqoxide_ipc::PositionCommands::One(requested);
+            }
             self.send_position_update(stream, gs, pos, pos, view.heading, Rest, commands);
             self.last_pos_send = Instant::now();
             self.last_sent_pos = pos;
-            // This rest is the stop a finished goto asked for, if it asked.
-            self.controller.controller_view.lock().unwrap().rest_request = None;
         } else if let Some(command) = forced_rest {
-            // It closes the window like any rest, so the window's attribution ends here too.
+            // It closes the window like any rest, so the window's attribution ends here too. The
+            // wire bytes are a rest's; only the trace row's reason, `rest_requested`, tells it apart
+            // from the stop flush's.
             use eqoxide_core::game_state::PositionSendReason::Rest;
             let mut commands = std::mem::take(&mut self.position_commands);
             commands.include(Some(&command));
-            self.send_position_update(stream, gs, pos, pos, view.heading, Rest, commands);
+            self.send_position_update_traced(stream, gs, pos, pos, view.heading, Rest, "rest_requested", commands);
             self.last_pos_send = Instant::now();
             self.last_sent_pos = pos;
         } else if (moved && since >= POS_SEND_MOVING_MS) || since >= POS_SEND_KEEPALIVE_MS {
@@ -3810,6 +3816,23 @@ impl ActionLoop {
         reason: eqoxide_core::game_state::PositionSendReason,
         commands: eqoxide_ipc::PositionCommands,
     ) {
+        self.send_position_update_traced(stream, gs, from, to, heading, reason, reason.as_str(), commands);
+    }
+
+    /// As `send_position_update`, with the reason the trace row records given separately. The
+    /// wire bytes and `last_position_send` are the same; only the trace's `fields.reason` differs.
+    #[allow(clippy::too_many_arguments)]
+    fn send_position_update_traced(
+        &mut self,
+        stream:  &mut EqStream,
+        gs:      &GameState,
+        from: [f32; 3],
+        to: [f32; 3],
+        heading: f32,
+        reason: eqoxide_core::game_state::PositionSendReason,
+        trace_reason: &'static str,
+        commands: eqoxide_ipc::PositionCommands,
+    ) {
         let dx = to[0] - from[0]; // east  delta (server_x)
         let dy = to[1] - from[1]; // north delta (server_y)
         let dz = to[2] - from[2];
@@ -3857,7 +3880,7 @@ impl ActionLoop {
         // next update ~50ms later supersedes this one, and aborting the loop on a transient
         // WouldBlock would be worse than the drop.
         if let Err(e) = stream.send_app_packet_unreliable_with_reason(
-            OP_CLIENT_UPDATE, &buf, commands.command_id(), Some(reason.as_str()),
+            OP_CLIENT_UPDATE, &buf, commands.command_id(), Some(trace_reason),
         ) {
             tracing::debug!("NET: position update seq {} did not reach the wire ({:?}) — no \
                              retransmit; the next update supersedes it (#612)",
@@ -5217,6 +5240,36 @@ mod tests {
         assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Rest);
         nav.stream_position(&mut stream, &mut gs);
         assert_eq!(trace.page(0, 10, Some("OP_CLIENT_UPDATE"), Some("goto")).packets.len(), 1, "once");
+        assert!(nav.controller.controller_view.lock().unwrap().rest_request.is_none());
+    }
+
+    /// PR #18 round 2 (GPT ownership merge): the window holds a superseded goto A and the short
+    /// goto B that ended; B asked for its rest. The stop flush's rest is owned by B, so B's
+    /// completion can name it.
+    ///
+    /// MUTATION CHECK: drop the requested-owner override in the rest branch → RED.
+    #[tokio::test]
+    async fn the_requested_rest_is_owned_by_the_goto_that_asked() {
+        use crate::{packet_telemetry::SessionTrace, transport::with_packet_trace};
+        let trace = SessionTrace::new(Instant::now());
+        let (mut stream, _peer, mut nav, mut gs) =
+            with_packet_trace(trace.clone(), rest_fixture([0.0; 3])).await;
+        nav.last_pos_send = Instant::now() - Duration::from_millis(300);
+        nav.controller.controller_view.lock().unwrap().active_motion_command = Some("a".into());
+        publish_step(&nav, [9.0, 0.0, 0.0]);
+        nav.stream_position(&mut stream, &mut gs); // A's moving update
+        {
+            let mut view = nav.controller.controller_view.lock().unwrap();
+            view.active_motion_command = None;
+            view.position_commands.include(Some(&"b".into()));
+            view.rest_request = Some("b".into());
+        }
+        publish_step(&nav, [9.5, 0.0, 0.0]); // B's one step
+        nav.stream_position(&mut stream, &mut gs);
+        publish_step(&nav, [9.5, 0.0, 0.0]); // at rest
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, eqoxide_core::game_state::PositionSendReason::Rest);
+        assert_eq!(trace.page(0, 10, Some("OP_CLIENT_UPDATE"), Some("b")).packets.len(), 1, "owned by B");
         assert!(nav.controller.controller_view.lock().unwrap().rest_request.is_none());
     }
 

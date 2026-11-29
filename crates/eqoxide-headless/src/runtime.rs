@@ -247,6 +247,8 @@ struct Host {
     /// can still be queued; earlier ones were taken by the network owner before a newer face.
     faces: Vec<FaceWait>,
     jump: bool,
+    /// A finished goto's rest request, published with the next step's view write.
+    rest_request: Option<Arc<str>>,
     /// The session itself is ready (zone, link, geometry), whatever death says: a death while it
     /// is still sends the running goto's stop.
     link_ready: bool,
@@ -313,7 +315,9 @@ impl Host {
         // Only a rest sent after this end names it: the first owned rest after the newest owned
         // update now, matched by owner and trace order, never by position.
         let after_n = self.control.owned_position_updates(&goto.id).last().map_or(0, |row| row.n);
-        self.controller_slots.controller_view.lock().unwrap().rest_request = Some(goto.id.clone());
+        // Published with the next physics step's position and airborne state, in the same view
+        // write, so the network owner never sees the request beside an older step's state.
+        self.rest_request = Some(goto.id.clone());
         self.rest_waits.push(RestWait {
             after_n,
             id: goto.id,
@@ -345,14 +349,27 @@ impl Host {
                 self.rest_waits.push(wait);
                 continue;
             }
+            // The completion is written: no forced rest may follow for it.
+            self.withdraw_rest_request(&wait.id);
             self.complete(&wait.id, Value::Object(wait.completion));
+        }
+    }
+
+    /// Withdraw a goto's rest request, queued or published, once its completion is written.
+    fn withdraw_rest_request(&mut self, id: &Arc<str>) {
+        if self.rest_request.as_ref() == Some(id) {
+            self.rest_request = None;
+        }
+        let mut view = self.controller_slots.controller_view.lock().unwrap();
+        if view.rest_request.as_ref() == Some(id) {
+            view.rest_request = None;
         }
     }
 
     /// `{n, seq}` of the first rest owned by the waiting goto after its end, if sent.
     fn owned_rest_after(&self, wait: &RestWait) -> Option<Value> {
         self.control.owned_position_updates(&wait.id).into_iter()
-            .find(|row| row.n > wait.after_n && row.reason.as_deref() == Some("rest"))
+            .find(|row| row.n > wait.after_n && matches!(row.reason.as_deref(), Some("rest" | "rest_requested")))
             .map(|row| json!({"n": row.n, "seq": row.seq}))
     }
 
@@ -360,6 +377,9 @@ impl Host {
     /// at the trace. `superseded_by` names a movement command that started before the rest went
     /// out, which keeps the body moving, so no stop reaches the wire.
     fn abandon_rest_waits(&mut self, missing: &'static str, superseded_by: Option<&str>) {
+        // No wait is left to name a rest, so no requested rest may be sent, queued or published.
+        self.rest_request = None;
+        self.controller_slots.controller_view.lock().unwrap().rest_request = None;
         if self.rest_waits.is_empty() {
             return;
         }
@@ -378,7 +398,6 @@ impl Host {
             }
             self.complete(&wait.id, Value::Object(wait.completion));
         }
-        self.controller_slots.controller_view.lock().unwrap().rest_request = None;
     }
 
     /// Settle every face. `heading_sent` once its owned update is in the trace. While its request
@@ -643,6 +662,18 @@ impl Host {
                 }
             }
         }
+        // A goto ends when the player sits by any path: a sit the server applied (its
+        // OP_SpawnAppearance), a camp start (explicit or `say "/camp"`, which the network owner
+        // seats), or a local sit. `move_for` is unchanged: as at 76e27a0, it walks on while seated
+        // unless a tracked sit or camp claim halts it.
+        if gs.sitting {
+            if let Some(goto) = self.goto.take() {
+                let reason = if self.control.lifecycle_live() { "camp" } else { "sit" };
+                let mut extra = serde_json::Map::new();
+                extra.insert("reason".into(), json!(reason));
+                self.finish_goto(goto, "interrupted", extra, now, true);
+            }
+        }
         if self.motion.as_ref().is_some_and(|m| now >= m.until) {
             let motion = self.motion.take().unwrap();
             self.control
@@ -772,6 +803,10 @@ impl Host {
         }
         view.pos = body.pos;
         view.airborne = body.airborne_start_z().is_some();
+        // In the same write as the position and airborne state it belongs with (PR #18 round 2).
+        if let Some(request) = self.rest_request.take() {
+            view.rest_request = Some(request);
+        }
         view.heading = self.heading;
         view.initialized = true;
         view.publish_disclosures(body.disclosures());
@@ -1352,9 +1387,12 @@ impl Host {
                         self.control.mailbox_enqueued(&id);
                         if camp {
                             self.control.start_lifecycle(&id);
-                            // Both an explicit camp and a `say "/camp"` that starts one sit the
-                            // player: either interrupts motion once its packets are sent.
-                            self.halt_on_claim = Some((claim.clone(), "camp"));
+                            // Only an explicit camp halts on its claim, as at 76e27a0: a `say "/camp"`
+                            // leaves `move_for` and the attack lease alone. A goto is interrupted
+                            // by the sit the camp start makes (`gs.sitting`, in `step`).
+                            if explicit_camp {
+                                self.halt_on_claim = Some((claim.clone(), "camp"));
+                            }
                         }
                         self.action_ids.insert(context.id(), id);
                     }
@@ -1843,6 +1881,7 @@ async fn run_bound(
         faces: Vec::new(),
         link_ready: false,
         jump: false,
+        rest_request: None,
         dead_seen: false,
         server_position: Value::Null,
     };
@@ -2300,6 +2339,7 @@ mod tests {
         faces: Vec::new(),
         link_ready: false,
         jump: false,
+        rest_request: None,
         dead_seen: false,
         server_position: Value::Null,
         }
@@ -2669,6 +2709,7 @@ mod transaction_admission_tests {
         faces: Vec::new(),
         link_ready: false,
         jump: false,
+        rest_request: None,
         dead_seen: false,
         server_position: Value::Null,
         };

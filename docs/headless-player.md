@@ -397,8 +397,10 @@ them, but what they did is known later. Their receipt then also owes a **complet
 
 `move_for` completions: `expired`; `stopped` with `by` (the stop's ID); `superseded` with `by` (the
 later `move_for` or `goto`); `interrupted` with `reason` `sit`, `dead`, `zone_entry`, `not_ready` or
-`camp`. `camp` covers both an explicit `camp` and a `say "/camp"` that starts one. The
-`motion_expired` and `motion_stopped` events are unchanged and are published for `move_for` only.
+`camp`. Only an explicit `camp` interrupts a `move_for` (once its packets are sent), as before
+this work. A `say "/camp"`, and a sit the server applies, leave a running `move_for` and the attack
+lease as they were. The `motion_expired` and `motion_stopped` events are unchanged and are
+published for `move_for` only.
 
 **Clocks.** `move_for` runs on the host's wall clock and `goto` on physics time. `move_for` is a
 dead-man lease of at most 2 s: it must end that long after its claim even if the host stalls, so
@@ -423,8 +425,11 @@ count. Each step evaluates, in this order:
 4. `timeout`: physics time reached `timeout_ms`.
 
 It also ends `stopped` (a `stop`, with `by`), `superseded` (a later `goto` or `move_for`, with `by`),
-or `interrupted` with `reason` `sit`, `dead`, `zone_entry`, `not_ready` or `camp`. A goal already
-within tolerance at the claim completes `arrived` (or `arrived_z_mismatch`) at once, with
+or `interrupted` with `reason` `sit`, `dead`, `zone_entry`, `not_ready` or `camp`. A goto ends
+`interrupted` on the step the player is seated by any path. That covers a local `sit`, a sit the
+server applies through its `OP_SpawnAppearance`, and a camp start (explicit or `say "/camp"`,
+which the network owner seats). The reason is `camp` while a camp is live, otherwise `sit`. A goal
+already within tolerance at the claim completes `arrived` (or `arrived_z_mismatch`) at once, with
 `elapsed_ms: 0`.
 
 Obstacles:
@@ -459,10 +464,10 @@ the goto owned when it ended, never by position. Which ends send a rest:
 
 | End | Rest update | Completion written |
 | --- | --- | --- |
-| `arrived`, `arrived_z_mismatch`, `blocked`, `timeout`, `stopped`, `interrupted` / `sit` or `camp` | Sent through the stop flush. When the flush owes none (the body was already at rest and said so, as against a wall), the end asks for one more rest, owned by the goto | When the rest is in the trace |
+| `arrived`, `arrived_z_mismatch`, `blocked`, `timeout`, `stopped`, `interrupted` / `sit` or `camp` | Sent through the stop flush, owned by the goto even when the unsent window also holds a motion it superseded. When the flush owes none (the body was already at rest and said so, as against a wall), the end asks for one more rest, owned by the goto, at the same position; its trace row's reason is `rest_requested` (the wire bytes are a rest's) | When the rest is in the trace |
 | `interrupted` / `dead` while the zone and link are still ready | The same: the body keeps stepping, with no wish, until the rest is sent | When the rest is in the trace |
 | `interrupted` / `zone_entry` or `not_ready`, and death after readiness is lost | None: the session is fenced | At once, `rest_update: null` |
-| `superseded` | None: the new motion keeps the body moving | At once, `rest_update: null` |
+| `superseded` | None owed to it: the new motion keeps the body moving. When the new command is a goto already within tolerance, the body does stop, and the stop flush's rest is owned by the superseded command (not by the new goto, which completed at once); neither completion names it | At once, `rest_update: null` |
 | Already within tolerance at the claim (`arrived` at once) | None. This is the accepted no-motion exception: nothing moved, so no stop is owed | At once, `rest_update: null` |
 
 The wait is 1 s from the end, or from the landing when the body is airborne (below), at most 10 s
@@ -676,38 +681,38 @@ HTTP errors without a new receipt are listed under [HTTP control](#http-control)
 | `busy_same_kind` | Outstanding target, ordinary say, or tell of the same kind |
 | `lifecycle_pending` | Lifecycle live, except stop, attack-off, and the camp toggle |
 
-[outcome-dispatch]: ../crates/eqoxide-headless/src/runtime.rs#L911
-[outcome-entity]: ../crates/eqoxide-headless/src/runtime.rs#L1481
+[outcome-dispatch]: ../crates/eqoxide-headless/src/runtime.rs#L946
+[outcome-entity]: ../crates/eqoxide-headless/src/runtime.rs#L1519
 [outcome-target]: ../crates/eqoxide-net/src/action_loop.rs#L2375
 [outcome-attack]: ../crates/eqoxide-command/src/combat.rs#L359
-[outcome-off]: ../crates/eqoxide-headless/src/runtime.rs#L529
+[outcome-off]: ../crates/eqoxide-headless/src/runtime.rs#L548
 [outcome-camp-toggle]: ../crates/eqoxide-command/src/lifecycle.rs#L21
 [outcome-camp]: ../crates/eqoxide-net/src/gameplay.rs#L258
 [outcome-camp-tracker]: ../crates/eqoxide-command/src/actions.rs#L286
-[outcome-end]: ../crates/eqoxide-headless/src/runtime.rs#L512
+[outcome-end]: ../crates/eqoxide-headless/src/runtime.rs#L531
 [outcome-loot-reply]: ../crates/eqoxide-net/src/packet_handler.rs#L3310
 [outcome-loot-drain]: ../crates/eqoxide-net/src/gameplay.rs#L356
 [outcome-expire]: ../crates/eqoxide-command/src/actions.rs#L313
 [outcome-shop]: ../crates/eqoxide-net/src/action_loop.rs#L2870
 [outcome-open]: ../crates/eqoxide-net/src/action_loop.rs#L1158
-[outcome-await]: ../crates/eqoxide-headless/src/runtime.rs#L1510
+[outcome-await]: ../crates/eqoxide-headless/src/runtime.rs#L1548
 [outcome-buy]: ../crates/eqoxide-net/src/action_loop.rs#L1016
 [outcome-move]: ../crates/eqoxide-net/src/action_loop.rs#L3105
 [outcome-sell]: ../crates/eqoxide-net/src/action_loop.rs#L1316
 [outcome-shop-end]: ../crates/eqoxide-net/src/action_loop.rs#L1389
 [outcome-sell-expire]: ../crates/eqoxide-net/src/action_loop.rs#L1288
-[outcome-poll]: ../crates/eqoxide-headless/src/control.rs#L696
+[outcome-poll]: ../crates/eqoxide-headless/src/control.rs#L704
 [outcome-fence]: ../crates/eqoxide-headless/src/control.rs#L545
-[outcome-retire]: ../crates/eqoxide-headless/src/control.rs#L951
-[outcome-admission]: ../crates/eqoxide-headless/src/control.rs#L1265
-[outcome-step]: ../crates/eqoxide-headless/src/runtime.rs#L590
-[outcome-supersede]: ../crates/eqoxide-headless/src/runtime.rs#L442
-[outcome-halt]: ../crates/eqoxide-headless/src/runtime.rs#L550
+[outcome-retire]: ../crates/eqoxide-headless/src/control.rs#L959
+[outcome-admission]: ../crates/eqoxide-headless/src/control.rs#L1273
+[outcome-step]: ../crates/eqoxide-headless/src/runtime.rs#L609
+[outcome-supersede]: ../crates/eqoxide-headless/src/runtime.rs#L461
+[outcome-halt]: ../crates/eqoxide-headless/src/runtime.rs#L569
 [outcome-goto]: ../crates/eqoxide-headless/src/runtime.rs#L162
 [outcome-validate]: ../crates/eqoxide-headless/src/control.rs#L181
-[outcome-face]: ../crates/eqoxide-headless/src/runtime.rs#L390
+[outcome-face]: ../crates/eqoxide-headless/src/runtime.rs#L409
 [outcome-heading-send]: ../crates/eqoxide-net/src/action_loop.rs#L3696
-[outcome-tracker]: ../crates/eqoxide-headless/src/runtime.rs#L856
+[outcome-tracker]: ../crates/eqoxide-headless/src/runtime.rs#L891
 
 ### Known windows
 
@@ -769,19 +774,21 @@ HTTP errors without a new receipt are listed under [HTTP control](#http-control)
 - The explicit v2 `respawn` and `cross_zone` operations arrive with their
   own operation work. The existing automatic crossing and v1 respawn retain their behavior.
 - **A goto's rest update is found by ownership** (central-6ly1.4). If another movement command
-  starts before the stop flush is sent, the unsent window holds both commands and its rows name
-  neither, so the goto completes after 1 s with `rest_update: null` and
-  `rest_update_missing: "no_rest_within_1000_ms"`. A goto that ends while the body is still in the
-  air sends its rest on landing, and the same 1 s bound applies.
+  starts before the stop flush is sent, the goto completes at once with `rest_update: null`,
+  `rest_update_missing: "superseded"` and `superseded_by` naming that command: the new motion keeps
+  the body moving, so the stop never reaches the wire. A goto that ends while the body is still in
+  the air sends its rest on landing, and the 1 s wait runs from there.
 - **A goto that is already within tolerance can supersede a running motion.** It completes at
   once with `rest_update: null`; the stop flush that follows belongs to the superseded command,
   whose completion (`superseded`) does not name it either.
 - **A drop deeper than the controller's ground probe** (about 199 units) reads to the controller as
   no floor. It keeps the body at the edge instead of walking it off, and a goto there ends
   `blocked`.
-- **A goto that ends while already at rest sends one extra rest.** Its stop flush owed none (the
-  rest went out when the body stopped, during the goto), so the end asks for one more. The
-  completion names only that one. The census `goto blocked` phase shows both.
+- **A goto that ends while already at rest sends a second rest at the same position.** Its stop
+  flush owed none: the rest went out when the body stopped, during the goto. So the end asks for
+  one more. `goto blocked` is the usual case, and so is any goto that ends after the body stopped,
+  against a wall or held. The second row's trace reason is `rest_requested`; the wire bytes are an
+  ordinary rest's. The completion names only that one. The census `goto blocked` phase shows both.
 - **`face` and `moving`** are decided at dispatch, against the host's running motion, so a
   `face` admitted while a goto runs is refused, and one admitted just after a goto ended is not.
   A face right after a goto waits behind that goto's stop flush.
@@ -876,7 +883,9 @@ a `move_for` or a `goto` runs.
 `delta` and `animation` exactly as sent, `heading` in the state's convention, `reason`
 (`moving`, `keepalive`, `rest`, `correction` or `heading`), `sent_at_ms`, `age_ms`, and
 `delivery_confirmed:false`. The update is an unreliable datagram; this proves the attempt, not
-receipt. Top-level `clock_ms` is the host's monotonic clock, starting just after the control
+receipt. A packet-trace row of an outbound `OP_ClientUpdate` carries the same reason in
+`fields.reason`, except a rest a finished goto asked for, whose row says `rest_requested` while
+`last_position_send.reason` says `rest`. Top-level `clock_ms` is the host's monotonic clock, starting just after the control
 port is bound; every
 `*_at_ms` field uses it.
 

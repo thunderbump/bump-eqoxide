@@ -584,6 +584,14 @@ impl Control {
         self.cancel_claims(entries.into_iter().filter(|entry| entry.0 != id), "lifecycle_pending", true);
     }
 
+    /// A camp (explicit or `say "/camp"`) is still live: it owns the seat the player is in.
+    pub(crate) fn lifecycle_live(&self) -> bool {
+        let journal = self.journal();
+        journal.live.iter().any(|id| journal.entries.get(id)
+            .and_then(|entry| entry.request.as_ref())
+            .is_some_and(|request| request.operation.spans_fences()))
+    }
+
     pub fn close_admission(&self) {
         let _mutation = self.mutation();
         self.journal().closed = true;
