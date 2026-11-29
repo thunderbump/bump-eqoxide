@@ -321,7 +321,6 @@ fn a_command_changed_after_the_deadline_does_not_count() {
         updated_at_ms: 500,
         completion_pending: false,
         completion: None,
-        evicted: false,
     });
     let mut node = parse(json!({"command":"c","terminal":true})).unwrap();
     let view = View { snapshot: &snap, state: &snap.state, deadline_ms: Some(400) };
@@ -330,19 +329,22 @@ fn a_command_changed_after_the_deadline_does_not_count() {
     assert!(node.evaluate(&view, "/until", &mut Vec::new()) == Outcome::Satisfied);
 }
 
-#[test]
-fn an_evicted_receipt_keeps_its_status_and_cannot_be_completed() {
-    let mut snap = snapshot(vec![], false);
-    snap.commands.insert("old".into(), Summary {
-        status: CommandStatus::Confirmed,
-        updated_at_ms: 0,
-        completion_pending: false,
-        completion: None,
-        evicted: true,
-    });
-    let view = View { snapshot: &snap, state: &snap.state, deadline_ms: None };
-    assert!(parse(json!({"command":"old","status":["confirmed"]})).unwrap().evaluate(&view, "/u", &mut Vec::new()) == Outcome::Satisfied);
-    assert!(parse(json!({"command":"old","completed":true})).unwrap().evaluate(&view, "/u", &mut Vec::new()) == Outcome::Impossible);
+#[tokio::test]
+async fn an_evicted_receipt_keeps_its_status_and_cannot_be_completed() {
+    // `control` keeps 64 terminal receipts; the 65th terminal one evicts the first to a tombstone.
+    let control = control(64);
+    for n in 0..65 {
+        let id = format!("old-{n}");
+        admit(&control, &id);
+        control.publish_outcome(&id, CommandStatus::Confirmed, None, Some(json!({"kind":"fixture"}))).unwrap();
+    }
+    assert!(control.command("old-0").is_none(), "old-0 must be evicted");
+    let (_, body) = wait(&control, json!({"command":"old-0","status":["confirmed"]}), 1_000).await;
+    assert_eq!(body["result"], "satisfied", "{body}");
+    let (_, body) = wait(&control, json!({"command":"old-0","status":["unknown"]}), 1_000).await;
+    assert_eq!(body["result"], "impossible");
+    let (_, body) = wait(&control, json!({"command":"old-0","completed":true}), 1_000).await;
+    assert_eq!(body["result"], "impossible");
 }
 
 /// The cancelled-scan case: a short deadline that fires while the worker is still reading a full

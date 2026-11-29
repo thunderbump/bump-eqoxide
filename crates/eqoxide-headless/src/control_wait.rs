@@ -489,7 +489,6 @@ struct Summary {
     updated_at_ms: u64,
     completion_pending: bool,
     completion: Option<(Option<String>, u64)>,
-    evicted: bool,
 }
 
 /// One journal take, shared by every waiter in a wake.
@@ -645,7 +644,6 @@ fn gather(shared: &Shared, ids: &[(String, [u8; 16])], floor: Option<u64>) -> Sn
                             c.get("at_ms").and_then(Value::as_u64).unwrap_or(0),
                         )
                     }),
-                    evicted: false,
                 })
             } else {
                 journal.tombstones.get(digest).map(|tombstone| Summary {
@@ -653,7 +651,6 @@ fn gather(shared: &Shared, ids: &[(String, [u8; 16])], floor: Option<u64>) -> Sn
                     updated_at_ms: 0,
                     completion_pending: false,
                     completion: None,
-                    evicted: true,
                 })
             });
         }
