@@ -1,6 +1,6 @@
 //! CPU host for the normal login/world/zone session and the shared physical controller.
 use crate::{
-    control::{AdmittedCommand, CommandStatus as Status, Control, Operation},
+    control::{AdmittedCommand, CommandStatus as Status, Control, GotoGoal, Operation},
     process::{Exit, Process, Status as ExitStatus, LOGOUT_DEADLINE},
     profile::Profile,
 };
@@ -24,7 +24,7 @@ use futures_util::FutureExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::Read,
     panic::AssertUnwindSafe,
     sync::{
@@ -114,6 +114,84 @@ struct Motion {
     wish: [f32; 2],
     until: Instant,
 }
+
+/// `blocked` looks back over this much physics time (central-6ly1.4). A constant, not a field.
+const GOTO_BLOCKED_WINDOW_US: u64 = 1_000_000;
+/// ... and ends the goto when the 2-D distance to the goal fell by less than this over it.
+const GOTO_BLOCKED_MIN_PROGRESS: f32 = 0.5;
+/// Each physics step counts at most this much toward a goto's time (design A7).
+const GOTO_MAX_STEP_SECS: f32 = 0.05;
+/// How long a finished goto waits for the network owner's rest update before completing without.
+const REST_UPDATE_WAIT: Duration = Duration::from_millis(1000);
+/// How long a `face` heading update waits for an unadopted correction to be adopted.
+const FACE_CORRECTION_WAIT: Duration = Duration::from_millis(2000);
+
+/// A running `goto` (central-6ly1.4): a straight line to the goal through the controller's own
+/// movement and collision, timed in physics time.
+struct Goto {
+    id: Arc<str>,
+    goal: GotoGoal,
+    /// Physics time since the claim, each step clamped to `GOTO_MAX_STEP_SECS`.
+    elapsed_us: u64,
+    /// `(elapsed_us, 2-D distance)` samples for the `blocked` window. A server correction
+    /// restarts it from the corrected position.
+    history: VecDeque<(u64, f32)>,
+    corrections: u32,
+    fell: bool,
+}
+
+impl Goto {
+    fn measure(goal: &GotoGoal, pos: [f32; 3]) -> (f32, Option<f32>) {
+        let distance = (goal.x - pos[0]).hypot(goal.y - pos[1]);
+        (distance, goal.z.map(|z| pos[2] - z))
+    }
+
+    /// The four per-step rules, in their order: `arrived`, `arrived_z_mismatch`, `blocked`,
+    /// `timeout`. `None` while the goto runs on.
+    fn evaluate(&mut self, distance: f32, dz: Option<f32>) -> Option<(&'static str, serde_json::Map<String, Value>)> {
+        let mut extra = serde_json::Map::new();
+        if distance <= self.goal.tolerance {
+            let z_ok = dz.is_none_or(|dz| dz.abs() <= self.goal.z_tolerance);
+            return Some((if z_ok { "arrived" } else { "arrived_z_mismatch" }, extra));
+        }
+        if self.elapsed_us >= GOTO_BLOCKED_WINDOW_US {
+            let start = self.elapsed_us - GOTO_BLOCKED_WINDOW_US;
+            while self.history.len() >= 2 && self.history[1].0 <= start {
+                self.history.pop_front();
+            }
+            if let Some(&(_, then)) = self.history.front().filter(|(at, _)| *at <= start) {
+                let progress = then - distance;
+                if progress < GOTO_BLOCKED_MIN_PROGRESS {
+                    extra.insert("progress".into(), json!(progress));
+                    return Some(("blocked", extra));
+                }
+            }
+        }
+        if self.elapsed_us >= self.goal.timeout_ms.saturating_mul(1000) {
+            return Some(("timeout", extra));
+        }
+        None
+    }
+}
+
+/// A finished goto waiting for its rest update to reach the transport, so the completion can name
+/// it (central-6ly1.4).
+struct RestWait {
+    id: Arc<str>,
+    completion: serde_json::Map<String, Value>,
+    /// The newest owned position update when the goto ended: the rest is the first after it.
+    after_n: u64,
+    deadline: Instant,
+}
+
+/// A `face` whose heading update has not been seen on the wire yet (central-6ly1.4).
+struct FaceWait {
+    id: Arc<str>,
+    heading: f32,
+    deadline: Instant,
+    /// The network owner took the request: it will be sent, so nothing can interrupt it now.
+    taken: bool,
+}
 struct Host {
     control: Control,
     command: CommandState,
@@ -143,8 +221,184 @@ struct Host {
     /// The self position in the last published state: every range check measures from this, so a
     /// script reading state sees the same distances the host decides with (central-6ly1.8).
     published_position: Option<[f32; 3]>,
+    /// central-6ly1.4: the running goto, finished gotos waiting for their rest update, the face
+    /// waiting for its heading update, and a jump for the next physics step.
+    goto: Option<Goto>,
+    rest_waits: Vec<RestWait>,
+    face: Option<FaceWait>,
+    jump: bool,
+    /// What the last step saw, for completions written outside it (`halt`).
+    dead_seen: bool,
+    server_position: Value,
 }
 impl Host {
+    /// The command whose position updates the controller is producing now: a move or a goto.
+    fn active_motion(&self) -> Option<&Arc<str>> {
+        self.motion.as_ref().map(|m| &m.id).or(self.goto.as_ref().map(|g| &g.id))
+    }
+
+    fn complete(&self, id: &str, completion: Value) {
+        let _ = self.control.complete(id, completion);
+    }
+
+    /// The reason an interrupted move, goto or face reports for a halt cause.
+    fn interruption(&self, cause: &str) -> &'static str {
+        match cause {
+            "zone_entry" => "zone_entry",
+            "sit" => "sit",
+            "camp" => "camp",
+            _ if self.dead_seen => "dead",
+            _ => "not_ready",
+        }
+    }
+
+    fn observe(&mut self, gs: &GameState) {
+        self.dead_seen = player_dead(gs);
+        self.server_position = server_position_json(gs, self.control.started());
+    }
+
+    /// End a goto with `result`. `wait_rest` keeps the receipt owing until the network owner's
+    /// rest update after this end is known (or `REST_UPDATE_WAIT` lapses), through the existing
+    /// stop flush; otherwise the completion is written now with `rest_update: null`.
+    fn finish_goto(
+        &mut self,
+        goto: Goto,
+        result: &str,
+        extra: serde_json::Map<String, Value>,
+        now: Instant,
+        wait_rest: bool,
+    ) {
+        let pos = self.body.as_ref().map(|body| body.pos).unwrap_or([f32::NAN; 3]);
+        let (distance, dz) = Goto::measure(&goto.goal, pos);
+        let mut completion = serde_json::Map::new();
+        completion.insert("result".into(), json!(result));
+        completion.insert("final_position".into(), json!(pos));
+        completion.insert("distance_2d".into(), json!(distance));
+        completion.insert("dz".into(), json!(dz));
+        completion.insert("elapsed_ms".into(), json!(goto.elapsed_us / 1000));
+        completion.insert("corrections".into(), json!(goto.corrections));
+        completion.insert("fell".into(), json!(goto.fell));
+        completion.insert("server_position".into(), self.server_position.clone());
+        completion.extend(extra);
+        if !wait_rest {
+            completion.insert("rest_update".into(), Value::Null);
+            self.complete(&goto.id, Value::Object(completion));
+            return;
+        }
+        self.ending_motion = Some(goto.id.clone());
+        let owned = self.control.owned_position_updates(&goto.id);
+        // Already at rest and already told: the body stopped against something, the stop flush
+        // sent its rest during the goto, and nothing moved since. No further rest will come.
+        if let Some(last) = owned.last().filter(|row| {
+            row.reason.as_deref() == Some("rest")
+                && (row.position[0] - pos[0]).hypot(row.position[1] - pos[1]) <= 0.1
+        }) {
+            completion.insert("rest_update".into(), json!({"n": last.n, "seq": last.seq}));
+            self.complete(&goto.id, Value::Object(completion));
+            return;
+        }
+        self.rest_waits.push(RestWait {
+            after_n: owned.last().map_or(0, |row| row.n),
+            id: goto.id,
+            completion,
+            deadline: now + REST_UPDATE_WAIT,
+        });
+    }
+
+    /// Write every waiting goto completion whose rest update is now on the wire, or whose wait
+    /// lapsed.
+    fn poll_rest_waits(&mut self, now: Instant) {
+        for mut wait in std::mem::take(&mut self.rest_waits) {
+            let rest = self.control.owned_position_updates(&wait.id).into_iter()
+                .find(|row| row.n > wait.after_n && row.reason.as_deref() == Some("rest"));
+            if let Some(row) = rest {
+                wait.completion.insert("rest_update".into(), json!({"n": row.n, "seq": row.seq}));
+            } else if now >= wait.deadline {
+                wait.completion.insert("rest_update".into(), Value::Null);
+                wait.completion.insert("rest_update_missing".into(), json!("no_rest_within_1000_ms"));
+            } else {
+                self.rest_waits.push(wait);
+                continue;
+            }
+            self.complete(&wait.id, Value::Object(wait.completion));
+        }
+    }
+
+    /// A readiness or zone loss cuts every rest wait short: nothing more will be sent for them.
+    fn abandon_rest_waits(&mut self, reason: &'static str) {
+        for mut wait in std::mem::take(&mut self.rest_waits) {
+            wait.completion.insert("rest_update".into(), Value::Null);
+            wait.completion.insert("rest_update_missing".into(), json!(reason));
+            self.complete(&wait.id, Value::Object(wait.completion));
+        }
+    }
+
+    /// End a waiting face with `completion` unless its update is already on its way, in which
+    /// case it completes `heading_sent` once the update is seen.
+    fn end_face(&mut self, completion: Value) {
+        let Some(mut face) = self.face.take() else { return };
+        let withdrawn = {
+            let mut view = self.controller_slots.controller_view.lock().unwrap();
+            let ours = view.heading_request.as_ref().is_some_and(|request| request.command == face.id);
+            if ours {
+                view.heading_request = None;
+            }
+            ours && !face.taken
+        };
+        if withdrawn {
+            self.complete(&face.id, completion);
+        } else {
+            face.taken = true;
+            self.face = Some(face);
+            self.poll_face(Instant::now());
+        }
+    }
+
+    /// Complete the waiting face once its owned heading update is in the packet trace, or end it
+    /// `interrupted` / `correction_pending` when it waited `FACE_CORRECTION_WAIT` unsent.
+    fn poll_face(&mut self, now: Instant) {
+        let Some(face) = self.face.as_mut() else { return };
+        let sent = self.control.owned_position_updates(&face.id).into_iter()
+            .find(|row| row.reason.as_deref() == Some("heading"));
+        if let Some(row) = sent {
+            let face = self.face.take().expect("checked above");
+            self.complete(&face.id, json!({"result":"heading_sent","heading":face.heading,
+                "update":{"n":row.n,"seq":row.seq}}));
+            return;
+        }
+        if face.taken || now < face.deadline {
+            return;
+        }
+        let withdrawn = {
+            let mut view = self.controller_slots.controller_view.lock().unwrap();
+            let ours = view.heading_request.as_ref().is_some_and(|request| request.command == face.id);
+            if ours {
+                view.heading_request = None;
+            }
+            ours
+        };
+        if withdrawn {
+            let face = self.face.take().expect("checked above");
+            self.complete(&face.id, json!({"result":"interrupted","reason":"correction_pending"}));
+        } else {
+            face.taken = true;
+        }
+    }
+
+    /// A new movement command supersedes the running move or goto, and a face still waiting for
+    /// its heading update (central-6ly1.4). The superseded motion owes no rest: the body moves on.
+    fn supersede_motion(&mut self, by: &str, now: Instant) {
+        if let Some(motion) = self.motion.take() {
+            self.complete(&motion.id, json!({"result":"superseded","by":by}));
+        }
+        if let Some(goto) = self.goto.take() {
+            let mut extra = serde_json::Map::new();
+            extra.insert("by".into(), json!(by));
+            self.finish_goto(goto, "superseded", extra, now, false);
+        }
+        self.end_face(json!({"result":"superseded","by":by}));
+    }
+
     fn apply_completion(&mut self, done: Completion) {
         if done.parcel_buy_ambiguous {
             let _ = self.control.publish_parcel_buy_ambiguous(&done.id);
@@ -215,16 +469,28 @@ impl Host {
     }
     fn halt(&mut self, reason: &str, command: Option<&str>) {
         let motion = self.motion.take();
+        let goto = self.goto.take();
         let ending = self.ending_motion.take();
-        if motion.is_some() || ending.is_some() {
+        if motion.is_some() || goto.is_some() || ending.is_some() {
             let mut view = self.controller_slots.controller_view.lock().unwrap();
             view.active_motion_command = None;
             view.position_commands = ipc::PositionCommands::None;
         }
+        // A zone or readiness loss sends no rest: every completion is written now (A2.6).
+        let interrupted = self.interruption(reason);
         if let Some(motion) = motion {
             self.control
                 .publish_event(json!({"kind":"motion_stopped","id":motion.id.as_ref(),"reason":reason}));
+            self.complete(&motion.id, json!({"result":"interrupted","reason":interrupted}));
         }
+        if let Some(goto) = goto {
+            let mut extra = serde_json::Map::new();
+            extra.insert("reason".into(), json!(interrupted));
+            self.finish_goto(goto, "interrupted", extra, Instant::now(), false);
+        }
+        self.abandon_rest_waits(interrupted);
+        self.end_face(json!({"result":"interrupted","reason":interrupted}));
+        self.jump = false;
         self.attack_until = None;
         self.attack_start = None;
         self.halt_on_claim = None;
@@ -240,11 +506,15 @@ impl Host {
         now: Instant,
         dt: f32,
     ) {
+        self.observe(gs);
         if !ready {
             self.command.actions().fence_loot(if player_dead(gs) { "dead" } else { "not_ready" });
             self.halt("not_ready", None);
             return;
         }
+        // Completions whose evidence reached the trace since the last step.
+        self.poll_rest_waits(now);
+        self.poll_face(now);
         if let Some((claim, reason)) = self.halt_on_claim.take() {
             let (state, packets) = claim.progress();
             match state {
@@ -252,9 +522,16 @@ impl Host {
                 ClaimState::Cancelled(_) => {}
                 ClaimState::Done if packets.is_empty() => {}
                 _ => {
+                    let interrupted = self.interruption(reason);
                     if let Some(motion) = self.motion.take() {
                         self.control.publish_event(json!({"kind":"motion_stopped","id":motion.id.as_ref(),"reason":reason}));
+                        self.complete(&motion.id, json!({"result":"interrupted","reason":interrupted}));
                         self.ending_motion = Some(motion.id);
+                    }
+                    if let Some(goto) = self.goto.take() {
+                        let mut extra = serde_json::Map::new();
+                        extra.insert("reason".into(), json!(interrupted));
+                        self.finish_goto(goto, "interrupted", extra, now, true);
                     }
                     self.attack_until = None;
                     self.attack_start = None;
@@ -265,6 +542,7 @@ impl Host {
             let motion = self.motion.take().unwrap();
             self.control
                 .publish_event(json!({"kind":"motion_expired","id":motion.id.as_ref()}));
+            self.complete(&motion.id, json!({"result":"expired"}));
             self.ending_motion = Some(motion.id);
         }
         if let Some(claim) = self.attack_off_claim.take() {
@@ -300,6 +578,12 @@ impl Host {
         };
         if let Some((correction, _)) = taken {
             body.teleport(correction);
+            // A goto steers on from the corrected position; the blocked window restarts there.
+            if let Some(goto) = self.goto.as_mut() {
+                goto.corrections += 1;
+                goto.history.clear();
+                goto.history.push_back((goto.elapsed_us, Goto::measure(&goto.goal, body.pos).0));
+            }
         }
         self.zone_in.on_frame(
             body,
@@ -310,22 +594,56 @@ impl Host {
             gs.world.zone_underworld,
         );
         let stepped = col.is_some();
+        let mut goto_end = None;
         if let Some(col) = col {
             let wish = self.motion.as_ref().map(|m| m.wish).unwrap_or([0.0, 0.0]);
+            let mut intent = MoveIntent {
+                wish_dir: wish,
+                speed: eqoxide_physics::movement::DEFAULT_MOVE_SPEED,
+                jump: std::mem::take(&mut self.jump),
+                ..Default::default()
+            };
+            if let Some(goto) = self.goto.as_ref() {
+                // Straight at the goal in 2-D, heading with it, through the controller's own
+                // collision: slide, step-up, auto-hop on its cooldown, and surface swim in water.
+                let to = [goto.goal.x - body.pos[0], goto.goal.y - body.pos[1]];
+                let distance = to[0].hypot(to[1]);
+                if distance > 1e-4 {
+                    intent.wish_dir = [to[0] / distance, to[1] / distance];
+                    // The controller normalises the wish, so the last step is shortened through
+                    // its speed: the body stops on the goal instead of overshooting it.
+                    if dt > 0.0 && intent.speed * dt > distance {
+                        intent.speed = distance / dt;
+                    }
+                    self.heading = eqoxide_core::coord::eq_heading(intent.wish_dir[0], intent.wish_dir[1]);
+                }
+                intent.hop = true;
+                intent.want_swim = true;
+            }
             body.set_underworld(gs.world.zone_underworld);
             body.set_levitating(gs.player_levitating());
-            body.step(
-                MoveIntent {
-                    wish_dir: wish,
-                    speed: eqoxide_physics::movement::DEFAULT_MOVE_SPEED,
-                    ..Default::default()
-                },
-                dt,
-                col,
-            );
+            let airborne_from = body.airborne_start_z();
+            body.step(intent, dt, col);
+            if let Some(goto) = self.goto.as_mut() {
+                goto.elapsed_us += (dt.clamp(0.0, GOTO_MAX_STEP_SECS) * 1e6).round() as u64;
+                // Fell: the body dropped more than STEP_UP below where its airborne stretch began,
+                // in the air or on the landing this step ended.
+                let drop = |start: Option<f32>| start.is_some_and(|start| start - body.pos[2] > eqoxide_physics::movement::STEP_UP);
+                if drop(body.airborne_start_z()) || (body.on_ground && drop(airborne_from)) {
+                    goto.fell = true;
+                }
+                let (distance, dz) = Goto::measure(&goto.goal, body.pos);
+                goto.history.push_back((goto.elapsed_us, distance));
+                goto_end = goto.evaluate(distance, dz);
+            }
         } else {
             body.clear_hold();
         }
+        if let Some((result, extra)) = goto_end {
+            let goto = self.goto.take().expect("evaluated above");
+            self.finish_goto(goto, result, extra, now, true);
+        }
+        let Some(body) = self.body.as_mut() else { return };
         let mut view = self.controller_slots.controller_view.lock().unwrap();
         // Network zone entry invalidates this view under the same lock. Never republish an old epoch.
         if view.zone_epoch.is_some_and(|epoch| epoch != self.epoch) {
@@ -339,7 +657,8 @@ impl Host {
             // Zone entry can settle a later correction while this step runs.
             view.correction_adopted = view.correction_adopted.max(issued);
         }
-        let active_command = self.motion.as_ref().map(|motion| &motion.id);
+        let active_command = self.motion.as_ref().map(|motion| &motion.id)
+            .or(self.goto.as_ref().map(|goto| &goto.id));
         view.active_motion_command = active_command.cloned();
         if stepped {
             view.step_seq = view.step_seq.wrapping_add(1);
@@ -568,6 +887,7 @@ impl Host {
                     self.control.poll_claims(now);
                     return;
                 }
+                self.supersede_motion(&id, now);
                 let (wish, heading) = manual_wish([east, north]);
                 if let Some(heading) = heading {
                     self.heading = heading;
@@ -578,7 +898,109 @@ impl Host {
                     until: now + Duration::from_millis(duration_ms),
                 });
                 claim.finish();
-                self.outcome(&id,Status::AppliedLocal,None,Some(json!({"kind":"controller_intent","duration_ms":duration_ms,"server_position_confirmed":false})));
+                let _ = self.control.publish_outcome_owing(&id, Status::AppliedLocal, Some(json!({"kind":"controller_intent","duration_ms":duration_ms,"server_position_confirmed":false})));
+            }
+            Operation::Goto { .. } => {
+                let goal = GotoGoal::from_operation(&operation).expect("a goto operation");
+                if gs.sitting || self.body.is_none() {
+                    self.outcome(&id, Status::Refused, Some("stand_before_moving"), None);
+                    return;
+                }
+                if claim.try_claim(self.epoch, now).is_err() {
+                    self.control.poll_claims(now);
+                    return;
+                }
+                let superseding = self.active_motion().cloned();
+                self.supersede_motion(&id, now);
+                let pos = self.body.as_ref().expect("checked above").pos;
+                let (distance, _) = Goto::measure(&goal, pos);
+                let mut goto = Goto {
+                    id: id.as_str().into(),
+                    goal,
+                    elapsed_us: 0,
+                    history: VecDeque::from([(0, distance)]),
+                    corrections: 0,
+                    fell: false,
+                };
+                claim.finish();
+                let _ = self.control.publish_outcome_owing(&id, Status::AppliedLocal, Some(json!({
+                    "kind":"controller_goal","goal":[goal.x, goal.y, goal.z],"tolerance":goal.tolerance,
+                    "z_tolerance":goal.z_tolerance,"timeout_ms":goal.timeout_ms,"server_position_confirmed":false,
+                })));
+                // Already there: it completes at once and owes no rest, since it moved nothing.
+                // A motion it superseded keeps its own stop flush.
+                let (distance, dz) = Goto::measure(&goal, pos);
+                if distance <= goal.tolerance {
+                    let (result, extra) = goto.evaluate(distance, dz).expect("within tolerance ends it");
+                    self.finish_goto(goto, result, extra, now, false);
+                    if superseding.is_some() {
+                        self.ending_motion = superseding;
+                    }
+                } else {
+                    self.goto = Some(goto);
+                }
+            }
+            Operation::Face { heading, entity_id } => {
+                if self.active_motion().is_some() {
+                    self.outcome(&id, Status::Refused, Some("moving"), None);
+                    return;
+                }
+                let Some(pos) = self.body.as_ref().map(|body| body.pos) else {
+                    self.outcome(&id, Status::Refused, Some("not_ready"), None);
+                    return;
+                };
+                // An entity is faced once, from where the body is now to where it is now.
+                let heading = match (heading, entity_id) {
+                    (Some(heading), _) => heading,
+                    (None, Some(entity)) => match gs.world.entities.get(&(entity as u32)) {
+                        Some(e) => eqoxide_core::coord::eq_heading(e.x - pos[0], e.y - pos[1]),
+                        None => {
+                            self.outcome(&id, Status::Refused, Some("entity_not_received"), None);
+                            return;
+                        }
+                    },
+                    (None, None) => unreachable!("validated at admission"),
+                };
+                if claim.try_claim(self.epoch, now).is_err() {
+                    self.control.poll_claims(now);
+                    return;
+                }
+                self.end_face(json!({"result":"superseded","by":id}));
+                self.heading = heading;
+                {
+                    let mut view = self.controller_slots.controller_view.lock().unwrap();
+                    view.heading = heading;
+                    view.heading_request = Some(ipc::HeadingRequest { command: id.as_str().into(), heading });
+                }
+                self.face = Some(FaceWait {
+                    id: id.as_str().into(),
+                    heading,
+                    deadline: now + FACE_CORRECTION_WAIT,
+                    taken: false,
+                });
+                claim.finish();
+                let _ = self.control.publish_outcome_owing(&id, Status::AppliedLocal,
+                    Some(json!({"kind":"controller_heading","heading":heading})));
+            }
+            Operation::Jump => {
+                let refusal = match self.body.as_ref() {
+                    _ if gs.sitting => Some("stand_before_moving"),
+                    None => Some("stand_before_moving"),
+                    Some(body) if body.in_water => Some("in_water"),
+                    Some(body) if !body.on_ground => Some("not_grounded"),
+                    Some(_) => None,
+                };
+                if let Some(reason) = refusal {
+                    self.outcome(&id, Status::Refused, Some(reason), None);
+                    return;
+                }
+                if claim.try_claim(self.epoch, now).is_err() {
+                    self.control.poll_claims(now);
+                    return;
+                }
+                self.jump = true;
+                claim.finish();
+                self.outcome(&id, Status::AppliedLocal, None, Some(json!({"kind":"controller_jump"})));
             }
             Operation::Stop => {
                 if claim.try_claim(self.epoch, now).is_err() {
@@ -586,7 +1008,13 @@ impl Host {
                     return;
                 }
                 if let Some(motion) = self.motion.take() {
+                    self.complete(&motion.id, json!({"result":"stopped","by":id}));
                     self.ending_motion = Some(motion.id);
+                }
+                if let Some(goto) = self.goto.take() {
+                    let mut extra = serde_json::Map::new();
+                    extra.insert("by".into(), json!(id));
+                    self.finish_goto(goto, "stopped", extra, now, true);
                 }
                 claim.finish();
                 self.outcome(
@@ -787,7 +1215,8 @@ impl Host {
                                 true
                             }
                             Operation::MoveFor { .. } | Operation::Stop | Operation::AttackOff
-                            | Operation::MerchantOpen { .. } | Operation::Buy { .. } => {
+                            | Operation::MerchantOpen { .. } | Operation::Buy { .. }
+                            | Operation::Goto { .. } | Operation::Face { .. } | Operation::Jump => {
                                 unreachable!("handled before generic dispatch")
                             }
                         };
@@ -893,13 +1322,16 @@ fn roster(
     nearby.truncate(256);
     (nearby, truncated)
 }
+/// `self.server_position` as state publishes it: null until OP_NewZone, since the self spawn
+/// arrives first and would pair the destination's position with the departing zone's name.
+fn server_position_json(gs: &GameState, started: Instant) -> Value {
+    json!(gs.server_self_position.filter(|_| gs.world.new_zone_applied).map(|p| json!({"position":p.pos,"heading":p.heading,
+        "source":p.source.as_str(),"at_ms":clock_ms(started,p.at)})))
+}
 /// Self fields received from the server (central-6ly1.8), beside the local prediction.
 fn server_self_fields(gs: &GameState, started: Instant) -> serde_json::Map<String, Value> {
     let value = json!({
-        // Null until OP_NewZone: the self spawn arrives first and would pair the destination's
-        // position with the departing zone's name.
-        "server_position": gs.server_self_position.filter(|_| gs.world.new_zone_applied).map(|p| json!({"position":p.pos,"heading":p.heading,
-            "source":p.source.as_str(),"at_ms":clock_ms(started,p.at)})),
+        "server_position": server_position_json(gs, started),
         "corrections": {"count":gs.server_corrections,"last":gs.last_server_correction.map(|c|
             json!({"from":c.from,"to":c.to,"at_ms":clock_ms(started,c.at)}))},
         "level": gs.player_level,
@@ -1194,7 +1626,7 @@ impl Host {
                     "heading":self.heading,"on_ground":self.body.as_ref().map(|b|b.on_ground),"in_water":self.body.as_ref().map(|b|b.in_water),
                     "hp":{"value":gs.cur_hp,"max":gs.max_hp,"known":gs.max_hp>0,"confirmed":gs.hp_confirmed},"sitting":gs.sitting,
                     "last_position_send":position_send_json(last_send,started,state_now),
-                    "target_id":gs.target_id,"attack_on":gs.auto_attack,"motion_active":self.motion.is_some(),"hold":gs.player_hold.map(|hold|json!({"reason":hold.reason.as_str(),"seconds":hold.secs}))},
+                    "target_id":gs.target_id,"attack_on":gs.auto_attack,"motion_active":self.active_motion().is_some(),"hold":gs.player_hold.map(|hold|json!({"reason":hold.reason.as_str(),"seconds":hold.secs}))},
                 "nearby":{"available":position.is_some(),"complete":false,"scope":"received_roster_within_radius","radius":500,"limit":256,"truncated":truncated,"entities":entities},
                 "inventory":{"known":gs.inventory_received,"revision":self.inventory_revision,"items":gs.inventory,"source":"received_with_local_prediction","coin":gs.coin,"coin_confirmed":gs.coin_confirmed},
                 "merchant":{"known":gs.merchant_open.is_some(),"catalog_complete":false,"revision":self.merchant_revision,"open":gs.merchant_open,"items":gs.merchant_items},
@@ -1295,6 +1727,12 @@ async fn run_bound(
         last_combat: 0,
         last_death_count: 0,
         published_position: None,
+        goto: None,
+        rest_waits: Vec::new(),
+        face: None,
+        jump: false,
+        dead_seen: false,
+        server_position: Value::Null,
     };
     let (cancel_network, cancelled) = tokio::sync::oneshot::channel::<()>();
     let network_lifecycle = lifecycle.clone();
@@ -1745,6 +2183,12 @@ mod tests {
         last_combat: 0,
         last_death_count: 0,
         published_position: None,
+        goto: None,
+        rest_waits: Vec::new(),
+        face: None,
+        jump: false,
+        dead_seen: false,
+        server_position: Value::Null,
         }
     }
     pub(super) fn floor() -> Collision {
@@ -2107,6 +2551,12 @@ mod transaction_admission_tests {
         last_combat: 0,
         last_death_count: 0,
         published_position: None,
+        goto: None,
+        rest_waits: Vec::new(),
+        face: None,
+        jump: false,
+        dead_seen: false,
+        server_position: Value::Null,
         };
         let mut gs = GameState::new();
         gs.inventory_received = true;
@@ -2394,6 +2844,10 @@ mod execution_claim_tests {
 #[cfg(test)]
 #[path = "runtime_packet_tests.rs"]
 mod packet_tests;
+
+#[cfg(test)]
+#[path = "runtime_goto_tests.rs"]
+mod goto_tests;
 
 #[cfg(test)]
 #[path = "runtime_census_tests.rs"]

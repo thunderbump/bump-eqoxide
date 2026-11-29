@@ -64,6 +64,8 @@ struct Census {
     /// The run loop's terminal network outcome, passed to every frame once set.
     terminal: Option<String>,
     shutdown: bool,
+    /// The zone geometry every load returns: the flat floor, unless a session needs more.
+    map: fn() -> eqoxide_zone_geometry::collision::Collision,
     _peer: UdpSocket,
 }
 
@@ -99,6 +101,7 @@ impl Census {
             resume,
             terminal: None,
             shutdown: false,
+            map: floor,
             _peer: peer,
         }
     }
@@ -131,6 +134,7 @@ impl Census {
         self.host.drain_completions();
         let link = || Link { tick_age: 0, inbound_age: 0, link_age: 0, dropped: false };
         let shutdown = self.shutdown;
+        let map = self.map;
         let shutdown_reads = std::cell::Cell::new(0);
         let observe_shutdown = || {
             shutdown_reads.set(shutdown_reads.get() + 1);
@@ -141,7 +145,7 @@ impl Census {
             .frame(
                 &snapshot, &mut self.frame, &self.terminal, &observe_shutdown, &link, now, TICK.as_secs_f32(),
                 self.started, &self.collision,
-                &mut |_| Ok((Arc::new(floor()), json!({"status":"loaded"}))),
+                &mut |_| Ok((Arc::new(map()), json!({"status":"loaded"}))),
             )
             .unwrap();
         assert_eq!(shutdown_reads.get(), 1);
@@ -251,6 +255,8 @@ impl Census {
                             (Reason::Rest, Some(id)) => format!("OP_CLIENT_UPDATE rest ({id})"),
                             (Reason::Rest, None) => UNATTRIBUTED_REST.into(),
                             (Reason::Correction, _) => "OP_CLIENT_UPDATE correction".into(),
+                            (Reason::Heading, Some(id)) => format!("OP_CLIENT_UPDATE heading ({id})"),
+                            (Reason::Heading, None) => "OP_CLIENT_UPDATE heading".into(),
                         }
                     }
                     "OP_AUTO_ATTACK" => {
@@ -520,4 +526,118 @@ async fn an_off_sent_before_a_zone_and_session_end_stays_sent() {
     s.tick().await;
     let receipt = s.host.control.command("off").unwrap();
     assert_eq!(receipt.status, Status::AppliedLocal, "{receipt:?}");
+}
+
+/// The floor, with a wall across it at east −50 (central-6ly1.4's blocked goto). The floor ends at
+/// the wall, so the controller finds nothing to hop onto.
+fn walled_floor() -> eqoxide_zone_geometry::collision::Collision {
+    use eqoxide_zone_geometry::collision::{Collision, ServerTriangle};
+    let quad = |a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]| [ServerTriangle([a, b, c]), ServerTriangle([a, c, d])];
+    let mut triangles = Vec::new();
+    triangles.extend(quad([-50.0, -100.0, 0.0], [100.0, -100.0, 0.0], [100.0, 100.0, 0.0], [-50.0, 100.0, 0.0]));
+    triangles.extend(quad([-50.0, -100.0, 0.0], [-50.0, 100.0, 0.0], [-50.0, 100.0, 30.0], [-50.0, -100.0, 30.0]));
+    Collision::from_server_triangles(triangles, 32.0).unwrap()
+}
+
+impl Census {
+    /// Tick until `id` has a completion, at most `limit` ticks, then two more so the phase holds
+    /// everything the end sent.
+    async fn until_completed(&mut self, id: &str, limit: usize) -> Value {
+        for _ in 0..limit {
+            if let Some(done) = self.host.control.command(id).and_then(|r| r.completion) {
+                println!("completion {id}: {done}");
+                self.ticks(2).await;
+                return done;
+            }
+            self.tick().await;
+        }
+        panic!("{id} did not complete in {limit} ticks: {:?}", self.host.control.command(id));
+    }
+
+    /// The trace row a completion's `rest_update` or `update` names: it must be the owned
+    /// `OP_CLIENT_UPDATE` with that wire sequence and the given reason.
+    fn assert_names_row(&self, id: &str, update: &Value, reason: &str) {
+        let n = update["n"].as_u64().unwrap_or_else(|| panic!("{id}: no n in {update}"));
+        let rows = self.trace.page(n - 1, 1, None, None).packets;
+        let row = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(row["n"], n, "{row}");
+        assert_eq!(row["opcode_name"], "OP_CLIENT_UPDATE", "{row}");
+        assert_eq!(row["command_id"], id, "{row}");
+        assert_eq!(row["fields"]["reason"], reason, "{row}");
+        assert_eq!(row["fields"]["sequence"], update["seq"], "the seq is that row's wire sequence: {row}");
+    }
+}
+
+#[tokio::test]
+async fn census_goto_face_jump_when_drains_resume_at_new_zone() {
+    goto_face_jump_session(Resume::AtNewZone).await;
+}
+
+#[tokio::test]
+async fn census_goto_face_jump_when_drains_resume_after_geometry() {
+    goto_face_jump_session(Resume::AfterGeometry).await;
+}
+
+/// central-6ly1.4's wire, phase by phase. A goto sends moving updates on the way and exactly one
+/// rest at its end, owned by it and named by its completion; already within tolerance it sends
+/// nothing; a face sends one heading update; a jump sends moving updates and two rests (apex and
+/// landing).
+async fn goto_face_jump_session(resume: Resume) {
+    println!("census ordering: {resume:?}");
+    let mut s = Census::new(resume).await;
+    s.map = walled_floor;
+    s.enter_zone("qeynos2").await;
+    s.ticks(5).await;
+    assert_eq!(exact(&s.phase("goto zone entry")), expect(&[]));
+
+    s.put("goto-arrived", json!({"kind":"goto","x":10.0,"y":0.0,"timeout_ms":5000})).await;
+    let done = s.until_completed("goto-arrived", 100).await;
+    assert_eq!(done["result"], "arrived", "{done}");
+    s.assert_names_row("goto-arrived", &done["rest_update"], "rest");
+    let arrived = s.phase("goto arrived");
+    assert!(count(&arrived, MOVING) >= 1, "{arrived:?}");
+    assert_eq!(exact(&arrived), expect(&[("OP_CLIENT_UPDATE rest (goto-arrived)", 1)]));
+
+    s.put("goto-blocked", json!({"kind":"goto","x":-80.0,"y":0.0,"timeout_ms":20000})).await;
+    let done = s.until_completed("goto-blocked", 400).await;
+    assert_eq!(done["result"], "blocked", "{done}");
+    s.assert_names_row("goto-blocked", &done["rest_update"], "rest");
+    assert_eq!(exact(&s.phase("goto blocked")), expect(&[("OP_CLIENT_UPDATE rest (goto-blocked)", 1)]));
+
+    s.put("goto-timeout", json!({"kind":"goto","x":80.0,"y":0.0,"timeout_ms":300})).await;
+    let done = s.until_completed("goto-timeout", 100).await;
+    assert_eq!(done["result"], "timeout", "{done}");
+    s.assert_names_row("goto-timeout", &done["rest_update"], "rest");
+    assert_eq!(exact(&s.phase("goto timeout")), expect(&[("OP_CLIENT_UPDATE rest (goto-timeout)", 1)]));
+
+    let here = s.host.body.as_ref().unwrap().pos;
+    s.put("goto-z", json!({"kind":"goto","x":here[0] + 6.0,"y":here[1],"z":40.0,"timeout_ms":5000})).await;
+    let done = s.until_completed("goto-z", 100).await;
+    assert_eq!(done["result"], "arrived_z_mismatch", "{done}");
+    s.assert_names_row("goto-z", &done["rest_update"], "rest");
+    assert_eq!(exact(&s.phase("goto arrived_z_mismatch")), expect(&[("OP_CLIENT_UPDATE rest (goto-z)", 1)]));
+
+    s.ticks(10).await;
+    let here = s.host.body.as_ref().unwrap().pos;
+    s.put("goto-here", json!({"kind":"goto","x":here[0] + 0.5,"y":here[1],"timeout_ms":5000})).await;
+    let done = s.until_completed("goto-here", 5).await;
+    assert_eq!((&done["result"], &done["rest_update"], done["elapsed_ms"].as_u64()),
+        (&json!("arrived"), &Value::Null, Some(0)), "{done}");
+    s.ticks(10).await;
+    assert_eq!(exact(&s.phase("goto already within tolerance")), expect(&[]),
+        "nothing moved, so no rest update is sent");
+
+    s.put("face", json!({"kind":"face","heading":90.0})).await;
+    let done = s.until_completed("face", 10).await;
+    assert_eq!(done["result"], "heading_sent", "{done}");
+    s.assert_names_row("face", &done["update"], "heading");
+    assert_eq!(exact(&s.phase("face")), expect(&[("OP_CLIENT_UPDATE heading (face)", 1)]));
+
+    s.put("jump", json!({"kind":"jump"})).await;
+    s.ticks(60).await;
+    assert_eq!(s.host.control.command("jump").unwrap().status, Status::AppliedLocal);
+    // The existing stop flush decides rest per physics step, so the step at the jump's apex,
+    // which barely moves, reads as a stop: one rest there and one on landing. Neither is owned:
+    // a jump is not a motion command.
+    assert_eq!(exact(&s.phase("jump")), expect(&[(UNATTRIBUTED_REST, 2)]));
 }

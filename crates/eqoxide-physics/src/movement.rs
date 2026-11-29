@@ -569,6 +569,15 @@ impl CharacterController {
         self.landed_fall_height.take()
     }
 
+    /// The feet Z where the current airborne stretch began, read without consuming anything: the
+    /// same tracking `take_landed_fall_height` measures a landing from. `None` while grounded, and
+    /// after anything that ends the stretch without a fall (water, a teleport or correction, a
+    /// climb, a recovery). A headless `goto` reads it to report whether the body fell
+    /// (central-6ly1.4).
+    pub fn airborne_start_z(&self) -> Option<f32> {
+        self.airborne_start_z
+    }
+
     /// Take-and-clear the one-shot `#845` relocation marker (destination + 3-D distance the body was
     /// moved by the last-resort placement). The net thread reads this each tick and turns it into
     /// the HTTP-observable `player.client_relocations` / `player.last_relocation` (#925). Edge-

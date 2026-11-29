@@ -109,6 +109,14 @@ impl PositionCommands {
     }
 }
 
+/// A heading-only position update requested by a headless `face` command (central-6ly1.4).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeadingRequest {
+    pub command: Arc<str>,
+    /// EQ-CCW degrees, the convention of [`ControllerView::heading`].
+    pub heading: f32,
+}
+
 /// A snapshot of the controller the render thread republishes for the net thread to stream to the
 /// server (design §2 "Threading"). `heading` is EQ-CCW degrees.
 ///
@@ -148,6 +156,12 @@ pub struct ControllerView {
     /// does not change the published snapshot, which the graphical render loop treats as
     /// activity.
     pub last_position_send: Option<eqoxide_core::game_state::PositionSend>,
+    /// A headless `face` command's heading-only update, waiting for the net streamer (central-6ly1.4).
+    /// The host writes it; the streamer takes it under this lock, outside the 280 ms rest
+    /// spacing, once no correction is waiting for adoption, and sends one zero-delta update with
+    /// this heading, owned by `command`. The host withdraws it, under the same lock, when it gives
+    /// up waiting, so the update is either sent or withdrawn, never both.
+    pub heading_request: Option<HeadingRequest>,
     /// Server corrections the net streamer has handed to `ControllerSlots::pos_correction`,
     /// counted under this view's lock before the slot is written (net thread only).
     pub correction_issued: u64,
@@ -2490,6 +2504,8 @@ impl ControllerSlots {
         view.correction_adopted = view.correction_issued;
         view.active_motion_command = None;
         view.position_commands = PositionCommands::None;
+        // A departed zone's heading request owes the new zone nothing.
+        view.heading_request = None;
         if view.zone_epoch.is_some() { view.initialized = false; }
         view.invalidate_disclosures();
         // #925: the relocation really happened, so it still counts — but its destination named a

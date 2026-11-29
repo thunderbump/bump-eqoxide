@@ -3693,7 +3693,27 @@ impl ActionLoop {
         let rest_owed = self.last_sent_moving
             || self.stepped_since_send
             || (rest_drift && since >= POS_SEND_MOVING_MS);
-        if at_rest && rest_owed {
+        // central-6ly1.4: a `face` command's heading-only update. It bypasses the rest spacing, but
+        // not a motion's own stop flush: while the last update said moving, or the body moved
+        // since, the rest goes first, so the heading never stands in for another command's stop.
+        // Any other rest owed (a drift, or the heading change itself) is the same zero-delta update
+        // at the same position, so the heading update replaces it. It is taken under the view lock
+        // only while no correction waits for adoption, so the host, which withdraws it under the
+        // same lock, sees it either still queued or taken for this send.
+        let heading = if unadopted || self.last_sent_moving || self.stepped_since_send {
+            None
+        } else {
+            self.controller.controller_view.lock().unwrap().heading_request.take()
+        };
+        if let Some(request) = heading {
+            // The current position, zero delta, animation 0: only the heading changes.
+            use eqoxide_core::game_state::PositionSendReason::Heading;
+            let mut commands = eqoxide_ipc::PositionCommands::None;
+            commands.include(Some(&request.command));
+            self.send_position_update(stream, gs, pos, pos, request.heading, Heading, commands);
+            self.last_pos_send = Instant::now();
+            self.last_sent_pos = pos;
+        } else if at_rest && rest_owed {
             // `from == to`: zero delta and animation 0, the native "standing here" update.
             use eqoxide_core::game_state::PositionSendReason::Rest;
             let mut commands = std::mem::take(&mut self.position_commands);
@@ -5023,6 +5043,100 @@ mod tests {
         nav.stream_position(&mut stream, &mut gs);
         assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Rest);
         assert_eq!(trace.page(0, 10, Some("OP_CLIENT_UPDATE"), Some("move")).packets.len(), 2);
+    }
+
+    /// A `face` heading request queued on the view (central-6ly1.4).
+    fn request_heading(nav: &ActionLoop, command: &str, heading: f32) {
+        let mut view = nav.controller.controller_view.lock().unwrap();
+        view.heading = heading;
+        view.heading_request = Some(eqoxide_ipc::HeadingRequest { command: command.into(), heading });
+    }
+
+    /// central-6ly1.4: a heading request goes out on the next tick, inside the 280 ms spacing and
+    /// with no physics step, as one zero-delta, animation-0 update at the current position, owned
+    /// by the face command, and is taken off the view.
+    ///
+    /// MUTATION CHECK: delete the heading branch → RED.
+    #[tokio::test]
+    async fn a_heading_request_is_sent_at_once_and_owned() {
+        use crate::{packet_telemetry::SessionTrace, transport::with_packet_trace};
+        use eqoxide_core::game_state::PositionSendReason;
+        let trace = SessionTrace::new(Instant::now());
+        let (mut stream, peer, mut nav, mut gs) =
+            with_packet_trace(trace.clone(), rest_fixture([3.0, 4.0, 0.0])).await;
+        nav.last_pos_send = Instant::now(); // the rest spacing would hold anything else back
+        request_heading(&nav, "face", 90.0);
+        nav.stream_position(&mut stream, &mut gs);
+        let sent = last_send(&nav).expect("sent at once");
+        assert_eq!((sent.reason, sent.heading, sent.delta, sent.animation, sent.pos),
+            (PositionSendReason::Heading, 90.0, [0.0; 3], 0, [3.0, 4.0, 0.0]));
+        assert!(nav.controller.controller_view.lock().unwrap().heading_request.is_none(), "taken");
+        let rows = trace.page(0, 10, Some("OP_CLIENT_UPDATE"), Some("face")).packets;
+        assert_eq!(rows.len(), 1, "owned by the face");
+        assert_eq!(drain_client_updates(&peer).await.len(), 1);
+        // Nothing more is owed: the heading change was the update.
+        publish_step(&nav, [3.0, 4.0, 0.0]);
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().seq, sent.seq, "no rest follows it");
+    }
+
+    /// central-6ly1.4: while a server correction waits for adoption, the heading request waits.
+    ///
+    /// MUTATION CHECK: drop `unadopted` from the heading guard → RED.
+    #[tokio::test]
+    async fn a_heading_request_waits_for_an_unadopted_correction() {
+        let (mut stream, peer, mut nav, mut gs) = rest_fixture([0.0; 3]).await;
+        {
+            let mut view = nav.controller.controller_view.lock().unwrap();
+            view.correction_issued = 1;
+        }
+        request_heading(&nav, "face", 90.0);
+        nav.stream_position(&mut stream, &mut gs);
+        assert!(drain_client_updates(&peer).await.is_empty(), "held while the correction is unadopted");
+        assert!(nav.controller.controller_view.lock().unwrap().heading_request.is_some(), "still queued");
+        nav.controller.controller_view.lock().unwrap().correction_adopted = 1;
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, eqoxide_core::game_state::PositionSendReason::Heading);
+    }
+
+    /// central-6ly1.4: a motion's stop flush goes before a heading request, so the heading never
+    /// stands in for another command's rest.
+    ///
+    /// MUTATION CHECK: drop `last_sent_moving || stepped_since_send` from the heading guard → RED.
+    #[tokio::test]
+    async fn a_heading_request_waits_behind_a_motion_stop_flush() {
+        use crate::{packet_telemetry::SessionTrace, transport::with_packet_trace};
+        use eqoxide_core::game_state::PositionSendReason;
+        let trace = SessionTrace::new(Instant::now());
+        let (mut stream, _peer, mut nav, mut gs) =
+            with_packet_trace(trace.clone(), rest_fixture([0.0; 3])).await;
+        nav.last_pos_send = Instant::now() - Duration::from_millis(300);
+        nav.controller.controller_view.lock().unwrap().active_motion_command = Some("move".into());
+        publish_step(&nav, [9.0, 0.0, 0.0]);
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Moving);
+        nav.controller.controller_view.lock().unwrap().active_motion_command = None;
+        request_heading(&nav, "face", 90.0);
+        nav.stream_position(&mut stream, &mut gs); // between steps: the rest is still owed
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Moving, "the heading waits");
+        publish_step(&nav, [9.0, 0.0, 0.0]);
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Rest, "the stop flush first");
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Heading, "then the heading");
+        assert_eq!(trace.page(0, 10, Some("OP_CLIENT_UPDATE"), Some("move")).packets.len(), 2);
+    }
+
+    /// central-6ly1.4: zone entry drops a departed zone's heading request.
+    ///
+    /// MUTATION CHECK: drop the clear from `begin_zone_in` → RED.
+    #[test]
+    fn zone_entry_drops_a_heading_request() {
+        let nav = new_loop();
+        request_heading(&nav, "face", 90.0);
+        let mut gs = GameState::new();
+        nav.controller.begin_zone_in(&mut gs);
+        assert!(nav.controller.controller_view.lock().unwrap().heading_request.is_none());
     }
 
     /// One CPU physics step published at `pos`.

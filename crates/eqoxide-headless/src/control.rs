@@ -79,6 +79,68 @@ pub enum Operation {
         quantity: u32,
     },
     Camp,
+    /// Walk a straight line to a goal (central-6ly1.4). `z`, `tolerance` and `z_tolerance` are
+    /// optional; the defaults are applied by [`GotoGoal::from_operation`].
+    Goto {
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        z: Option<f32>,
+        #[serde(default)]
+        tolerance: Option<f32>,
+        #[serde(default)]
+        z_tolerance: Option<f32>,
+        timeout_ms: u64,
+    },
+    /// Turn in place, to a heading or once toward an entity (central-6ly1.4).
+    Face {
+        #[serde(default)]
+        heading: Option<f32>,
+        #[serde(default)]
+        entity_id: Option<u16>,
+    },
+    /// One controller jump (central-6ly1.4).
+    Jump,
+}
+
+/// The fields a `goto` or `face` operation may carry. Any other field is refused with
+/// `invalid_operation` rather than 422, so the receipt names it (central-6ly1.4).
+fn known_operation_fields(kind: &str) -> Option<&'static [&'static str]> {
+    match kind {
+        "goto" => Some(&["kind", "x", "y", "z", "tolerance", "z_tolerance", "timeout_ms"]),
+        "face" => Some(&["kind", "heading", "entity_id"]),
+        _ => None,
+    }
+}
+
+/// A validated `goto` with its defaults applied (central-6ly1.4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GotoGoal {
+    pub x: f32,
+    pub y: f32,
+    pub z: Option<f32>,
+    pub tolerance: f32,
+    pub z_tolerance: f32,
+    pub timeout_ms: u64,
+}
+
+impl GotoGoal {
+    pub const DEFAULT_TOLERANCE: f32 = 2.0;
+    pub const DEFAULT_Z_TOLERANCE: f32 = 8.0;
+
+    pub fn from_operation(operation: &Operation) -> Option<Self> {
+        match *operation {
+            Operation::Goto { x, y, z, tolerance, z_tolerance, timeout_ms } => Some(Self {
+                x,
+                y,
+                z,
+                tolerance: tolerance.unwrap_or(Self::DEFAULT_TOLERANCE),
+                z_tolerance: z_tolerance.unwrap_or(Self::DEFAULT_Z_TOLERANCE),
+                timeout_ms,
+            }),
+            _ => None,
+        }
+    }
 }
 
 impl Operation {
@@ -137,6 +199,27 @@ impl Operation {
                     );
                 }
             }
+            Self::Goto { x, y, z, tolerance, z_tolerance, timeout_ms } => {
+                if !x.is_finite() || !y.is_finite() || z.is_some_and(|z| !z.is_finite()) {
+                    return Err("goto requires finite x, y and z");
+                }
+                if tolerance.is_some_and(|t| !(1.0..=50.0).contains(&t)) {
+                    return Err("goto tolerance must be in [1,50]");
+                }
+                if z_tolerance.is_some_and(|t| !(1.0..=50.0).contains(&t)) {
+                    return Err("goto z_tolerance must be in [1,50]");
+                }
+                if !(1..=120_000).contains(timeout_ms) {
+                    return Err("goto timeout_ms must be in [1,120000]");
+                }
+            }
+            Self::Face { heading, entity_id } => match (heading, entity_id) {
+                (Some(heading), None) if heading.is_finite() && (0.0..360.0).contains(heading) => {}
+                (Some(_), None) => return Err("face heading must be in [0,360)"),
+                (None, Some(id)) if *id != 0 => {}
+                (None, Some(_)) => return Err("entity_id must be nonzero"),
+                _ => return Err("face takes exactly one of heading or entity_id"),
+            },
             Self::Attack { lease_ms } if !(1..=5000).contains(lease_ms) => {
                 return Err("attack lease_ms must be in [1,5000]")
             }
@@ -209,6 +292,13 @@ pub struct CommandReceipt {
     /// `false` on a refusal at admission: it took no live slot. Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admitted: Option<bool>,
+    /// Present only on a receipt that owes a completion (design A2.6): `true` from its terminal
+    /// status until `completion` is written, then `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_pending: Option<bool>,
+    /// `{"result","at_ms",...}`, written once after the terminal status and never changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion: Option<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -247,6 +337,16 @@ struct Entry {
     event_cursor: String,
 }
 
+/// One owned position update in the packet trace (central-6ly1.4).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OwnedPositionUpdate {
+    pub n: u64,
+    pub seq: u64,
+    pub reason: Option<String>,
+    /// East and north, as sent.
+    pub position: [f32; 2],
+}
+
 /// Evidence on every refused `attack_off`: no `OP_AutoAttack 0` was sent for it.
 pub fn attack_off_not_sent() -> Value {
     json!({"kind":"attack_off_not_sent","packets":[]})
@@ -274,8 +374,11 @@ struct Journal {
     revision: u64,
     state: Value,
     entries: HashMap<String, Entry>,
-    /// Non-terminal entries. Bounded by `LIVE_LIMIT` for ordinary work.
+    /// Non-terminal entries. Bounded by `LIVE_LIMIT` for ordinary work, together with `owing`.
     live: HashSet<String>,
+    /// Terminal entries that still owe a completion (design A2.6). They count toward
+    /// `LIVE_LIMIT` and are never evicted; they join `retained` once the completion is written.
+    owing: HashSet<String>,
     inventory_uncertainty: Option<InventoryUncertainty>,
     // Loot can still take items after its opening receipt is terminal.
     terminal_loot: Option<Arc<ClaimSlot>>,
@@ -292,7 +395,8 @@ struct Journal {
     events: VecDeque<(u64, PlayerEvent)>,
 }
 
-/// At most this many ordinary commands may be non-terminal at once (design A3).
+/// At most this many receipts may be non-terminal or owe a completion when an ordinary command is
+/// admitted (design A3, A2.6).
 const LIVE_LIMIT: usize = 64;
 
 struct Shared {
@@ -374,6 +478,7 @@ impl Control {
                     state: json!({"phase":"starting","transactions_blocked_until_relog":false,"transactions_blocked_by":null}),
                     entries: HashMap::new(),
                     live: HashSet::new(),
+                    owing: HashSet::new(),
                     inventory_uncertainty: None,
                     terminal_loot: None,
                     retained: VecDeque::new(),
@@ -619,15 +724,60 @@ impl Control {
         detail: Option<String>,
         evidence: Option<Value>,
     ) -> Result<CommandReceipt, String> {
-        self.publish_outcome_inner(id, status, reason, detail, evidence, false)
+        self.publish_outcome_inner(id, status, reason, detail, evidence, false, false)
     }
 
     pub(crate) fn publish_parcel_buy_ambiguous(&self, id: &str) -> Result<CommandReceipt, String> {
         self.publish_outcome_inner(
-            id, CommandStatus::Unknown, Some("attribution_ambiguous".into()), None, None, true,
+            id, CommandStatus::Unknown, Some("attribution_ambiguous".into()), None, None, true, false,
         )
     }
 
+    /// A terminal outcome that owes a completion (design A2.6): the receipt shows
+    /// `completion_pending: true`, stays out of eviction and counts toward the live limit until
+    /// [`Self::complete`] writes it.
+    pub fn publish_outcome_owing(
+        &self,
+        id: &str,
+        status: CommandStatus,
+        evidence: Option<Value>,
+    ) -> Result<CommandReceipt, String> {
+        if !status.terminal() || matches!(status, CommandStatus::Refused) {
+            return Err("only a terminal, non-refused outcome can owe a completion".into());
+        }
+        self.publish_outcome_inner(id, status, None, None, evidence, false, true)
+    }
+
+    /// Write a receipt's completion once (design A2.6). `completion` is an object with `result`;
+    /// `at_ms` is added here on the host clock. The receipt then shows `completion_pending:
+    /// false`, joins the eviction queue, and a `command_completed` event carries the completion.
+    pub fn complete(&self, id: &str, completion: Value) -> Result<Value, String> {
+        let Value::Object(mut fields) = completion else {
+            return Err("completion must be an object".into());
+        };
+        if !fields.get("result").and_then(Value::as_str).is_some_and(|r| !r.is_empty()) {
+            return Err("completion requires a result".into());
+        }
+        let _mutation = self.mutation();
+        let mut journal = self.journal();
+        let now_ms = self.now_ms();
+        let entry = journal.entries.get_mut(id).ok_or("unknown command id")?;
+        if entry.receipt.completion_pending != Some(true) || entry.receipt.completion.is_some() {
+            return Err("no completion is owed".into());
+        }
+        fields.insert("at_ms".into(), json!(now_ms));
+        let completion = Value::Object(fields);
+        entry.receipt.completion = Some(completion.clone());
+        entry.receipt.completion_pending = Some(false);
+        if journal.owing.remove(id) {
+            journal.retained.push_back(id.to_owned());
+            self.evict_locked(&mut journal);
+        }
+        self.event_locked(&mut journal, json!({"kind":"command_completed","command_id":id,"completion":completion}));
+        Ok(completion)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn publish_outcome_inner(
         &self,
         id: &str,
@@ -636,6 +786,7 @@ impl Control {
         detail: Option<String>,
         evidence: Option<Value>,
         parcel_buy_ambiguous: bool,
+        owes_completion: bool,
     ) -> Result<CommandReceipt, String> {
         if matches!(
             status,
@@ -694,12 +845,31 @@ impl Control {
         entry.receipt.evidence = evidence;
         entry.receipt.detail = detail;
         entry.receipt.updated_at_ms = now_ms;
+        if owes_completion {
+            entry.receipt.completion_pending = Some(true);
+        }
         let next = entry.receipt.clone();
         if next.terminal {
             self.retire_locked(&mut journal, id, parcel_buy_ambiguous);
         }
         self.event_locked(&mut journal, json!({"kind":"command","command":next}));
         Ok(next)
+    }
+
+    /// Outbound `OP_ClientUpdate` rows of the packet trace owned by `id`, oldest first, as the
+    /// trace records them: `n`, the wire `sequence`, the sender's `reason` and the 2-D position.
+    pub(crate) fn owned_position_updates(&self, id: &str) -> Vec<OwnedPositionUpdate> {
+        let page = self.packet_trace.page(0, 2000, Some("OP_CLIENT_UPDATE"), Some(id));
+        page.packets.into_iter().filter_map(|packet| {
+            let row = serde_json::to_value(&packet).ok()?;
+            let fields = &row["fields"];
+            Some(OwnedPositionUpdate {
+                n: row["n"].as_u64()?,
+                seq: fields["sequence"].as_u64()?,
+                reason: fields["reason"].as_str().map(str::to_owned),
+                position: [fields["position"][0].as_f64()? as f32, fields["position"][1].as_f64()? as f32],
+            })
+        }).collect()
     }
 
     pub fn publish_event(&self, event: Value) -> String {
@@ -766,7 +936,12 @@ impl Control {
     /// A receipt just became terminal: it leaves the live set and joins the eviction queue.
     fn retire_locked(&self, journal: &mut Journal, id: &str, parcel_buy_ambiguous: bool) {
         if journal.live.remove(id) {
-            journal.retained.push_back(id.to_owned());
+            // A receipt that owes a completion is neither evictable nor free (design A2.6).
+            if journal.entries.get(id).is_some_and(|entry| entry.receipt.completion_pending == Some(true)) {
+                journal.owing.insert(id.to_owned());
+            } else {
+                journal.retained.push_back(id.to_owned());
+            }
             if let Some(entry) = journal.entries.get_mut(id) {
                 if let (Some(request), Some(claim)) = (entry.request.take(), entry.claim.take()) {
                     if matches!(request.operation, Operation::Loot { .. }) && claim.loot_active() {
@@ -788,6 +963,11 @@ impl Control {
                 }
             }
         }
+        self.evict_locked(journal);
+    }
+
+    /// Evict the oldest retained receipts beyond the capacity, keeping their identity.
+    fn evict_locked(&self, journal: &mut Journal) {
         while journal.retained.len() > self.shared.retain_capacity {
             let Some(old) = journal.retained.pop_front() else { break };
             if let Some(entry) = journal.entries.remove(&old) {
@@ -984,13 +1164,23 @@ impl Control {
         }
         let unit_with_extras = identity["operation"].as_object().is_some_and(|op| {
             matches!(op.get("kind").and_then(Value::as_str),
-                Some("stop" | "attack_off" | "sit" | "stand" | "merchant_close" | "camp"))
+                Some("stop" | "attack_off" | "sit" | "stand" | "merchant_close" | "camp" | "jump"))
                 && op.len() != 1
         });
         if unit_with_extras {
             return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, "invalid_command_payload".into(), None));
         }
-        let request: CommandRequest = serde_json::from_value(identity.clone()).map_err(|_| {
+        // A `goto` or `face` field outside its list is an invalid operation with a receipt, not a
+        // malformed body (central-6ly1.4). The payload digest above still covers the whole body.
+        let mut parsed = identity.clone();
+        let mut unknown_fields: Vec<String> = Vec::new();
+        if let Some(op) = parsed.get_mut("operation").and_then(Value::as_object_mut) {
+            if let Some(known) = op.get("kind").and_then(Value::as_str).and_then(known_operation_fields) {
+                unknown_fields = op.keys().filter(|key| !known.contains(&key.as_str())).cloned().collect();
+                op.retain(|key, _| known.contains(&key.as_str()));
+            }
+        }
+        let request: CommandRequest = serde_json::from_value(parsed).map_err(|_| {
             ApiError(StatusCode::UNPROCESSABLE_ENTITY, "invalid_command_payload".into(), None)
         })?;
         let safety = request.operation.is_priority();
@@ -1007,8 +1197,9 @@ impl Control {
                 return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "safety_reserve_exhausted".into(), None));
             }
         }
-        // Every live receipt counts toward the limit; only safety commands are exempt from it.
-        if !safety && journal.live.len() >= LIVE_LIMIT {
+        // Every live receipt, and every receipt still owing a completion, counts toward the limit;
+        // only safety commands are exempt from it (design A3, A2.6).
+        if !safety && journal.live.len() + journal.owing.len() >= LIVE_LIMIT {
             return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "live_command_limit".into(), None));
         }
         // From here the identity is consumed, whatever the outcome.
@@ -1024,6 +1215,9 @@ impl Control {
             Some("stale_session".to_owned())
         } else if request.zone_epoch != journal.zone_epoch {
             Some("stale_zone_epoch".to_owned())
+        } else if !unknown_fields.is_empty() {
+            detail = Some(format!("unknown operation field(s): {}", unknown_fields.join(", ")));
+            Some("invalid_operation".to_owned())
         } else if let Err(prose) = request.operation.validate() {
             detail = Some(prose.to_owned());
             Some("invalid_operation".to_owned())
@@ -1050,12 +1244,14 @@ impl Control {
             accepted_at_ms: now_ms,
             updated_at_ms: now_ms,
             admitted: (status == CommandStatus::Refused).then_some(false),
+            completion_pending: None,
+            completion: None,
         };
         if status == CommandStatus::Accepted {
             if safety {
                 journal = self.fence(journal, "superseded_by_safety_command", |op| {
                     matches!((&request.operation, op),
-                        (Operation::Stop, Operation::MoveFor { .. })
+                        (Operation::Stop, Operation::MoveFor { .. } | Operation::Goto { .. })
                         | (Operation::AttackOff, Operation::Attack { .. }))
                 });
             }

@@ -1,0 +1,755 @@
+//! central-6ly1.4 and design A2.6: `goto`, `face`, `jump`, and the completions they and `move_for`
+//! owe. Host-level: the real `Host::dispatch` and `Host::step` on synthetic geometry, with no
+//! network owner, so a goto that waits for its rest update lapses after `REST_UPDATE_WAIT`. The
+//! wire (rest and heading rows, `rest_update.seq`) is pinned by the census session in
+//! `runtime_census_tests`.
+
+use super::{execution_claim_tests::put, tests::host, *};
+use eqoxide_zone_geometry::collision::ServerTriangle;
+
+const TICK: Duration = Duration::from_millis(20);
+
+fn quad(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]) -> [ServerTriangle; 2] {
+    [ServerTriangle([a, b, c]), ServerTriangle([a, c, d])]
+}
+
+/// Floor at z = 0 over east [e0, e1] × north [-100, 100].
+fn floor_between(z: f32, e0: f32, e1: f32) -> [ServerTriangle; 2] {
+    quad([e0, -100.0, z], [e1, -100.0, z], [e1, 100.0, z], [e0, 100.0, z])
+}
+
+fn map(triangles: Vec<ServerTriangle>) -> Collision {
+    Collision::from_server_triangles(triangles, 32.0).unwrap()
+}
+
+fn flat() -> Collision {
+    map(floor_between(0.0, -100.0, 100.0).to_vec())
+}
+
+/// Floor ending at a wall across east 5. Nothing lies beyond it, so nothing is hopped onto.
+fn walled() -> Collision {
+    let mut t = floor_between(0.0, -100.0, 5.0).to_vec();
+    t.extend(quad([5.0, -100.0, 0.0], [5.0, 100.0, 0.0], [5.0, 100.0, 30.0], [5.0, -100.0, 30.0]));
+    map(t)
+}
+
+/// A ledge at east 5: the floor drops 20 units.
+fn ledge() -> Collision {
+    let mut t = floor_between(0.0, -100.0, 5.0).to_vec();
+    t.extend(floor_between(-20.0, 5.0, 100.0));
+    map(t)
+}
+
+struct Session {
+    host: Host,
+    gs: GameState,
+    col: Collision,
+    now: Instant,
+}
+
+impl Session {
+    fn new(col: Collision) -> Self {
+        let mut host = host();
+        host.control.publish_state(1, json!({})).unwrap();
+        host.control.set_ready(true);
+        host.published_position = Some([0.0; 3]);
+        let mut gs = GameState::new();
+        gs.zone_epoch = 1;
+        gs.world.zone_name = "synthetic".into();
+        let mut s = Self { host, gs, col, now: Instant::now() };
+        s.ticks(5); // settle on the floor
+        s
+    }
+
+    fn tick_dt(&mut self, dt: f32) {
+        self.now += Duration::from_secs_f32(dt);
+        self.host.step(&self.gs, Some(&self.col), true, self.now, dt);
+    }
+
+    fn ticks(&mut self, n: usize) {
+        for _ in 0..n {
+            self.tick_dt(TICK.as_secs_f32());
+        }
+    }
+
+    async fn command(&mut self, id: &str, operation: Value) -> CommandReceiptView {
+        put(&self.host.control, id, operation).await;
+        for command in self.host.control.drain_actions() {
+            self.host.dispatch(command, &self.gs, true, self.now).await;
+        }
+        self.receipt(id)
+    }
+
+    fn receipt(&self, id: &str) -> CommandReceiptView {
+        let receipt = self.host.control.command(id).unwrap_or_else(|| panic!("no receipt {id}"));
+        CommandReceiptView(serde_json::to_value(receipt).unwrap())
+    }
+
+    fn completion(&self, id: &str) -> Option<Value> {
+        self.host.control.command(id).and_then(|r| r.completion)
+    }
+
+    /// How a goto ended: its completion, or, while it waits for its rest update (which never comes
+    /// without a network owner), the completion it will write.
+    fn ended(&self, id: &str) -> Option<Value> {
+        self.completion(id).or_else(|| self.host.rest_waits.iter()
+            .find(|wait| wait.id.as_ref() == id)
+            .map(|wait| Value::Object(wait.completion.clone())))
+    }
+
+    /// Tick until `id` completes; panics after `limit` ticks.
+    fn until_completed(&mut self, id: &str, limit: usize) -> Value {
+        for _ in 0..limit {
+            if let Some(done) = self.completion(id) {
+                return done;
+            }
+            self.ticks(1);
+        }
+        panic!("{id} did not complete: {:?}", self.host.control.command(id));
+    }
+
+    fn pos(&self) -> [f32; 3] {
+        self.host.body.as_ref().unwrap().pos
+    }
+}
+
+/// A receipt as a script reads it.
+struct CommandReceiptView(Value);
+impl std::ops::Index<&str> for CommandReceiptView {
+    type Output = Value;
+    fn index(&self, key: &str) -> &Value {
+        &self.0[key]
+    }
+}
+
+fn goto(x: f32, y: f32, timeout_ms: u64) -> Value {
+    json!({"kind":"goto","x":x,"y":y,"timeout_ms":timeout_ms})
+}
+
+// ---------------------------------------------------------------------------------------------
+// goto: admission, claim and the four step rules
+// ---------------------------------------------------------------------------------------------
+
+/// MUTATION CHECK: drop any range check in `Operation::validate`'s goto arm, or the unknown-field
+/// strip in `admit` → RED.
+#[tokio::test]
+async fn goto_fields_out_of_range_or_unknown_are_invalid_operation() {
+    let mut s = Session::new(flat());
+    for (n, operation) in [
+        json!({"kind":"goto","x":1,"y":1,"timeout_ms":0}),
+        json!({"kind":"goto","x":1,"y":1,"timeout_ms":120_001}),
+        json!({"kind":"goto","x":1,"y":1,"tolerance":0.5,"timeout_ms":10}),
+        json!({"kind":"goto","x":1,"y":1,"tolerance":50.5,"timeout_ms":10}),
+        json!({"kind":"goto","x":1,"y":1,"z":1,"z_tolerance":0.9,"timeout_ms":10}),
+        json!({"kind":"goto","x":1,"y":1,"z_tolerance":51,"timeout_ms":10}),
+        json!({"kind":"goto","x":1e39,"y":1,"timeout_ms":10}),
+        json!({"kind":"goto","x":1,"y":1,"timeout_ms":10,"speed":3}),
+    ].into_iter().enumerate() {
+        let id = format!("bad-{n}");
+        let r = s.command(&id, operation.clone()).await;
+        assert_eq!((&r["status"], &r["reason"]), (&json!("refused"), &json!("invalid_operation")),
+            "{operation}: {}", r.0);
+        assert!(r.0.get("completion_pending").is_none(), "a refusal owes no completion");
+    }
+    // The edges are valid.
+    let r = s.command("edges", json!({"kind":"goto","x":0,"y":0,"z":0,"tolerance":50,"z_tolerance":50,"timeout_ms":120000})).await;
+    assert_eq!(r["status"], "applied_local", "{}", r.0);
+    let r = s.command("edges-low", json!({"kind":"goto","x":0,"y":0,"tolerance":1,"z_tolerance":1,"timeout_ms":1})).await;
+    assert_eq!(r["status"], "applied_local", "{}", r.0);
+}
+
+/// MUTATION CHECK: drop the `gs.sitting || self.body.is_none()` check in the goto dispatch → RED.
+#[tokio::test]
+async fn goto_refuses_stand_before_moving_when_sitting_or_bodiless() {
+    let mut s = Session::new(flat());
+    s.gs.sitting = true;
+    let r = s.command("sitting", goto(10.0, 0.0, 1000)).await;
+    assert_eq!((&r["status"], &r["reason"]), (&json!("refused"), &json!("stand_before_moving")));
+    s.gs.sitting = false;
+    s.host.body = None;
+    let r = s.command("bodiless", goto(10.0, 0.0, 1000)).await;
+    assert_eq!((&r["status"], &r["reason"]), (&json!("refused"), &json!("stand_before_moving")));
+    assert!(r.0.get("completion_pending").is_none());
+}
+
+/// The claim: `applied_local` with the goal evidence and `completion_pending: true`; then the
+/// goto arrives and the completion turns it false.
+///
+/// MUTATION CHECK: publish the goto with `publish_outcome` instead of `publish_outcome_owing` →
+/// RED (no `completion_pending`).
+#[tokio::test]
+async fn goto_arrives_and_completion_pending_turns_false() {
+    let mut s = Session::new(flat());
+    let r = s.command("go", goto(10.0, 0.0, 5000)).await;
+    assert_eq!(r["status"], "applied_local");
+    assert!(r["reason"].is_null());
+    assert_eq!(r["evidence"], json!({"kind":"controller_goal","goal":[10.0,0.0,null],"tolerance":2.0,
+        "z_tolerance":8.0,"timeout_ms":5000,"server_position_confirmed":false}));
+    assert_eq!(r["completion_pending"], true);
+    assert!(r.0.get("completion").is_none(), "absent until written");
+    let done = s.until_completed("go", 200);
+    assert_eq!(done["result"], "arrived", "{done}");
+    assert!(done["distance_2d"].as_f64().unwrap() <= 2.0);
+    assert_eq!(done["dz"], Value::Null);
+    assert_eq!(done["corrections"], 0);
+    assert_eq!(done["fell"], false);
+    assert_eq!(done["server_position"], Value::Null);
+    // No network owner here: the rest update never shows, so the wait lapses after 1 s.
+    assert_eq!(done["rest_update"], Value::Null);
+    assert_eq!(done["rest_update_missing"], "no_rest_within_1000_ms");
+    assert!(done["at_ms"].is_u64());
+    let r = s.receipt("go");
+    assert_eq!(r["completion_pending"], false);
+    assert_eq!(r["completion"], done);
+    assert_eq!(r["status"], "applied_local", "the terminal status never changes");
+    assert_eq!(s.host.heading, 270.0, "the heading follows the wish: east");
+}
+
+/// MUTATION CHECK: drop the overshoot scaling of `intent.speed` → RED (the body passes the goal).
+#[tokio::test]
+async fn the_last_step_is_shortened_so_the_body_stops_on_the_goal() {
+    let mut s = Session::new(flat());
+    let start = s.pos();
+    // 1.5 away with a 1.0 tolerance; one 50 ms step at 35 u/s covers 1.75.
+    s.command("short", json!({"kind":"goto","x":start[0] + 1.5,"y":start[1],"tolerance":1.0,"timeout_ms":1000})).await;
+    s.tick_dt(0.05);
+    let done = s.ended("short").expect("one step arrives");
+    assert_eq!(done["result"], "arrived");
+    assert!(done["distance_2d"].as_f64().unwrap() < 1e-3, "stopped on the goal: {done}");
+    assert_eq!(done["elapsed_ms"], 50);
+    let stopped = s.pos();
+    s.ticks(10);
+    assert!((s.pos()[0] - stopped[0]).abs() < 1e-4, "and stays there: no oscillation");
+}
+
+/// Already within tolerance at the claim: `applied_local`, then `arrived` at once, with no rest
+/// owed and no time spent.
+///
+/// MUTATION CHECK: remove the immediate evaluation at the claim → RED.
+#[tokio::test]
+async fn already_within_tolerance_completes_at_once() {
+    let mut s = Session::new(flat());
+    let here = s.pos();
+    let r = s.command("here", json!({"kind":"goto","x":here[0] + 1.0,"y":here[1],"timeout_ms":1000})).await;
+    assert_eq!(r["status"], "applied_local");
+    assert_eq!(r["completion_pending"], false, "{}", r.0);
+    let done = &r["completion"];
+    assert_eq!((&done["result"], done["elapsed_ms"].as_u64(), &done["rest_update"]),
+        (&json!("arrived"), Some(0), &Value::Null), "{done}");
+    assert!(done.get("rest_update_missing").is_none(), "none was owed");
+    assert!(s.host.goto.is_none() && s.host.ending_motion.is_none(), "nothing to flush");
+}
+
+/// MUTATION CHECK: swap the `arrived` / `arrived_z_mismatch` results, or drop the z test → RED.
+#[tokio::test]
+async fn arrival_in_2d_with_z_out_of_tolerance_ends_at_once() {
+    let mut s = Session::new(flat());
+    s.command("z", json!({"kind":"goto","x":6.0,"y":0.0,"z":30.0,"timeout_ms":5000})).await;
+    let done = s.until_completed("z", 100);
+    assert_eq!(done["result"], "arrived_z_mismatch", "{done}");
+    assert!(done["elapsed_ms"].as_u64().unwrap() < 1000, "not held for the blocked window: {done}");
+    assert!((done["dz"].as_f64().unwrap() + 30.0).abs() < 0.1, "dz is body z minus goal z: {done}");
+    s.command("z-ok", json!({"kind":"goto","x":12.0,"y":0.0,"z":5.0,"timeout_ms":5000})).await;
+    assert_eq!(s.until_completed("z-ok", 100)["result"], "arrived", "within z_tolerance 8");
+}
+
+/// Blocked against a wall: first evaluated at 1000 ms of physics time, ending when the 2-D
+/// distance fell by less than 0.5 over the window.
+///
+/// MUTATION CHECKS: delete the blocked rule → RED (timeout instead); evaluate it before 1000 ms →
+/// RED at the elapsed time; raise or drop the 0.5 threshold → RED on the progress or result.
+#[tokio::test]
+async fn a_wall_ends_the_goto_blocked_after_one_second_without_progress() {
+    let mut s = Session::new(walled());
+    // From the wall face: no progress at all.
+    s.host.body.as_mut().unwrap().teleport([3.9, 0.0, 0.0]);
+    s.ticks(10);
+    s.command("wall", goto(20.0, 0.0, 10_000)).await;
+    s.ticks(49);
+    assert!(s.ended("wall").is_none(), "not evaluated before 1000 ms: {:?}", s.ended("wall"));
+    s.ticks(1);
+    let done = s.ended("wall").expect("evaluated at 1000 ms");
+    assert_eq!(done["result"], "blocked", "{done}");
+    assert_eq!(done["elapsed_ms"], 1000, "first evaluated at 1000 ms: {done}");
+    assert!(done["progress"].as_f64().unwrap() < 0.5, "{done}");
+    assert!(s.pos()[0] < 5.0, "it slid along nothing and stayed at the wall");
+}
+
+/// Progress is measured against 0.5 units over the window: 0.6 per second runs on, 0.4 is
+/// blocked. The body is held back by setting its position after each step.
+///
+/// MUTATION CHECK: change the 0.5 threshold → RED at one of the two rates.
+#[tokio::test]
+async fn the_blocked_threshold_is_half_a_unit_per_second() {
+    for (rate, blocked) in [(0.6f32, false), (0.4, true)] {
+        let mut s = Session::new(flat());
+        let start = s.pos();
+        s.command("slow", goto(start[0] + 40.0, start[1], 3000)).await;
+        for i in 0..90 {
+            s.ticks(1);
+            if s.ended("slow").is_some() {
+                break;
+            }
+            s.host.body.as_mut().unwrap().pos[0] = start[0] + rate * (i as f32 + 1.0) * 0.02;
+        }
+        assert_eq!(s.ended("slow").map(|done| done["result"].clone()), blocked.then(|| json!("blocked")),
+            "{rate} u/s");
+    }
+}
+
+/// MUTATION CHECK: delete the timeout rule → RED.
+#[tokio::test]
+async fn timeout_ends_the_goto_at_its_physics_time() {
+    let mut s = Session::new(flat());
+    s.command("far", goto(90.0, 0.0, 300)).await;
+    let done = s.until_completed("far", 100);
+    assert_eq!(done["result"], "timeout", "{done}");
+    assert_eq!(done["elapsed_ms"], 300);
+    assert!(done["distance_2d"].as_f64().unwrap() > 2.0);
+}
+
+/// Design A7: each physics step counts at most 50 ms, so a host stall cannot shorten a goto.
+///
+/// MUTATION CHECK: drop the 50 ms clamp → RED (one 500 ms step would end it).
+#[tokio::test]
+async fn a_stalled_step_counts_at_most_fifty_milliseconds() {
+    let mut s = Session::new(flat());
+    s.command("stall", goto(90.0, 0.0, 100)).await;
+    s.tick_dt(0.5);
+    assert!(s.ended("stall").is_none(), "500 ms of wall time is 50 ms of goto time");
+    s.tick_dt(0.5);
+    let done = s.ended("stall").expect("two clamped steps reach 100 ms");
+    assert_eq!((&done["result"], &done["elapsed_ms"]), (&json!("timeout"), &json!(100)));
+}
+
+/// The rules apply in order: `arrived` wins a step that also reaches the timeout, and `blocked`
+/// wins one that also reaches it.
+///
+/// MUTATION CHECK: evaluate the timeout first → RED.
+#[tokio::test]
+async fn the_rules_apply_in_order() {
+    let mut s = Session::new(flat());
+    let here = s.pos();
+    s.command("both", json!({"kind":"goto","x":here[0] + 2.5,"y":here[1],"timeout_ms":20})).await;
+    s.ticks(1);
+    assert_eq!(s.ended("both").unwrap()["result"], "arrived");
+
+    let mut s = Session::new(walled());
+    s.host.body.as_mut().unwrap().teleport([3.9, 0.0, 0.0]);
+    s.ticks(10);
+    s.command("wall", goto(20.0, 0.0, 1000)).await;
+    assert_eq!(s.until_completed("wall", 200)["result"], "blocked", "blocked before timeout at 1000 ms");
+}
+
+/// A server correction during a goto does not end it: it is counted, steering resumes from the
+/// corrected position, and the blocked window restarts there.
+///
+/// MUTATION CHECKS: drop the correction count → RED; drop the window restart → RED (the jump
+/// back reads as no progress and ends it `blocked`).
+#[tokio::test]
+async fn a_correction_is_counted_and_does_not_end_the_goto() {
+    let mut s = Session::new(flat());
+    s.command("corrected", goto(40.0, 0.0, 10_000)).await;
+    s.ticks(45); // 0.9 s: about 31 units east
+    // Back behind the start: measured from the claim, the window would show negative progress.
+    *s.host.controller_slots.pos_correction.lock().unwrap() = Some([-10.0, 0.0, 0.0]);
+    s.ticks(1);
+    assert!(s.ended("corrected").is_none(), "the correction did not end it");
+    assert!(s.pos()[0] < -8.0, "it adopted the correction");
+    s.ticks(10);
+    assert!(s.ended("corrected").is_none(), "nor did the progress it erased: {:?}", s.ended("corrected"));
+    let done = s.until_completed("corrected", 200);
+    assert_eq!((&done["result"], &done["corrections"]), (&json!("arrived"), &json!(1)), "{done}");
+}
+
+/// MUTATION CHECK: drop the fell assignment → RED.
+#[tokio::test]
+async fn walking_off_a_ledge_reports_a_fall() {
+    let mut s = Session::new(ledge());
+    s.command("ledge", goto(15.0, 0.0, 10_000)).await;
+    let done = s.until_completed("ledge", 300);
+    assert_eq!((&done["result"], &done["fell"]), (&json!("arrived"), &json!(true)), "{done}");
+    assert!(s.pos()[2] < -19.0, "it walked off and fell: no ledge avoidance");
+
+    let mut s = Session::new(flat());
+    s.command("flat", goto(15.0, 0.0, 10_000)).await;
+    assert_eq!(s.until_completed("flat", 300)["fell"], false);
+}
+
+/// A goto ends `stopped` by a stop, and waits for its rest update like every other goto end
+/// except a zone or readiness loss.
+///
+/// MUTATION CHECK: drop the goto branch from the stop dispatch → RED.
+#[tokio::test]
+async fn stop_ends_a_goto_and_names_the_stop() {
+    let mut s = Session::new(flat());
+    s.command("go", goto(80.0, 0.0, 10_000)).await;
+    s.ticks(5);
+    s.command("halt", json!({"kind":"stop"})).await;
+    assert!(s.host.goto.is_none(), "the stop ended it in the same tick");
+    assert_eq!(s.receipt("go")["completion_pending"], true, "still waiting for the rest");
+    assert_eq!(s.host.ending_motion.as_deref(), Some("go"), "the stop flush is owed");
+    let done = s.until_completed("go", 100);
+    assert_eq!((&done["result"], &done["by"]), (&json!("stopped"), &json!("halt")), "{done}");
+}
+
+/// A later goto or move_for supersedes a running goto at once; no rest is owed, the body moves on.
+///
+/// MUTATION CHECK: drop `supersede_motion` from the goto or move_for dispatch → RED.
+#[tokio::test]
+async fn a_later_goto_or_move_supersedes_a_goto() {
+    let mut s = Session::new(flat());
+    s.command("first", goto(80.0, 0.0, 10_000)).await;
+    s.ticks(2);
+    s.command("second", goto(-80.0, 0.0, 10_000)).await;
+    let done = s.completion("first").expect("written in the same tick");
+    assert_eq!((&done["result"], &done["by"], &done["rest_update"]),
+        (&json!("superseded"), &json!("second"), &Value::Null), "{done}");
+    s.command("walk", json!({"kind":"move_for","east":1,"north":0,"duration_ms":100})).await;
+    let done = s.completion("second").expect("written in the same tick");
+    assert_eq!((&done["result"], &done["by"]), (&json!("superseded"), &json!("walk")));
+}
+
+/// Zone entry, readiness loss and death end a goto `interrupted` in the same tick with no rest.
+///
+/// MUTATION CHECK: wait for a rest in `halt` → RED (`completion_pending` stays true).
+#[tokio::test]
+async fn zone_readiness_and_death_interrupt_a_goto_at_once() {
+    for (cause, want) in [("zone_entry", "zone_entry"), ("not_ready", "not_ready"), ("dead", "dead")] {
+        let mut s = Session::new(flat());
+        s.command("go", goto(80.0, 0.0, 10_000)).await;
+        s.ticks(3);
+        match cause {
+            "zone_entry" => s.host.halt("zone_entry", None),
+            "not_ready" => s.host.step(&s.gs, Some(&s.col), false, s.now, 0.02),
+            _ => {
+                s.gs.player_dead_since = Some(s.now);
+                s.host.step(&s.gs, Some(&s.col), false, s.now, 0.02);
+            }
+        }
+        let done = s.completion("go").unwrap_or_else(|| panic!("{cause}: written at once"));
+        assert_eq!((&done["result"], &done["reason"], &done["rest_update"]),
+            (&json!("interrupted"), &json!(want), &Value::Null), "{cause}: {done}");
+        assert!(done.get("rest_update_missing").is_none(), "{cause}: no rest was owed: {done}");
+    }
+}
+
+/// A sit or camp claim interrupts a goto, which then waits for its stop flush.
+#[tokio::test]
+async fn sit_interrupts_a_goto() {
+    let mut s = Session::new(flat());
+    s.command("go", goto(80.0, 0.0, 10_000)).await;
+    s.ticks(3);
+    let claim = Arc::new(ClaimSlot::new(1, s.now));
+    claim.try_claim(1, s.now).unwrap();
+    claim.packet(1);
+    claim.finish();
+    s.host.halt_on_claim = Some((claim, "sit"));
+    s.ticks(1);
+    let done = s.until_completed("go", 100);
+    assert_eq!((&done["result"], &done["reason"]), (&json!("interrupted"), &json!("sit")), "{done}");
+}
+
+/// A goto that ends after the readiness or zone was lost while it waited for its rest says so.
+#[tokio::test]
+async fn a_rest_wait_cut_short_names_the_cause() {
+    let mut s = Session::new(flat());
+    s.command("go", goto(80.0, 0.0, 10_000)).await;
+    s.ticks(3);
+    s.command("halt", json!({"kind":"stop"})).await;
+    s.host.halt("zone_entry", None);
+    let done = s.completion("go").expect("written at the zone loss");
+    assert_eq!((&done["result"], &done["rest_update"], &done["rest_update_missing"]),
+        (&json!("stopped"), &Value::Null, &json!("zone_entry")), "{done}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// move_for completions
+// ---------------------------------------------------------------------------------------------
+
+/// MUTATION CHECKS: drop the `expired`, `stopped`, `superseded` or `interrupted` completion
+/// write → RED at that case. The existing `motion_expired` and `motion_stopped` events stay.
+#[tokio::test]
+async fn move_for_completes_expired_stopped_superseded_or_interrupted() {
+    let walk = |ms: u64| json!({"kind":"move_for","east":1,"north":0,"duration_ms":ms});
+    let mut s = Session::new(flat());
+    let r = s.command("expire", walk(100)).await;
+    assert_eq!(r["completion_pending"], true);
+    s.ticks(10);
+    assert_eq!(s.completion("expire").unwrap()["result"], "expired");
+    let events = s.host.control.events_after_for_test(0);
+    assert!(events.iter().any(|e| e["kind"] == "motion_expired" && e["id"] == "expire"));
+
+    s.command("stopped", walk(2000)).await;
+    s.command("stopper", json!({"kind":"stop"})).await;
+    let done = s.completion("stopped").unwrap();
+    assert_eq!((&done["result"], &done["by"]), (&json!("stopped"), &json!("stopper")));
+
+    s.command("old", walk(2000)).await;
+    s.command("new", walk(2000)).await;
+    let done = s.completion("old").unwrap();
+    assert_eq!((&done["result"], &done["by"]), (&json!("superseded"), &json!("new")));
+
+    s.host.halt("zone_entry", None);
+    let done = s.completion("new").unwrap();
+    assert_eq!((&done["result"], &done["reason"]), (&json!("interrupted"), &json!("zone_entry")));
+    let events = s.host.control.events_after_for_test(0);
+    assert!(events.iter().any(|e| e["kind"] == "motion_stopped" && e["id"] == "new" && e["reason"] == "zone_entry"));
+
+    for (cause, want) in [("not_ready", "not_ready"), ("dead", "dead"), ("sit", "sit"), ("camp", "camp")] {
+        let mut s = Session::new(flat());
+        s.command("m", walk(2000)).await;
+        s.ticks(1);
+        match cause {
+            "not_ready" => s.host.step(&s.gs, Some(&s.col), false, s.now, 0.02),
+            "dead" => {
+                s.gs.player_dead_since = Some(s.now);
+                s.host.step(&s.gs, Some(&s.col), false, s.now, 0.02);
+            }
+            reason => {
+                let claim = Arc::new(ClaimSlot::new(1, s.now));
+                claim.try_claim(1, s.now).unwrap();
+                claim.packet(1);
+                claim.finish();
+                s.host.halt_on_claim = Some((claim, if reason == "sit" { "sit" } else { "camp" }));
+                s.ticks(1);
+            }
+        }
+        let done = s.completion("m").unwrap_or_else(|| panic!("{cause}"));
+        assert_eq!((&done["result"], &done["reason"]), (&json!("interrupted"), &json!(want)), "{cause}");
+    }
+}
+
+/// A `command_completed` event carries the command ID and the completion object; the event
+/// wrapper carries the cursor.
+#[tokio::test]
+async fn command_completed_carries_the_id_and_completion() {
+    let mut s = Session::new(flat());
+    s.command("walk", json!({"kind":"move_for","east":1,"north":0,"duration_ms":40})).await;
+    s.ticks(5);
+    let done = s.completion("walk").unwrap();
+    let events = s.host.control.events_after_for_test(0);
+    let completed: Vec<_> = events.iter().filter(|e| e["kind"] == "command_completed").collect();
+    assert_eq!(completed, vec![&json!({"kind":"command_completed","command_id":"walk","completion":done})],
+        "written once");
+}
+
+// ---------------------------------------------------------------------------------------------
+// face
+// ---------------------------------------------------------------------------------------------
+
+/// MUTATION CHECK: drop any arm of the face validation → RED.
+#[tokio::test]
+async fn face_takes_exactly_one_target_in_range() {
+    let mut s = Session::new(flat());
+    for (n, operation) in [
+        json!({"kind":"face"}),
+        json!({"kind":"face","heading":10,"entity_id":7}),
+        json!({"kind":"face","heading":360}),
+        json!({"kind":"face","heading":-0.5}),
+        json!({"kind":"face","entity_id":0}),
+        json!({"kind":"face","heading":10,"turn":1}),
+    ].into_iter().enumerate() {
+        let r = s.command(&format!("bad-{n}"), operation.clone()).await;
+        assert_eq!((&r["status"], &r["reason"]), (&json!("refused"), &json!("invalid_operation")), "{operation}");
+    }
+    let r = s.command("edge", json!({"kind":"face","heading":0})).await;
+    assert_eq!(r["status"], "applied_local");
+}
+
+/// The claim: the heading is applied locally at once, the request waits for the network owner,
+/// and `completion_pending` holds until the update is seen. Unsent after 2 s (here no network
+/// owner ever takes it, as while a correction waits), it ends `interrupted` / `correction_pending`
+/// and the request is withdrawn.
+///
+/// MUTATION CHECK: drop the 2 s withdrawal → RED.
+#[tokio::test]
+async fn face_applies_locally_and_gives_up_after_two_seconds_unsent() {
+    let mut s = Session::new(flat());
+    let r = s.command("face", json!({"kind":"face","heading":90.0})).await;
+    assert_eq!((&r["status"], &r["evidence"], &r["completion_pending"]),
+        (&json!("applied_local"), &json!({"kind":"controller_heading","heading":90.0}), &json!(true)));
+    assert_eq!(s.host.heading, 90.0);
+    let request = s.host.controller_slots.controller_view.lock().unwrap().heading_request.clone();
+    assert_eq!(request, Some(ipc::HeadingRequest { command: "face".into(), heading: 90.0 }));
+    s.ticks(99);
+    assert!(s.completion("face").is_none(), "still within 2 s");
+    s.ticks(2);
+    assert_eq!(s.completion("face").unwrap()["result"], "interrupted");
+    assert_eq!(s.completion("face").unwrap()["reason"], "correction_pending");
+    assert!(s.host.controller_slots.controller_view.lock().unwrap().heading_request.is_none(), "withdrawn");
+}
+
+/// A request the network owner already took is sent: it cannot be interrupted afterwards.
+#[tokio::test]
+async fn a_taken_heading_request_is_not_interrupted() {
+    let mut s = Session::new(flat());
+    s.command("face", json!({"kind":"face","heading":90.0})).await;
+    s.host.controller_slots.controller_view.lock().unwrap().heading_request.take(); // the net took it
+    s.ticks(150);
+    assert!(s.completion("face").is_none(), "waits for its row instead of ending interrupted");
+}
+
+/// MUTATION CHECK: compute the entity heading with the axes swapped, or track the entity → RED.
+#[tokio::test]
+async fn face_toward_an_entity_is_computed_once_at_the_claim() {
+    let mut s = Session::new(flat());
+    let me = s.pos();
+    let missing = s.command("missing", json!({"kind":"face","entity_id":7})).await;
+    assert_eq!((&missing["status"], &missing["reason"]), (&json!("refused"), &json!("entity_not_received")));
+    s.gs.world.entities.insert(7, eqoxide_core::game_state::make_entity(7, "a_rat", me[0] + 10.0, me[1], 0.0, true));
+    let r = s.command("rat", json!({"kind":"face","entity_id":7})).await;
+    assert_eq!(r["evidence"]["heading"], 270.0, "east is 270 counter-clockwise from north");
+    s.gs.world.entities.get_mut(&7).unwrap().y = me[1] + 10.0;
+    s.ticks(5);
+    assert_eq!(s.host.heading, 270.0, "no tracking");
+}
+
+/// MUTATION CHECK: drop the `moving` refusal → RED.
+#[tokio::test]
+async fn face_is_refused_while_moving() {
+    let mut s = Session::new(flat());
+    s.command("go", goto(80.0, 0.0, 10_000)).await;
+    let r = s.command("face", json!({"kind":"face","heading":90.0})).await;
+    assert_eq!((&r["status"], &r["reason"]), (&json!("refused"), &json!("moving")));
+    s.command("stop", json!({"kind":"stop"})).await;
+    s.command("walk", json!({"kind":"move_for","east":1,"north":0,"duration_ms":500})).await;
+    let r = s.command("face2", json!({"kind":"face","heading":90.0})).await;
+    assert_eq!(r["reason"], "moving");
+}
+
+/// A newer face, or movement starting while the update waits, supersedes it; a zone loss
+/// interrupts it.
+///
+/// MUTATION CHECKS: drop `end_face` from the face dispatch or from `supersede_motion` → RED.
+#[tokio::test]
+async fn face_is_superseded_by_a_newer_face_or_movement() {
+    let mut s = Session::new(flat());
+    s.command("one", json!({"kind":"face","heading":90.0})).await;
+    s.command("two", json!({"kind":"face","heading":180.0})).await;
+    let done = s.completion("one").unwrap();
+    assert_eq!((&done["result"], &done["by"]), (&json!("superseded"), &json!("two")));
+    let request = s.host.controller_slots.controller_view.lock().unwrap().heading_request.clone();
+    assert_eq!(request.unwrap().command.as_ref(), "two");
+    s.command("walk", json!({"kind":"move_for","east":1,"north":0,"duration_ms":100})).await;
+    let done = s.completion("two").unwrap();
+    assert_eq!((&done["result"], &done["by"]), (&json!("superseded"), &json!("walk")));
+    assert!(s.host.controller_slots.controller_view.lock().unwrap().heading_request.is_none());
+
+    for (cause, want) in [("zone_entry", "zone_entry"), ("not_ready", "not_ready"), ("dead", "dead")] {
+        let mut s = Session::new(flat());
+        s.command("f", json!({"kind":"face","heading":90.0})).await;
+        match cause {
+            "zone_entry" => s.host.halt("zone_entry", None),
+            "not_ready" => s.host.step(&s.gs, Some(&s.col), false, s.now, 0.02),
+            _ => {
+                s.gs.player_dead_since = Some(s.now);
+                s.host.step(&s.gs, Some(&s.col), false, s.now, 0.02);
+            }
+        }
+        let done = s.completion("f").unwrap_or_else(|| panic!("{cause}"));
+        assert_eq!((&done["result"], &done["reason"]), (&json!("interrupted"), &json!(want)), "{cause}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// jump
+// ---------------------------------------------------------------------------------------------
+
+/// MUTATION CHECKS: drop any jump refusal → RED; drop `jump` from the step's intent → RED (the
+/// body never rises).
+#[tokio::test]
+async fn jump_needs_ground_no_water_and_standing_and_is_allowed_while_moving() {
+    let mut s = Session::new(flat());
+    s.gs.sitting = true;
+    let r = s.command("sitting", json!({"kind":"jump"})).await;
+    assert_eq!((&r["status"], &r["reason"]), (&json!("refused"), &json!("stand_before_moving")));
+    s.gs.sitting = false;
+    s.host.body.as_mut().unwrap().in_water = true;
+    let r = s.command("wet", json!({"kind":"jump"})).await;
+    assert_eq!((&r["status"], &r["reason"]), (&json!("refused"), &json!("in_water")));
+    s.host.body.as_mut().unwrap().in_water = false;
+    s.host.body.as_mut().unwrap().on_ground = false;
+    let r = s.command("air", json!({"kind":"jump"})).await;
+    assert_eq!((&r["status"], &r["reason"]), (&json!("refused"), &json!("not_grounded")));
+    s.ticks(5);
+
+    s.command("walk", json!({"kind":"move_for","east":1,"north":0,"duration_ms":2000})).await;
+    let r = s.command("hop", json!({"kind":"jump"})).await;
+    assert_eq!((&r["status"], &r["evidence"]), (&json!("applied_local"), &json!({"kind":"controller_jump"})));
+    assert!(r.0.get("completion_pending").is_none() && r.0.get("completion").is_none(), "no completion");
+    let ground = s.pos()[2];
+    s.ticks(5);
+    assert!(s.pos()[2] > ground + 1.0, "the controller jumped");
+    assert!(s.host.motion.is_some(), "and the move ran on");
+}
+
+// ---------------------------------------------------------------------------------------------
+// goto obstacle behaviour: the straight line through the controller's own collision
+// ---------------------------------------------------------------------------------------------
+
+/// A wall at an angle to the line is slid along: the body keeps gaining on the goal until the
+/// wall's end of usefulness, then `blocked`.
+#[tokio::test]
+async fn goto_slides_along_a_wall() {
+    let mut s = Session::new(walled());
+    s.host.body.as_mut().unwrap().teleport([3.9, 0.0, 0.0]);
+    s.ticks(10);
+    s.command("slide", goto(20.0, 20.0, 10_000)).await;
+    let done = s.until_completed("slide", 400);
+    assert_eq!(done["result"], "blocked", "{done}");
+    assert!(s.pos()[1] > 15.0, "it slid north along the wall: {:?}", s.pos());
+    assert!(s.pos()[0] < 5.0, "and never through it");
+}
+
+/// A rise of up to STEP_UP is stepped onto.
+#[tokio::test]
+async fn goto_steps_up_a_low_step() {
+    let mut t = floor_between(0.0, -100.0, 5.0).to_vec();
+    t.extend(quad([5.0, -100.0, 0.0], [5.0, 100.0, 0.0], [5.0, 100.0, 1.5], [5.0, -100.0, 1.5]));
+    t.extend(floor_between(1.5, 5.0, 100.0));
+    let mut s = Session::new(map(t));
+    s.command("step", goto(15.0, 0.0, 10_000)).await;
+    let done = s.until_completed("step", 300);
+    assert_eq!(done["result"], "arrived", "{done}");
+    assert!((s.pos()[2] - 1.5).abs() < 0.1, "on the step: {:?}", s.pos());
+}
+
+/// A barrier taller than STEP_UP but low enough is auto-hopped, on the controller's cooldown.
+///
+/// MUTATION CHECK: drop `intent.hop = true` → RED (`blocked` at the fence).
+#[tokio::test]
+async fn goto_hops_a_low_fence() {
+    let mut t = floor_between(0.0, -100.0, 100.0).to_vec();
+    t.extend(quad([5.0, -100.0, 0.0], [5.0, 100.0, 0.0], [5.0, 100.0, 4.0], [5.0, -100.0, 4.0]));
+    t.extend(quad([5.3, -100.0, 0.0], [5.3, 100.0, 0.0], [5.3, 100.0, 4.0], [5.3, -100.0, 4.0]));
+    t.extend(quad([5.0, -100.0, 4.0], [5.3, -100.0, 4.0], [5.3, 100.0, 4.0], [5.0, 100.0, 4.0]));
+    let mut s = Session::new(map(t));
+    s.command("fence", goto(15.0, 0.0, 10_000)).await;
+    let done = s.until_completed("fence", 400);
+    assert_eq!(done["result"], "arrived", "{done}");
+    assert!(s.pos()[0] > 13.0, "over the fence: {:?}", s.pos());
+}
+
+/// In water a goto moves with the controller's surface swim: it swims across at the swim plane
+/// and hauls out onto a bank whose lip is within the swimming step-up, as a swimmer does.
+///
+/// MUTATION CHECK: drop `intent.want_swim = true` → RED (the floating body cannot mount the bank).
+#[tokio::test]
+async fn goto_swims_at_the_surface_and_hauls_out() {
+    let mut t = floor_between(-40.0, -100.0, 4.0).to_vec();
+    t.extend(floor_between(0.1, 4.0, 100.0));
+    t.extend(quad([4.0, -100.0, -40.0], [4.0, 100.0, -40.0], [4.0, 100.0, 0.1], [4.0, -100.0, 0.1]));
+    let mut col = map(t);
+    col.set_water(Some(Arc::new(eqoxide_core::region_map::RegionMap::water_slab(-40.0, 0.0))));
+    let mut s = Session::new(col);
+    s.host.body.as_mut().unwrap().teleport([-20.0, 0.0, -2.0]);
+    s.ticks(2);
+    assert!(s.host.body.as_ref().unwrap().in_water, "fixture: afloat");
+    s.command("swim", goto(15.0, 0.0, 20_000)).await;
+    let done = s.until_completed("swim", 800);
+    assert_eq!(done["result"], "arrived", "{done}");
+    let body = s.host.body.as_ref().unwrap();
+    assert!(body.on_ground && !body.in_water && (body.pos[2] - 0.1).abs() < 0.6,
+        "out on the bank: {:?}", body.pos);
+}
