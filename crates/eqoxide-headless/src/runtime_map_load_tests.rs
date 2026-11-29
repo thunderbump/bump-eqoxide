@@ -620,7 +620,9 @@ async fn a_map_load_past_its_deadline_fails_the_zone() {
             assert!(failed.is_empty(), "{failed:?}");
             continue;
         }
-        assert!(elapsed >= DEADLINE && elapsed < DEADLINE + SLACK, "{elapsed:?}");
+        // `blocked_at` is stamped inside the loader, just after the tick's `now` the deadline
+        // counts from, so the exit can come up to that gap early when measured from it.
+        assert!(elapsed + Duration::from_millis(5) >= DEADLINE && elapsed < DEADLINE + SLACK, "{elapsed:?}");
         let expected = if after_ready { ExitStatus::SessionLost } else { ExitStatus::LoginFailed };
         assert_eq!(exit.status, expected);
         assert_eq!((&record["reason"], &record["observed"]), (&json!("map_load_timeout"), &Value::Null));
