@@ -228,7 +228,8 @@ impl SessionTrace {
         }
     }
 
-    fn clock_ms(&self, at: Instant) -> u64 {
+    /// `at` on this trace's clock, the one every row's `at_ms` uses.
+    pub fn clock_ms(&self, at: Instant) -> u64 {
         at.saturating_duration_since(self.started).as_millis() as u64
     }
 

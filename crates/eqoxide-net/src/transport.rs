@@ -406,6 +406,9 @@ struct Sent {
     sent_at: Instant,
     retries: u32,
     transmitted: bool,
+    /// The session trace row of the application packet this datagram completes, so its ACK can
+    /// be recorded on that row (`acked_at_ms`).
+    trace_n: Option<u64>,
 }
 
 struct OrderedDatagram {
@@ -540,6 +543,9 @@ pub struct EqStream {
     /// link. Whoever receives the datagram owns the clock — a future loop gets this for free.
     net_health: eqoxide_ipc::NetHealthShared,
     packet_trace: Option<SessionTrace>,
+    /// When the server ACKed each outbound trace row, on the trace clock. Kept here, not on the
+    /// published row, whose ACK fields describe inbound packets only. Bounded: oldest first out.
+    outbound_acks: std::collections::VecDeque<(u64, u64)>,
     command_actions: Option<eqoxide_command::ActionTracker>,
     capture_zone_packets: bool,
     pending_packet_acks: VecDeque<(u16, u64)>,
@@ -590,6 +596,7 @@ impl EqStream {
             frags: FragmentBuffer::new(),
             net_health,
             packet_trace: PACKET_TRACE.try_with(Clone::clone).ok(),
+            outbound_acks: std::collections::VecDeque::new(),
             command_actions: None,
             capture_zone_packets,
             pending_packet_acks: VecDeque::new(),
@@ -737,13 +744,15 @@ impl EqStream {
         }
     }
 
-    /// Whether the outbound trace row `sent` was acknowledged no later than the inbound row
+    /// Whether the outbound row `sent` was ACKed at least `margin_ms` before the inbound row
     /// `received` arrived. Untraced, nothing can be shown, so it is false.
-    pub(crate) fn acked_before(&self, sent: u64, received: Option<u64>) -> bool {
+    pub(crate) fn acked_before_by(&self, sent: u64, received: Option<u64>, margin_ms: u64) -> bool {
         let (Some(trace), Some(received)) = (&self.packet_trace, received) else { return false };
-        let row = |n: u64| trace.page(n.saturating_sub(1), 1, None, None).packets.into_iter().next();
-        let (Some(sent), Some(received)) = (row(sent), row(received)) else { return false };
-        sent.acked_at_ms.is_some_and(|acked| acked <= received.at_ms())
+        let Some(received) = trace.page(received.saturating_sub(1), 1, None, None).packets.into_iter().next() else {
+            return false;
+        };
+        self.outbound_acks.iter().find(|(n, _)| *n == sent)
+            .is_some_and(|(_, acked)| acked.saturating_add(margin_ms) <= received.at_ms())
     }
 
     pub(crate) fn loot_fenced(&self, command: Option<&Arc<str>>) -> bool {
@@ -832,6 +841,10 @@ impl EqStream {
                 "NET: reliable opcode 0x{:04X} failed its first send ({:?}); retained in the resend \
                  window and will be retransmitted (#612)", opcode, e.kind(),
             );
+        }
+        // The last datagram of this packet carries its row: its ACK acknowledges the whole packet.
+        if let Some(last) = self.sent.back_mut() {
+            last.trace_n = n;
         }
         self.record_owned_packet(command, n);
     }
@@ -1458,6 +1471,7 @@ impl EqStream {
         // flight, and `poll_resend`'s go-back-N re-sends it verbatim until the server ACKs it.
         self.sent.push_back(Sent {
             seq, datagram, sent_at: Instant::now(), retries: 0, transmitted: outcome.is_ok(),
+            trace_n: None,
         });
         outcome
     }
@@ -1492,12 +1506,38 @@ impl EqStream {
     /// sequence up to and including it — so drop every buffered send at or before it from the front of
     /// the resend window. A stale/duplicate ACK (behind the window base) pops nothing. (#254)
     fn ack_up_to(&mut self, acked: u16) {
+        let mut rows = Vec::new();
         while let Some(front) = self.sent.front() {
             if seq_leq(front.seq, acked) {
-                self.sent.pop_front();
+                rows.extend(self.sent.pop_front().and_then(|sent| sent.trace_n));
             } else {
                 break;
             }
+        }
+        self.mark_rows_acked(rows, acked);
+    }
+
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub(crate) fn ack_all_for_fixture(&mut self, at: Instant) {
+        if let Some(last) = self.sent.back().map(|sent| sent.seq) {
+            self.ack_up_to(last);
+        }
+        // Fixture time: every ACK recorded so far is taken to have arrived at `at`.
+        let Some(at) = self.packet_trace.as_ref().map(|trace| trace.clock_ms(at)) else { return };
+        for (_, acked) in self.outbound_acks.iter_mut() {
+            *acked = at;
+        }
+    }
+
+    /// Remember when the server ACKed these outbound trace rows.
+    fn mark_rows_acked(&mut self, rows: Vec<u64>, _sequence: u16) {
+        let Some(trace) = &self.packet_trace else { return };
+        let at = trace.clock_ms(Instant::now());
+        for n in rows {
+            if self.outbound_acks.len() == 1024 {
+                self.outbound_acks.pop_front();
+            }
+            self.outbound_acks.push_back((n, at));
         }
     }
 
@@ -1507,7 +1547,8 @@ impl EqStream {
     /// packet(s) are retransmitted by the resend timer). Mirrors EQEmu `OutOfOrderAck`. (#254)
     fn on_out_of_order(&mut self, seq: u16) {
         if let Some(pos) = self.sent.iter().position(|s| s.seq == seq) {
-            self.sent.remove(pos);
+            let rows = self.sent.remove(pos).and_then(|sent| sent.trace_n).into_iter().collect();
+            self.mark_rows_acked(rows, seq);
         }
     }
 
@@ -1995,6 +2036,7 @@ pub(crate) async fn test_stream_with_health(
         frags: FragmentBuffer::new(),
         net_health,
         packet_trace: PACKET_TRACE.try_with(Clone::clone).ok(),
+        outbound_acks: std::collections::VecDeque::new(),
             command_actions: None,
         capture_zone_packets: true,
         pending_packet_acks: VecDeque::new(),
@@ -2031,6 +2073,7 @@ pub async fn test_stream_with_peer(
         frags: FragmentBuffer::new(),
         net_health,
         packet_trace: PACKET_TRACE.try_with(Clone::clone).ok(),
+        outbound_acks: std::collections::VecDeque::new(),
             command_actions: None,
         capture_zone_packets: true,
         pending_packet_acks: VecDeque::new(),
@@ -2068,6 +2111,7 @@ pub(crate) async fn test_stream_with_peer_encoded(
         frags: FragmentBuffer::new(),
         net_health,
         packet_trace: PACKET_TRACE.try_with(Clone::clone).ok(),
+        outbound_acks: std::collections::VecDeque::new(),
             command_actions: None,
         capture_zone_packets: true,
         pending_packet_acks: VecDeque::new(),

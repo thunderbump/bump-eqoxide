@@ -136,13 +136,15 @@ caller silence. A new `attack` while attack is on renews the lease: it sends not
 **Attack receipts.** The `attack` that turns attack on stays `sent` until its first attributed swing. It then becomes `confirmed`, with evidence `{"kind":"attributed_swing","target_entity":N,"target_command":<the target command that set it, or null>,"combat_id":N,"packets":[<the on>,<the swing>]}`. Only one swing counts. It is the first inbound `OP_Damage` that:
 - comes from self;
 - lands on the target the network owner bound when it sent the on, in the same zone;
-- is melee (a miss counts; a spell landing does not);
-- arrived after the on was acknowledged, so it cannot be an older swing still in flight;
-- is not the counter-hit that follows the target's riposte of the target's own attack, which native sends whether or not attack is on.
+- is a weapon swing: damage type 0, 1, 4 or 36 (blunt, slashing, hand to hand, piercing; eqemu:common/eq_constants.h@cd66dd0a6:824) and no spell. A miss counts. A damage shield (244–249), archery and special attacks such as a kick or bash do not;
+- arrived at least 400 ms after the server ACKed the on. The server ACKs on receipt but rolls swings before it handles that frame's packets (eqemu:zone/client_process.cpp@cd66dd0a6:406), so an earlier swing can belong to the previous attack; once the on is handled, the first swing is at least `Combat:MinHastedDelay`, 400 ms, away (eqemu:zone/attack.cpp@cd66dd0a6:6738);
+- is not a riposte counter-hit. Native sends self's counter-hit first and the target's riposte notice (`DMG_RIPOSTED`, damage -3, target to self) right after it (eqemu:zone/attack.cpp@cd66dd0a6:2389-2408). So a qualifying swing is held for 250 ms, and a riposte notice in that time discards it.
+
+The evidence window ends if the target changes, or the bound spawn ID no longer names the spawn it named when the on was sent (it died, or the ID was reused). The attack then ends `unknown` / `no_server_evidence_within_window`. Attack itself stays on until its lease or an off ends it: the window ends, not the attack. A later legacy on does not bind a new target to it.
 
 If attack ends first (lease expiry, sit, a halt, zone change), the attack ends `unknown` with `no_server_evidence_within_window`. An explicit `attack_off` before any swing ends it `unknown` / `superseded_by_safety_command`. A renewal is never confirmed, and `target` stays `sent` → `unknown` (`OP_TargetMouse` gets no reply): the confirming swing is the evidence that the target took.
 
-**Camp with attack on** sends `OP_Camp`, the sitting `OP_SpawnAppearance`, then one `OP_AutoAttack 0`. Native's camp handler only starts the 29 s camp timer (eqemu:zone/client_packet.cpp@9a0579f37:4294), and nothing on the sit path clears `auto_attack`; only `OP_AutoAttack` and a new `Client` do. So the order changes nothing on the server: attack stops a few milliseconds after the camp starts instead of before. There is no capture of the stock client's order for comparison. Movement uses the shared 35 units/sec
+**Camp with attack on** sends `OP_Camp`, the sitting `OP_SpawnAppearance`, then one `OP_AutoAttack 0`. For an ordinary player, native's camp handler only starts the 29 s camp timer (eqemu:zone/client_packet.cpp@cd66dd0a6:4294), and neither it nor the sit clears `auto_attack`; only `OP_AutoAttack`, `OP_AutoFire` and a new `Client` do. For that player the order changes nothing on the server: attack stops a few milliseconds after the camp starts instead of before. Two cases differ, and neither applies to a test character today. A GM is disconnected at once, unless the GM fast-camp rule is on (4280–4290), so the off arrives after the session ended. An RoF2 player engaged with a parcel merchant is stood up and the camp refused (4272–4276); the off still goes out. There is no capture of the stock client's order for comparison, so the order is kept until one shows off before camp. Movement uses the shared 35 units/sec
 intent and real collision; a local result does not prove the server accepted the resulting position.
 Stop, attack-off, death, connection loss, shutdown and a new zone entry stop applicable control.
 `stop` stops movement; use `attack_off` separately to stop attacking.
@@ -242,8 +244,9 @@ process provides no exactly-once guarantee across a crash.
 - A merchant receipt and the snapshot with its inventory or merchant change travel on separate
   channels. A confirmed receipt can precede publication of the new revision.
 - **Unattributable loot and buy replies** (central-6ly1.7 P1 and P3). Their replies carry no request token, so these end `unknown` / `attribution_ambiguous` and never `confirmed`:
-  - a v2 `loot` whose open is answered within 30 s of a legacy (v1 or UI) loot open timing out, whose late reply would look the same;
-  - a v2 `buy` whose echo matches a UI buy of the same merchant and slot sent in the last 30 s.
+  - a v2 `loot` answered (opened or refused) within 30 s after a legacy (v1 or UI) open timed out and its defensive close timed out too. That open's late reply would look the same. If the server acks the defensive close, it has already sent any reply to the open, so there is no window;
+  - a v2 `buy` whose echo matches a UI buy of the same merchant and slot sent in the last 30 s and not yet answered by its own echo.
+  The reply is then not listed as the command's evidence.
 - The explicit v2 `respawn`, `cross_zone`, `face` and `goto` operations arrive with their
   own operation work. The existing automatic crossing and v1 respawn retain their behavior.
 - The transport currently always retains a reliable app packet in its retransmit window.

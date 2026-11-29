@@ -2067,6 +2067,10 @@ pub struct AttackWire {
     /// originating attack swings at. Only a swing at this target in this zone can confirm it.
     pub target: Option<u32>,
     pub zone_epoch: u64,
+    /// The bound target's name when it was bound: a deleted-and-reused spawn ID is not it.
+    pub target_name: Option<String>,
+    /// The `target` command whose drain set this target, when one did.
+    pub target_command: Option<Arc<str>>,
     /// Set once, by the first attributed swing.
     pub confirmation: Option<AttackConfirmation>,
 }
@@ -2077,6 +2081,7 @@ pub struct AttackConfirmation {
     pub command: Arc<str>,
     pub target: u32,
     pub combat_id: u64,
+    pub target_command: Option<Arc<str>>,
 }
 
 /// The end of one attributed explicit attack-off.
@@ -2117,6 +2122,9 @@ pub struct CombatSlots {
     /// the `attack` lock when the request is taken, so a reader holding that lock sees it agree
     /// with the slot. Lock order: `attack`, then this.
     pub attack_wire: Arc<Mutex<AttackWire>>,
+    /// Confirmations waiting for the host, kept apart from `attack_wire` so an attack that ends
+    /// before the host reads its verdict still carries its evidence.
+    pub attack_confirmations: Arc<Mutex<Vec<AttackConfirmation>>>,
     pub cast:     CastReq,
     /// The honest awaited-cast slot (A3 Migration 3, #448) — sibling of `cast`. See [`CastAwaitReq`].
     pub cast_await: CastAwaitReq,

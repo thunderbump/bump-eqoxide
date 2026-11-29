@@ -330,12 +330,39 @@ impl CommandState {
 
     /// Called by the network owner right after it sends an on: bind the originating attack's
     /// target and zone (design A2.4). Only a swing at that target in that zone can confirm it.
-    pub fn bind_attack_target(&self, target: Option<u32>, zone_epoch: u64) {
+    ///
+    /// Only the on that turned attack on for `command` binds; a later legacy on (a UI toggle)
+    /// never moves an outstanding attack's target.
+    pub fn bind_attack_target(
+        &self,
+        command: Option<&std::sync::Arc<str>>,
+        target: Option<u32>,
+        target_name: Option<String>,
+        target_command: Option<std::sync::Arc<str>>,
+        zone_epoch: u64,
+    ) {
         let _slot = self.combat.attack.lock().unwrap();
         let mut wire = self.combat.attack_wire.lock().unwrap();
-        if wire.on && wire.confirmation.is_none() {
+        if wire.on && wire.confirmation.is_none() && wire.target.is_none()
+            && command.is_some() && wire.origin.as_ref() == command
+        {
             wire.target = target;
+            wire.target_name = target_name;
+            wire.target_command = target_command;
             wire.zone_epoch = zone_epoch;
+        }
+    }
+
+    /// The bound target is no longer the one the attack was started at (a retarget, or the
+    /// spawn is gone): no later swing can be attributed to the originating attack, so its
+    /// evidence window ends.
+    pub fn end_attack_window(&self, command: &str) {
+        let _slot = self.combat.attack.lock().unwrap();
+        let mut wire = self.combat.attack_wire.lock().unwrap();
+        if wire.origin.as_deref() == Some(command) && wire.confirmation.is_none() && wire.target.is_some() {
+            wire.target = None;
+            drop(wire);
+            self.actions.finish_command(command, "unconfirmed", "no_server_evidence_within_window");
         }
     }
 
@@ -355,19 +382,21 @@ impl CommandState {
         {
             return false;
         }
-        wire.confirmation = Some(eqoxide_ipc::AttackConfirmation {
-            command: command.into(), target, combat_id,
-        });
+        let confirmation = eqoxide_ipc::AttackConfirmation {
+            command: command.into(), target, combat_id, target_command: wire.target_command.clone(),
+        };
+        wire.confirmation = Some(confirmation.clone());
         drop(wire);
+        self.combat.attack_confirmations.lock().unwrap().push(confirmation);
         self.actions.finish_command(command, "confirmed", "attributed_swing");
         true
     }
 
-    /// The confirmation recorded for `command`, if its attack is still the current one.
-    pub fn attack_confirmation(&self, command: &str) -> Option<eqoxide_ipc::AttackConfirmation> {
-        let _slot = self.combat.attack.lock().unwrap();
-        self.combat.attack_wire.lock().unwrap().confirmation.clone()
-            .filter(|confirmation| confirmation.command.as_ref() == command)
+    /// Take the confirmation recorded for `command`, whether or not attack has since ended.
+    pub fn take_attack_confirmation(&self, command: &str) -> Option<eqoxide_ipc::AttackConfirmation> {
+        let mut confirmations = self.combat.attack_confirmations.lock().unwrap();
+        let i = confirmations.iter().position(|confirmation| confirmation.command.as_ref() == command)?;
+        Some(confirmations.remove(i))
     }
 
     /// Attack ended (an off taken, or a zone change) before any attributed swing: the originating

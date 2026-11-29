@@ -91,7 +91,7 @@ pub mod testkit {
     /// Deliver a traced inbound packet through the gameplay receive path: apply it, then let the
     /// action loop observe it, exactly as `run_gameplay_phase` does.
     pub fn receive_gameplay_packet(
-        action_loop: &ActionLoop,
+        action_loop: &mut ActionLoop,
         stream: &mut EqStream,
         gs: &mut GameState,
         opcode: u16,
@@ -101,6 +101,28 @@ pub mod testkit {
         gameplay::apply_gameplay_packet(stream, gs, &packet);
         gameplay::observe_gameplay_packet(action_loop, stream, gs, &packet);
         packet.trace_n
+    }
+
+    /// The server ACKs every reliable packet sent so far, as an `OP_ACK` of the latest sequence,
+    /// recorded as received at `at`.
+    pub fn ack_all_reliable(stream: &mut EqStream, at: std::time::Instant) {
+        stream.ack_all_for_fixture(at);
+    }
+
+    /// Let the riposte hold pass, then run the tick's attack-evidence step.
+    pub fn settle_attack_evidence(action_loop: &mut ActionLoop, stream: &EqStream, gs: &GameState) {
+        action_loop.age_attack_candidate(std::time::Duration::from_secs(1));
+        action_loop.settle_attack_evidence(stream, gs);
+    }
+
+    /// Age the swing held for a riposte notice past the hold, without settling it.
+    pub fn age_attack_candidate(action_loop: &mut ActionLoop) {
+        action_loop.age_attack_candidate(std::time::Duration::from_secs(1));
+    }
+
+    /// Run the tick's attack-evidence step without letting the riposte hold pass.
+    pub fn settle_attack_evidence_now(action_loop: &mut ActionLoop, stream: &EqStream, gs: &GameState) {
+        action_loop.settle_attack_evidence(stream, gs);
     }
 
     /// Deliver a traced shop reply the way `run_gameplay_phase` does: apply it, then let the
@@ -132,10 +154,11 @@ pub mod testkit {
             self.0.observe(gs, &packet, std::time::Instant::now());
         }
 
-        pub fn receive_traced(&mut self, stream: &mut EqStream, gs: &mut GameState, opcode: u16, payload: &[u8]) {
+        pub fn receive_traced(&mut self, stream: &mut EqStream, gs: &mut GameState, opcode: u16, payload: &[u8]) -> Option<u64> {
             let packet = stream.capture_fixture_packet(opcode, payload);
             gameplay::apply_gameplay_packet(stream, gs, &packet);
             self.0.observe(gs, &packet, std::time::Instant::now());
+            packet.trace_n
         }
 
         pub fn receive_catalog_item(&mut self, gs: &mut GameState) {

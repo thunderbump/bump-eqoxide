@@ -268,6 +268,20 @@ const CAST_PENDING_REAP: Duration = Duration::from_secs(14);
 /// so a re-admitted same-key command can never be echo-resolved and instead reaps to an honest
 /// `Unconfirmed`/202. Sourced from `transport.rs` (30s resend_timeout), NOT invented.
 const ECHO_QUARANTINE: Duration = Duration::from_secs(30);
+/// A swing earlier than this after the on's ACK may belong to the previous attack (see
+/// `observe_damage`); native's attack timer never fires sooner than `Combat:MinHastedDelay`.
+const MIN_FIRST_SWING: Duration = Duration::from_millis(400);
+/// How long a qualifying swing waits for a riposte notice that would disqualify it.
+const RIPOSTE_HOLD: Duration = Duration::from_millis(250);
+
+/// A swing that qualifies to confirm `origin`, held for `RIPOSTE_HOLD`.
+struct AttackCandidate {
+    origin: std::sync::Arc<str>,
+    target: u32,
+    combat_id: u64,
+    trace_n: Option<u64>,
+    held_from: Instant,
+}
 
 /// How long an NPC stays in `GameState::recent_attackers` after its last swing at the player.
 ///
@@ -519,9 +533,12 @@ pub struct ActionLoop {
     /// Fire-and-forget (UI) buys sent recently, by (merchant, slot). Their echo carries no
     /// request token, so within `ECHO_QUARANTINE` an echo of the same key could be theirs.
     untagged_buys:    Vec<((u32, u32), Instant)>,
-    /// Until when an untagged loot open that timed out could still have its reply arrive. A
-    /// tagged loot opened in that window cannot tell its reply from the stale one.
-    untagged_loot_ambiguous_until: Option<Instant>,
+    /// The entity the last target drain set, and the `target` command that set it (`None` for a
+    /// UI or v1 target, or an automatic one).
+    target_owner: Option<(u32, Option<std::sync::Arc<str>>)>,
+    /// A swing that qualifies, held for `RIPOSTE_HOLD` in case the target's riposte notice
+    /// follows it: native sends the riposte counter-hit before that notice.
+    attack_candidate: Option<AttackCandidate>,
     /// #492/#475 — same, for reaped opens (key = `merchant_id`; `fulfill_open` correlates on npc_id).
     reaped_open_keys: Vec<(u32, Instant)>,
     /// #492/#475 — cast has NO content correlation key (`fulfill_cast` keys only on `outcome.at`), so
@@ -703,7 +720,8 @@ impl ActionLoop {
             pending_cast: None,
             reaped_buy_keys: Vec::new(),
             untagged_buys: Vec::new(),
-            untagged_loot_ambiguous_until: None,
+            target_owner: None,
+            attack_candidate: None,
             reaped_open_keys: Vec::new(),
             cast_quarantine_until: None,
             inventory_slots,
@@ -912,12 +930,19 @@ impl ActionLoop {
         // Correlate BEFORE taking: a non-matching echo must leave the parked buy in place.
         let correlates = self.pending_buy.as_ref()
             .is_some_and(|pb| pb.merchant_id == echo_merchant && pb.slot == echo_slot);
-        if !correlates { return; }
+        self.untagged_buys.retain(|(_, sent)| sent.elapsed() < ECHO_QUARANTINE);
+        if !correlates {
+            // With no awaited buy of this key parked, the echo is a UI buy's: that buy is answered
+            // and can no longer share a later tagged buy's echo.
+            if let Some(i) = self.untagged_buys.iter().position(|(key, _)| *key == (echo_merchant, echo_slot)) {
+                self.untagged_buys.remove(i);
+            }
+            return;
+        }
         let pb = self.pending_buy.take().unwrap();
         // A tagged buy shares its echo key with any recent UI buy of the same merchant and slot,
         // and the echo has no token: it is the UI buy's as plausibly as this one's. Design A2.1
         // (and coordination, P3): neither is attributable, so the tagged buy is `unknown`.
-        self.untagged_buys.retain(|(_, sent)| sent.elapsed() < ECHO_QUARANTINE);
         if pb.command.is_some() {
             if let Some(i) = self.untagged_buys.iter().position(|(key, _)| *key == (echo_merchant, echo_slot)) {
                 self.untagged_buys.remove(i);
@@ -1478,6 +1503,7 @@ impl ActionLoop {
 
     pub(crate) fn tick_after_priority(&mut self, stream: &mut EqStream, gs: &mut GameState, priority_attack: bool) {
         stream.bind_command_actions(self.command.actions());
+        self.settle_attack_evidence(stream, gs);
         self.command.actions().set_zone_epoch(gs.zone_epoch);
         self.command.actions().set_player_dead(gs.is_player_dead() || gs.player_dead_since.is_some());
         let _action_scope = self.command.actions().drain_scope();
@@ -1568,18 +1594,15 @@ impl ActionLoop {
                 // flight, and a reply carries no corpse ID, so a tagged open inside that window
                 // cannot be attributed (design A2.1).
                 ServerAck::LootOpened { corpse_id, command_id: Some(command) }
-                    if self.untagged_loot_ambiguous_until.is_some_and(|until| Instant::now() < until) =>
+                | ServerAck::LootRefused { corpse_id, command_id: Some(command), .. }
+                    if gs.loot_reply_ambiguous() =>
                     settle_loot(corpse_id, Some(command), "unconfirmed", "attribution_ambiguous"),
                 ServerAck::LootOpened { corpse_id, command_id } =>
                     settle_loot(corpse_id, command_id, "confirmed", "corpse_opened"),
                 ServerAck::LootRefused { corpse_id, command_id, reason } =>
                     settle_loot(corpse_id, command_id, "refused", reason),
-                ServerAck::LootOpenTimedOut { corpse_id, command_id } => {
-                    if command_id.is_none() {
-                        self.untagged_loot_ambiguous_until = Some(Instant::now() + ECHO_QUARANTINE);
-                    }
-                    settle_loot(corpse_id, command_id, "unconfirmed", "loot_open_timeout")
-                }
+                ServerAck::LootOpenTimedOut { corpse_id, command_id } =>
+                    settle_loot(corpse_id, command_id, "unconfirmed", "loot_open_timeout"),
                 ServerAck::SpellMemorized { slot } =>
                     tracker.settle_held(Action::CombatMemSpell, mem_key(slot, MemorizeAction::Memorize), "confirmed", "spell_memorized"),
                 ServerAck::SpellUnmemorized { slot } =>
@@ -1977,6 +2000,7 @@ impl ActionLoop {
                 tracing::info!("EQ: target spawn_id={} REFUSED — not in the entity list", id);
             } else {
                 gs.set_target(id);
+                self.target_owner = Some((id, command_id.clone()));
                 stream.send_app_packet_with_command(OP_TARGET_MOUSE, &build_target_packet(id), command_id.as_ref());
                 stream.send_app_packet_with_command(OP_CONSIDER, &build_consider_packet(gs.player_id, id), command_id.as_ref());
                 tracing::info!("EQ: target spawn_id={} + consider", id);
@@ -2046,7 +2070,11 @@ impl ActionLoop {
     fn apply_attack_request(&mut self, stream: &mut EqStream, gs: &mut GameState, drain: eqoxide_command::AttackDrain) {
         if drain.on {
             self.send_auto_attack(stream, gs, true, drain.command.as_ref());
-            self.command.bind_attack_target(gs.target_id, gs.zone_epoch);
+            let target_name = gs.target_id.and_then(|id| gs.world.entities.get(&id)).map(|e| e.name.clone());
+            let target_command = self.target_owner.as_ref()
+                .filter(|(entity, _)| Some(*entity) == gs.target_id)
+                .and_then(|(_, command)| command.clone());
+            self.command.bind_attack_target(drain.command.as_ref(), gs.target_id, target_name, target_command, gs.zone_epoch);
             return;
         }
         // An explicit off is always sent, one packet per request and attributed to it, unless the
@@ -2064,47 +2092,89 @@ impl ActionLoop {
 
     /// Design A2.4 / B2 `attack`: the first `OP_Damage` that only the originating attack can have
     /// caused confirms it. Called right after the packet is applied, so the newest combat record
-    /// is this packet's. The swing must:
-    /// - come from self and land on the target bound when the on was sent, in the same zone;
-    /// - be melee (a spell landing is not an auto-attack swing); any melee outcome counts,
-    ///   a miss included, since the server only rolls a swing while attack is on;
-    /// - arrive after the on was acknowledged, so it cannot be an earlier swing still in flight;
-    /// - not be a riposte counter-hit, which native sends right after the target's riposte of
-    ///   the target's own attack (`DMG_RIPOSTED` from the target at self), attack on or not.
-    pub fn observe_damage(&self, stream: &EqStream, gs: &GameState, trace_n: Option<u64>) {
+    /// is this packet's. A swing qualifies only if it:
+    /// - comes from self and lands on the target bound when the on was sent, in the same zone;
+    /// - is an auto-attack weapon swing: damage type blunt (0), slash (1), hand-to-hand (4) or
+    ///   piercing (36) (`SkillDamageTypes`, eqemu:common/eq_constants.h@cd66dd0a6:824), no spell,
+    ///   and a known result. That excludes a damage shield (244-249), archery and special attacks; a miss
+    ///   counts, as the server only rolls a swing while attack is on;
+    /// - arrived at least `MIN_FIRST_SWING` after the on was ACKed. The server ACKs on receipt
+    ///   but rolls swings before it handles the packet in the same frame, so a swing that soon
+    ///   can belong to the previous attack; once handled, the attack timer starts at no less
+    ///   than `Combat:MinHastedDelay` (eqemu:zone/attack.cpp@cd66dd0a6:6738), and `Client::Process`
+    ///   rolls swings (eqemu:zone/client_process.cpp@cd66dd0a6:406) before it handles packets.
+    ///
+    /// A qualifying swing is held for `RIPOSTE_HOLD`: in `NPC::Attack`, `DoAttack` runs
+    /// `DoRiposte`, which sends self's counter-hit, before `Damage` sends the target's
+    /// `DMG_RIPOSTED` notice (eqemu:zone/attack.cpp@cd66dd0a6:2389-2408). A counter-hit is not
+    /// evidence that attack is on. The notice discards the held swing; while one is held, later
+    /// swings (a double riposte's second counter-hit) are not considered.
+    pub fn observe_damage(&mut self, stream: &EqStream, gs: &GameState, trace_n: Option<u64>) {
         use eqoxide_core::game_state::CombatResult;
         let Some(record) = gs.combat_records.back().filter(|record| record.trace_n == trace_n) else {
             return;
         };
         let wire = self.command.attack_wire();
-        let (true, Some(origin), Some(target), None) = (wire.on, wire.origin.as_ref(), wire.target, wire.confirmation.as_ref()) else {
+        let (true, Some(origin), Some(target), None) = (wire.on, wire.origin.clone(), wire.target, wire.confirmation.as_ref()) else {
+            self.attack_candidate = None;
             return;
         };
-        if record.source_id != gs.player_id || record.target_id != target || record.spell_id.is_some()
-            || record.result == CombatResult::Landed || record.zone_epoch != wire.zone_epoch
-            || gs.zone_epoch != wire.zone_epoch
+        if record.source_id == target && record.target_id == gs.player_id && record.result == CombatResult::Riposte {
+            self.attack_candidate = None;
+            return;
+        }
+        if self.attack_candidate.is_some() || record.source_id != gs.player_id || record.target_id != target
+            || record.spell_id.is_some() || !matches!(record.damage_type, 0 | 1 | 4 | 36)
+            || record.result == CombatResult::Other
+            || record.zone_epoch != wire.zone_epoch || gs.zone_epoch != wire.zone_epoch
         {
             return;
         }
-        let counter_hit = gs.combat_records.iter().rev().nth(1).is_some_and(|previous| {
-            previous.source_id == target && previous.target_id == gs.player_id
-                && previous.result == CombatResult::Riposte
-                && record.at.saturating_duration_since(previous.at) < Duration::from_secs(1)
-        });
-        if counter_hit {
-            return;
-        }
-        let Some(on_row) = self.command.actions().claim_slot(origin)
+        let Some(on_row) = self.command.actions().claim_slot(&origin)
             .and_then(|claim| claim.progress().1.first().copied())
         else {
             return;
         };
-        if !stream.acked_before(on_row, trace_n) {
+        if !stream.acked_before_by(on_row, trace_n, MIN_FIRST_SWING.as_millis() as u64) {
             return;
         }
-        // Attach the swing before the verdict, so the confirmed receipt lists it.
-        stream.own_inbound(Some(origin), trace_n);
-        self.command.confirm_attack(origin, target, record.id);
+        self.attack_candidate = Some(AttackCandidate {
+            origin, target, combat_id: record.id, trace_n, held_from: Instant::now(),
+        });
+    }
+
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub(crate) fn age_attack_candidate(&mut self, by: Duration) {
+        if let Some(candidate) = &mut self.attack_candidate {
+            candidate.held_from = candidate.held_from.checked_sub(by).unwrap_or(candidate.held_from);
+        }
+    }
+
+    /// Once per network tick: confirm a held swing that no riposte notice followed, and end the
+    /// originating attack's evidence window when its target changed or is gone.
+    pub(crate) fn settle_attack_evidence(&mut self, stream: &EqStream, gs: &GameState) {
+        let wire = self.command.attack_wire();
+        let (true, Some(origin), Some(target), None) = (wire.on, wire.origin.clone(), wire.target, wire.confirmation.as_ref()) else {
+            self.attack_candidate = None;
+            return;
+        };
+        if let Some(candidate) = self.attack_candidate.take() {
+            if candidate.origin != origin || candidate.target != target {
+                // Attack moved on; the held swing belongs to no current attack.
+            } else if candidate.held_from.elapsed() < RIPOSTE_HOLD {
+                self.attack_candidate = Some(candidate);
+            } else {
+                // Attach the swing before the verdict, so the confirmed receipt lists it.
+                stream.own_inbound(Some(&origin), candidate.trace_n);
+                self.command.confirm_attack(&origin, target, candidate.combat_id);
+                return;
+            }
+        }
+        let same_spawn = gs.world.entities.get(&target)
+            .is_some_and(|entity| Some(&entity.name) == wire.target_name.as_ref());
+        if self.attack_candidate.is_none() && (gs.target_id != Some(target) || !same_spawn) {
+            self.command.end_attack_window(&origin);
+        }
     }
 
     fn send_auto_attack(&mut self, stream: &mut EqStream, gs: &mut GameState, on: bool, command: Option<&std::sync::Arc<str>>) {

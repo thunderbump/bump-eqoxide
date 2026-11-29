@@ -1743,6 +1743,15 @@ pub struct GameState {
     /// `apply_loot_complete`'s branch 0 and `apply_money_on_corpse`'s stale-ack gate.
     pub loot_defensive_close_at: Option<std::time::Instant>,
 
+    /// Coordination, P1: an untagged (legacy) open timed out and its defensive close has not been
+    /// acked. While it is unacked the open's reply may still be in flight; once the server's
+    /// `OP_LootComplete` for the close arrives, it has already sent any reply to the open.
+    pub loot_untagged_open_unanswered: bool,
+    /// Coordination, P1: the defensive close of an unanswered untagged open was never acked, so
+    /// that open's reply may still arrive. A reply carries no corpse ID, so until this passes, a
+    /// reply cannot be attributed to a tagged loot (design A2.1).
+    pub loot_reply_ambiguous_until: Option<std::time::Instant>,
+
     /// Server echoes that settle a queued HTTP action (#347). Packet handlers are pure and cannot
     /// reach the action tracker, so they record the echo here and `ActionLoop::tick` drains it.
     pub server_acks: Vec<ServerAck>,
@@ -2083,6 +2092,9 @@ impl GameState {
         self.loot_end_requested_at = None;
         self.loot_queued_at = None;
         self.loot_defensive_close_at = None;
+        // A late reply from the departed zone's server cannot reach this zone's connection.
+        self.loot_untagged_open_unanswered = false;
+        self.loot_reply_ambiguous_until = None;
         // Both are HashMaps keyed by spawn id. Neither is HTTP-exposed; both feed behaviour.
         // `combat_anims` also keys the PLAYER's own id, which is the one id that does NOT change
         // across a zone line — so an un-cleared entry replays the departed zone's swing on the
@@ -2434,6 +2446,11 @@ impl GameState {
     /// returns (or rewards) come back separately as OP_ItemPacket on the cursor.
     pub fn clear_trade_slots(&mut self) {
         self.inventory.retain(|i| !(3000..=3007).contains(&i.slot));
+    }
+
+    /// Coordination, P1: whether a loot reply now could be an untagged open's late one.
+    pub fn loot_reply_ambiguous(&self) -> bool {
+        self.loot_reply_ambiguous_until.is_some_and(|until| std::time::Instant::now() < until)
     }
 
     pub fn remove_entity(&mut self, spawn_id: u32) {
@@ -4589,7 +4606,7 @@ pub(crate) mod tests {
             pet_id: _,
             pending_loot: _, loot_session_active: _, loot_confirmed: _, loot_current_corpse: _, loot_command_id: _,
             loot_last_activity: _, loot_end_requested_at: _, loot_queued_at: _,
-            loot_defensive_close_at: _,
+            loot_defensive_close_at: _, loot_untagged_open_unanswered: _, loot_reply_ambiguous_until: _,
             combat_anims: _, recent_attackers: _,
             task_offers: _,
 

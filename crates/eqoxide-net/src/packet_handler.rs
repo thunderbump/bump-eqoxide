@@ -3455,6 +3455,8 @@ fn apply_loot_complete(gs: &mut GameState) {
         gs.loot_session_active = false;
         gs.loot_confirmed = false;
         gs.loot_defensive_close_at = None;
+        // The server handles packets in order, so it sent any reply to the open before this.
+        gs.loot_untagged_open_unanswered = false;
         tracing::info!(
             "EQ: defensive OP_EndLootRequest acked for corpse_id={:?} — lock released, resuming queue (#414)",
             corpse_id
