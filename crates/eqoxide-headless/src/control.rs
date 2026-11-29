@@ -7,7 +7,7 @@ use axum::{
     http::{Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use eqoxide_net::packet_telemetry::SessionTrace;
@@ -20,6 +20,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
+
+#[path = "control_wait.rs"]
+mod wait;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -412,6 +415,7 @@ struct Shared {
     mutation: Mutex<()>,
     journal: Mutex<Journal>,
     changed: watch::Sender<u64>,
+    state_published: watch::Sender<u64>,
 }
 
 /// Clones share one journal and one action queue. A command ID is never reusable in a session:
@@ -458,6 +462,7 @@ impl Control {
             return Err("journal and event capacities must be positive".into());
         }
         let (changed, _) = watch::channel(0);
+        let (state_published, _) = watch::channel(0);
         Ok(Self {
             packet_trace: SessionTrace::new(started),
             shared: Arc::new(Shared {
@@ -469,6 +474,7 @@ impl Control {
                 event_capacity,
                 started,
                 changed,
+                state_published,
                 mutation: Mutex::new(()),
                 journal: Mutex::new(Journal {
                     zone_epoch: 0,
@@ -507,6 +513,10 @@ impl Control {
             .route("/v2/player/commands/:id", get(get_command).put(put_command))
             .route("/v2/player/events", get(get_events))
             .route("/v2/player/packets", get(get_packets))
+            .route(
+                "/v2/player/wait",
+                post(wait::post_wait).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+            )
             .layer(DefaultBodyLimit::max(16 * 1024))
             .layer(middleware::from_fn_with_state(self.clone(), authenticate))
             .with_state(self.clone())
@@ -539,6 +549,7 @@ impl Control {
         }
         journal.state = state;
         journal.revision += 1;
+        self.shared.state_published.send_replace(journal.revision);
         Ok(())
     }
 
@@ -643,6 +654,10 @@ impl Control {
 
     pub fn state(&self) -> Value {
         let journal = self.shared.journal.lock().unwrap();
+        self.state_locked(&journal, self.now_ms())
+    }
+
+    fn state_locked(&self, journal: &Journal, now_ms: u64) -> Value {
         let mut state = journal.state.clone();
         let object = state.as_object_mut().unwrap();
         object.insert("session".into(), json!(self.shared.session));
@@ -650,7 +665,7 @@ impl Control {
         object.insert("revision".into(), json!(journal.revision));
         object.insert("event_cursor".into(), json!(self.cursor(journal.sequence)));
         // The clock at read time, so no `*_at_ms` in a receipt or event can be newer than it.
-        object.insert("clock_ms".into(), json!(self.now_ms()));
+        object.insert("clock_ms".into(), json!(now_ms));
         let blocked = journal.inventory_uncertainty.as_ref()
             .filter(|block| block.claim.inventory_send() == InventorySend::Accepted);
         object.insert("transactions_blocked_until_relog".into(), json!(blocked.is_some()));

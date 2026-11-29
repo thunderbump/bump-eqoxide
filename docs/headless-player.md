@@ -83,6 +83,59 @@ A server disconnect, GM kick or 15 seconds of link silence can also end the sess
 | 6 | `logout_incomplete`, `signal_forced` |
 | 7 | `never_ready` |
 
+## Local control CLI
+
+`scripts/build-headless` builds `eqoxide-headless-ctl` beside `eqoxide-headless`. To start a
+client against a local server, use the following command.
+
+```bash
+eqoxide-headless-ctl launch --account /private/account.json --login 127.0.0.1:5999 \
+  --world-port 9000 --world-name "Local EQ" --world-host 127.0.0.1 \
+  --character Fixture --maps /private/native-maps --dir /private/fixture-run
+```
+
+The account file must have mode 0600 and contain `username` and `password`. Pass
+`--create JSON` to supply the optional character-creation object. An omitted `--dir` creates a
+private temporary directory. A supplied directory must be new or empty and private. The CLI
+uses mode 0700 for the run and pending directories and 0600 for every file it creates. The
+supervisor starts the sibling executable with `api_port: 0`. It checks the bound `API_PORT`
+against `EQOXIDE_READY`, saves readiness in `ready.json`, and saves the final `EQOXIDE_EXIT`
+record in `exit.json`. Launch prints the directory, bound port, session and initial zone epoch.
+The default launch deadline is 180000 ms. `--timeout-ms` overrides it. On timeout, the
+supervisor continues recording the run and the error includes its directory.
+
+Use `--dir DIR` on each of the following commands.
+
+| Command | Output |
+| --- | --- |
+| `state` | Current player snapshot |
+| `events --after CURSOR [--wait SECONDS]` | Event page, optionally long-polled |
+| `packets [--after N] [--limit N] [--opcode NAME] [--command ID] [--raw 0\|1]` | Packet trace page |
+| `command KIND [JSON]` | Command receipt with the admission event cursor |
+| `command --resume ID` | Receipt for the exact saved command |
+| `wait PREDICATE_JSON [--timeout-ms N]` | A5 wait response, default timeout 30000 ms |
+| `stop` | A6 exit record after SIGTERM, or the record already saved by the supervisor |
+
+A new command reads the current session and zone epoch and adds a random 64-bit hex suffix to
+the session to make its ID. The CLI saves the exact PUT body in `pending/ID.json` before sending.
+Up to three transport retries reuse the same ID and body, as does `--resume ID`. An API response
+ends the retry. Use the same ID after an uncertain transaction.
+
+`stop` checks both the recorded PID and its Linux process start time before signaling.
+It waits for the supervisor's exit record, which it also prints if the process already exited.
+The private run directory and all files stay on disk after stop, camp, and every other exit.
+It contains the account password and API token in `profile.json`. Remove the directory when
+you no longer need the run.
+
+Every public subcommand prints one JSON object. The CLI exits 0 for a successful API response,
+including all four wait results. Local usage errors exit 2, a gone process with no applicable
+record exits 3, and API, transport or supervisor errors exit 4. When launch finds an exit
+record before readiness, or stop finds one at any point, the record supplies the client's A6
+code from the [exit status table](#build-and-launch). For example, an observed `session_lost`
+exits 5 and an observed `never_ready` exits 7.
+
+The [Qeynos2 journey](headless-qeynos2-journey.md) shows how to sequence commands and waits.
+
 ## HTTP control
 
 Every route requires `Authorization: Bearer <control_token>`. There are no legacy mutation routes.
@@ -368,6 +421,45 @@ even though the client sends only its cleanup close and sends no item takes.
 A blocking outcome retains its block for the session. Late echoes cannot clear it. Use normal
 camp/save/relog to reconcile.
 
+### Wait for a predicate
+
+`POST /v2/player/wait` reads state, command receipts and buffered events. Send
+`{"timeout_ms":10000,"until":{"command":"walk-1","completed":true,"result":"arrived"}}`.
+The timeout must be an integer from 1 through 30000 ms. The wait route accepts JSON bodies
+up to 2 MiB. A predicate can use the following nodes.
+
+- `{"command":"ID","status":["confirmed","unknown"]}`, `{"command":"ID","terminal":true}`,
+  or `{"command":"ID","completed":true}`. Only `completed` accepts an optional `result` string.
+  A completion wait requires a terminal receipt with `completion_pending: false` and a recorded
+  completion. A different finished result, a terminal receipt that owes no completion, a
+  terminal status outside the requested statuses, or an unknown or expired ID is impossible.
+- `{"event":{"kind":"combat","target_id":123},"after":"SESSION:N"}`. Each supplied field
+  must equal the corresponding top-level event field. The cursor is exclusive. Omitting
+  `after` starts with events published after the request begins. A cursor from another
+  session is impossible. A cursor that fell behind the buffer causes a gap.
+- `{"state":{"pointer":"/self/position","within":{"point":[340,366],"radius":3}}}`.
+  The pointer uses JSON Pointer syntax. Supply one operator. `eq` and `ne` compare JSON
+  values of the same type. `lt`, `le`, `gt` and `ge` compare numbers.
+  `exists` takes a boolean and distinguishes a missing value from JSON null.
+  `within` compares numeric coordinate arrays using 2-D or 3-D distance as selected by the
+  length of `point`, including the radius boundary. A missing value or type mismatch makes
+  a comparison false, except for `exists`.
+- `{"all":[...]}` or `{"any":[...]}`, with at most 16 children per group and four levels
+  including the leaf. An all group is impossible if any child is impossible, then checks
+  for a gap, and is satisfied when every child is satisfied. An any group is satisfied
+  if any child is satisfied. Otherwise it stays pending while a child is pending, then
+  reports a gap if any child has one or impossible if every child is impossible.
+
+The endpoint re-evaluates on state publications and events. Each result returns HTTP 200 with
+`result` (`satisfied`, `impossible`, `timeout` or `gap`), `at_ms`, `state`, `cursor`,
+`matches`, and nullable `detail`. `matches` includes the satisfied command receipts and
+event payloads. Each entry has a JSON Pointer `path` to the leaf (the root is the empty
+string), plus `command` or `event`. An event match has its own `cursor`. Chain the next
+wait from that match's cursor to keep buffered events that arrived later. The top-level
+cursor names the newest event at evaluation. A gap adds `gap_after`, the exclusive cursor
+after which the buffer has lost events for the first leaf contributing the gap.
+Malformed predicates and future cursors for the current session return 400 `invalid_predicate`.
+
 ### Completions
 
 `goto`, `face` and `move_for` (design A2.6) are `applied_local` as soon as the controller takes
@@ -375,7 +467,7 @@ them, but what they did is known later. Their receipt then also owes a **complet
 
 - `completion_pending: true` appears on the receipt with its terminal status. When the completion
   is written it becomes `false`. Only these three operations carry the field; a script, and the
-  later wait endpoint, tell "terminal and running" (`true`) from "terminal and done" (`false`).
+  wait endpoint, tell "terminal and running" (`true`) from "terminal and done" (`false`).
 - `completion` is absent until written, then `{"result","at_ms",...}`. It is written exactly once
   and never changes; `status`, `reason` and `evidence` never change either.
 - A `command_completed` event carries `command_id` and the same `completion` object. Its wrapper
@@ -701,15 +793,15 @@ HTTP errors without a new receipt are listed under [HTTP control](#http-control)
 [outcome-sell]: ../crates/eqoxide-net/src/action_loop.rs#L1316
 [outcome-shop-end]: ../crates/eqoxide-net/src/action_loop.rs#L1389
 [outcome-sell-expire]: ../crates/eqoxide-net/src/action_loop.rs#L1288
-[outcome-poll]: ../crates/eqoxide-headless/src/control.rs#L704
-[outcome-fence]: ../crates/eqoxide-headless/src/control.rs#L545
-[outcome-retire]: ../crates/eqoxide-headless/src/control.rs#L959
-[outcome-admission]: ../crates/eqoxide-headless/src/control.rs#L1273
+[outcome-poll]: ../crates/eqoxide-headless/src/control.rs#L719
+[outcome-fence]: ../crates/eqoxide-headless/src/control.rs#L556
+[outcome-retire]: ../crates/eqoxide-headless/src/control.rs#L974
+[outcome-admission]: ../crates/eqoxide-headless/src/control.rs#L1288
 [outcome-step]: ../crates/eqoxide-headless/src/runtime.rs#L609
 [outcome-supersede]: ../crates/eqoxide-headless/src/runtime.rs#L461
 [outcome-halt]: ../crates/eqoxide-headless/src/runtime.rs#L569
 [outcome-goto]: ../crates/eqoxide-headless/src/runtime.rs#L162
-[outcome-validate]: ../crates/eqoxide-headless/src/control.rs#L181
+[outcome-validate]: ../crates/eqoxide-headless/src/control.rs#L184
 [outcome-face]: ../crates/eqoxide-headless/src/runtime.rs#L409
 [outcome-heading-send]: ../crates/eqoxide-net/src/action_loop.rs#L3709
 [outcome-tracker]: ../crates/eqoxide-headless/src/runtime.rs#L892

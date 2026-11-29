@@ -1,0 +1,169 @@
+//! Shell-facing client for the local headless process and its v2 control API.
+#[path = "ctl/api.rs"]
+mod api;
+#[path = "ctl/local.rs"]
+mod local;
+
+use std::{collections::BTreeMap, path::PathBuf, process::ExitCode};
+
+use serde_json::{json, Value};
+
+const USAGE: &str = "usage: eqoxide-headless-ctl <launch|command|wait|state|events|packets|stop>";
+
+type Result<T> = std::result::Result<T, Reply>;
+
+struct Reply {
+    code: u8,
+    body: Value,
+}
+
+impl Reply {
+    fn ok(body: Value) -> Self {
+        Self { code: 0, body }
+    }
+
+    fn error(code: u8, message: &str) -> Self {
+        Self {
+            code,
+            body: json!({"error":message}),
+        }
+    }
+}
+
+fn usage() -> Reply {
+    Reply::error(2, USAGE)
+}
+
+fn local_error(message: &str) -> Reply {
+    Reply::error(4, message)
+}
+
+fn gone() -> Reply {
+    Reply::error(3, "target process is gone")
+}
+
+fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    let Some(verb) = args.next() else {
+        return print(usage());
+    };
+    if verb == "__supervise" {
+        return match (args.next(), args.next()) {
+            (Some(dir), None) => ExitCode::from(local::supervise(PathBuf::from(dir))),
+            _ => ExitCode::from(2),
+        };
+    }
+
+    let args: Option<Vec<String>> = args.map(|arg| arg.into_string().ok()).collect();
+    let Some(args) = args else {
+        return print(usage());
+    };
+    let verb = verb.to_str().unwrap_or_default();
+    let reply = match run(verb, args) {
+        Ok(reply) | Err(reply) => reply,
+    };
+    print(reply)
+}
+
+fn print(reply: Reply) -> ExitCode {
+    println!("{}", reply.body);
+    ExitCode::from(reply.code)
+}
+
+fn run(verb: &str, args: Vec<String>) -> Result<Reply> {
+    let (allowed, positions): (&[&str], _) = match verb {
+        "launch" => (
+            &[
+                "account",
+                "login",
+                "world-port",
+                "world-name",
+                "world-host",
+                "character",
+                "maps",
+                "create",
+                "dir",
+                "timeout-ms",
+            ],
+            0..=0,
+        ),
+        "command" => (&["dir", "resume"], 0..=2),
+        "wait" => (&["dir", "timeout-ms"], 1..=1),
+        "state" | "stop" => (&["dir"], 0..=0),
+        "events" => (&["dir", "after", "wait"], 0..=0),
+        "packets" => (
+            &["dir", "after", "limit", "opcode", "command", "raw"],
+            0..=0,
+        ),
+        _ => return Err(usage()),
+    };
+    let mut args = Arguments::parse(args, allowed)?;
+    if !positions.contains(&args.positional.len()) {
+        return Err(usage());
+    }
+    if verb == "launch" {
+        return local::launch(args);
+    }
+    let dir = PathBuf::from(args.required("dir")?);
+    let info = local::Run::open(dir)?;
+    let mut reply = if verb == "stop" {
+        local::stop(&info.dir)
+    } else {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| local_error("cannot initialize the HTTP client"))?;
+        runtime.block_on(api::run(&info, verb, args))
+    }
+    .unwrap_or_else(|reply| reply);
+    info.credentials.redact(&mut reply.body);
+    Ok(reply)
+}
+
+struct Arguments {
+    flags: BTreeMap<String, String>,
+    positional: Vec<String>,
+}
+
+impl Arguments {
+    fn parse(args: Vec<String>, allowed: &[&str]) -> Result<Self> {
+        let mut flags = BTreeMap::new();
+        let mut positional = Vec::new();
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            if let Some(flag) = arg.strip_prefix("--") {
+                if !allowed.contains(&flag) || flags.contains_key(flag) {
+                    return Err(usage());
+                }
+                flags.insert(
+                    flag.to_owned(),
+                    args.next()
+                        .filter(|v| !v.starts_with("--"))
+                        .ok_or_else(usage)?,
+                );
+            } else {
+                positional.push(arg);
+            }
+        }
+        Ok(Self { flags, positional })
+    }
+
+    fn required(&mut self, name: &str) -> Result<String> {
+        self.flags
+            .remove(name)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(usage)
+    }
+
+    fn timeout(&mut self, default_ms: u64, max_ms: u64) -> Result<u64> {
+        self.flags
+            .remove("timeout-ms")
+            .map_or(Ok(default_ms), |value| {
+                value
+                    .parse()
+                    .ok()
+                    .filter(|ms| (1..=max_ms).contains(ms))
+                    .ok_or_else(usage)
+            })
+    }
+}
