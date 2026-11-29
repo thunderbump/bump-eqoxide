@@ -1128,7 +1128,7 @@ fn assert_refused_not_sent(session: &Session, id: &str, reason: &str) {
 /// network owner to send it.
 #[tokio::test]
 async fn attack_off_after_session_end_is_refused_at_admission() {
-    let session = Session::new().await;
+    let mut session = Session::new().await;
     session.host.finish_session(&session.gs);
     put_raw(&session, "late", json!({"kind":"attack_off"})).await;
     assert_refused_not_sent(&session, "late", "not_ready");

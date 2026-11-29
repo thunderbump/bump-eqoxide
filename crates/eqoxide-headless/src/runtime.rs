@@ -122,9 +122,20 @@ const GOTO_BLOCKED_MIN_PROGRESS: f32 = 0.5;
 /// Each physics step counts at most this much toward a goto's time (design A7).
 const GOTO_MAX_STEP_SECS: f32 = 0.05;
 /// How long a finished goto waits for the network owner's rest update before completing without.
+/// The clock restarts on every step the body is airborne, so it runs from the landing: no rest is
+/// sent in mid-air. An ordinary jump (31 u/s up, gravity 120 u/s²) is airborne for 0.52 s.
 const REST_UPDATE_WAIT: Duration = Duration::from_millis(1000);
-/// How long a `face` heading update waits for an unadopted correction to be adopted.
+/// The longest a rest wait follows an airborne body before completing without a rest update: a
+/// fall this long (from about 1 200 units at the 128 u/s terminal speed) is treated as lost.
+const REST_UPDATE_AIRBORNE_LIMIT: Duration = Duration::from_millis(10_000);
+/// How long a `face` heading update waits, in total, while a correction is unadopted.
 const FACE_CORRECTION_WAIT: Duration = Duration::from_millis(2000);
+/// How long a `face` heading update waits for anything else that holds it: a motion's stop flush
+/// still owed, or an airborne body (no zero-delta update is sent in mid-air).
+const FACE_HELD_LIMIT: Duration = Duration::from_millis(10_000);
+/// How long a heading update the network owner took may take to appear in the packet trace. It
+/// is recorded in the same network tick, so this only bounds a failure.
+const FACE_RECORD_LIMIT: Duration = Duration::from_millis(1000);
 
 /// A running `goto` (central-6ly1.4): a straight line to the goal through the controller's own
 /// movement and collision, timed in physics time.
@@ -182,15 +193,22 @@ struct RestWait {
     /// The newest owned position update when the goto ended: the rest is the first after it.
     after_n: u64,
     deadline: Instant,
+    /// The end of any wait for a landing: `REST_UPDATE_AIRBORNE_LIMIT` after the goto ended.
+    airborne_limit: Instant,
 }
 
 /// A `face` whose heading update has not been seen on the wire yet (central-6ly1.4).
 struct FaceWait {
     id: Arc<str>,
     heading: f32,
-    deadline: Instant,
-    /// The network owner took the request: it will be sent, so nothing can interrupt it now.
-    taken: bool,
+    /// Time spent queued while a correction was unadopted, and when that was last measured.
+    correction_wait: Duration,
+    measured_at: Instant,
+    /// `FACE_HELD_LIMIT` after the claim.
+    held_limit: Instant,
+    /// When the host first saw the network owner's take: it will be sent, so only
+    /// `FACE_RECORD_LIMIT` can end it now.
+    taken_at: Option<Instant>,
 }
 struct Host {
     control: Control,
@@ -225,8 +243,13 @@ struct Host {
     /// waiting for its heading update, and a jump for the next physics step.
     goto: Option<Goto>,
     rest_waits: Vec<RestWait>,
-    face: Option<FaceWait>,
+    /// Every face whose heading update has not been seen in the trace, oldest first. Only the last
+    /// can still be queued; earlier ones were taken by the network owner before a newer face.
+    faces: Vec<FaceWait>,
     jump: bool,
+    /// The session itself is ready (zone, link, geometry), whatever death says: a death while it
+    /// is still sends the running goto's stop.
+    link_ready: bool,
     /// What the last step saw, for completions written outside it (`halt`).
     dead_seen: bool,
     server_position: Value,
@@ -258,8 +281,9 @@ impl Host {
     }
 
     /// End a goto with `result`. `wait_rest` keeps the receipt owing until the network owner's
-    /// rest update after this end is known (or `REST_UPDATE_WAIT` lapses), through the existing
-    /// stop flush; otherwise the completion is written now with `rest_update: null`.
+    /// rest update after this end is in the packet trace (or the wait lapses), sent by the
+    /// existing stop flush, or, when that owes none, by a rest request; otherwise the completion
+    /// is written now with `rest_update: null`.
     fn finish_goto(
         &mut self,
         goto: Goto,
@@ -286,33 +310,34 @@ impl Host {
             return;
         }
         self.ending_motion = Some(goto.id.clone());
-        let owned = self.control.owned_position_updates(&goto.id);
-        // Already at rest and already told: the body stopped against something, the stop flush
-        // sent its rest during the goto, and nothing moved since. No further rest will come.
-        if let Some(last) = owned.last().filter(|row| {
-            row.reason.as_deref() == Some("rest")
-                && (row.position[0] - pos[0]).hypot(row.position[1] - pos[1]) <= 0.1
-        }) {
-            completion.insert("rest_update".into(), json!({"n": last.n, "seq": last.seq}));
-            self.complete(&goto.id, Value::Object(completion));
-            return;
-        }
+        // Only a rest sent after this end names it: the first owned rest after the newest owned
+        // update now, matched by owner and trace order, never by position.
+        let after_n = self.control.owned_position_updates(&goto.id).last().map_or(0, |row| row.n);
+        self.controller_slots.controller_view.lock().unwrap().rest_request = Some(goto.id.clone());
         self.rest_waits.push(RestWait {
-            after_n: owned.last().map_or(0, |row| row.n),
+            after_n,
             id: goto.id,
             completion,
             deadline: now + REST_UPDATE_WAIT,
+            airborne_limit: now + REST_UPDATE_AIRBORNE_LIMIT,
         });
     }
 
-    /// Write every waiting goto completion whose rest update is now on the wire, or whose wait
+    /// Write every waiting goto completion whose rest update is now in the trace, or whose wait
     /// lapsed.
     fn poll_rest_waits(&mut self, now: Instant) {
+        let airborne = self.body.as_ref().is_some_and(|body| body.airborne_start_z().is_some());
         for mut wait in std::mem::take(&mut self.rest_waits) {
-            let rest = self.control.owned_position_updates(&wait.id).into_iter()
-                .find(|row| row.n > wait.after_n && row.reason.as_deref() == Some("rest"));
-            if let Some(row) = rest {
-                wait.completion.insert("rest_update".into(), json!({"n": row.n, "seq": row.seq}));
+            let rest = self.owned_rest_after(&wait);
+            if airborne {
+                // The rest is owed on landing: the 1 s runs from there, within the airborne limit.
+                wait.deadline = wait.deadline.max((now + REST_UPDATE_WAIT).min(wait.airborne_limit));
+            }
+            if let Some(update) = rest {
+                wait.completion.insert("rest_update".into(), update);
+            } else if airborne && now >= wait.airborne_limit {
+                wait.completion.insert("rest_update".into(), Value::Null);
+                wait.completion.insert("rest_update_missing".into(), json!("airborne_beyond_10000_ms"));
             } else if now >= wait.deadline {
                 wait.completion.insert("rest_update".into(), Value::Null);
                 wait.completion.insert("rest_update_missing".into(), json!("no_rest_within_1000_ms"));
@@ -324,69 +349,96 @@ impl Host {
         }
     }
 
-    /// A readiness or zone loss cuts every rest wait short: nothing more will be sent for them.
-    fn abandon_rest_waits(&mut self, reason: &'static str) {
+    /// `{n, seq}` of the first rest owned by the waiting goto after its end, if sent.
+    fn owned_rest_after(&self, wait: &RestWait) -> Option<Value> {
+        self.control.owned_position_updates(&wait.id).into_iter()
+            .find(|row| row.n > wait.after_n && row.reason.as_deref() == Some("rest"))
+            .map(|row| json!({"n": row.n, "seq": row.seq}))
+    }
+
+    /// Cut every rest wait short with `missing` as the reason no rest is named, after a last look
+    /// at the trace. `superseded_by` names a movement command that started before the rest went
+    /// out, which keeps the body moving, so no stop reaches the wire.
+    fn abandon_rest_waits(&mut self, missing: &'static str, superseded_by: Option<&str>) {
+        if self.rest_waits.is_empty() {
+            return;
+        }
         for mut wait in std::mem::take(&mut self.rest_waits) {
-            wait.completion.insert("rest_update".into(), Value::Null);
-            wait.completion.insert("rest_update_missing".into(), json!(reason));
+            match self.owned_rest_after(&wait) {
+                Some(update) => {
+                    wait.completion.insert("rest_update".into(), update);
+                }
+                None => {
+                    wait.completion.insert("rest_update".into(), Value::Null);
+                    wait.completion.insert("rest_update_missing".into(), json!(missing));
+                    if let Some(by) = superseded_by {
+                        wait.completion.insert("superseded_by".into(), json!(by));
+                    }
+                }
+            }
             self.complete(&wait.id, Value::Object(wait.completion));
         }
+        self.controller_slots.controller_view.lock().unwrap().rest_request = None;
     }
 
-    /// End a waiting face with `completion` unless its update is already on its way, in which
-    /// case it completes `heading_sent` once the update is seen.
-    fn end_face(&mut self, completion: Value) {
-        let Some(mut face) = self.face.take() else { return };
-        let withdrawn = {
+    /// Settle every face. `heading_sent` once its owned update is in the trace. While its request
+    /// is still queued: `end` withdraws it; 2 s queued behind an unadopted correction ends it
+    /// `correction_pending`; 10 s held for anything else (a stop flush owed, an airborne body) ends
+    /// it `held_beyond_10000_ms`. A request gone from the slot that was never seen taken was cleared
+    /// unsent by zone entry: `zone_entry`. A taken request is sent: it waits for its packet, at most
+    /// 1 s, then `update_not_recorded`.
+    fn settle_faces(&mut self, now: Instant, end: Option<&Value>) {
+        for mut face in std::mem::take(&mut self.faces) {
+            let sent = self.control.owned_position_updates(&face.id).into_iter()
+                .find(|row| row.reason.as_deref() == Some("heading"));
             let mut view = self.controller_slots.controller_view.lock().unwrap();
-            let ours = view.heading_request.as_ref().is_some_and(|request| request.command == face.id);
-            if ours {
-                view.heading_request = None;
+            let ours = view.heading_request.as_ref().filter(|request| request.command == face.id).cloned();
+            if let Some(row) = sent {
+                if ours.is_some() {
+                    view.heading_request = None;
+                }
+                drop(view);
+                self.complete(&face.id, json!({"result":"heading_sent","heading":face.heading,
+                    "update":{"n":row.n,"seq":row.seq}}));
+                continue;
             }
-            ours && !face.taken
-        };
-        if withdrawn {
-            self.complete(&face.id, completion);
-        } else {
-            face.taken = true;
-            self.face = Some(face);
-            self.poll_face(Instant::now());
+            let interrupted = |reason: &str| Some(json!({"result":"interrupted","reason":reason}));
+            let completion = match ours {
+                Some(request) if request.taken || face.taken_at.is_some() => {
+                    let taken_at = *face.taken_at.get_or_insert(now);
+                    if now >= taken_at + FACE_RECORD_LIMIT { interrupted("update_not_recorded") } else { None }
+                }
+                Some(_) => {
+                    if view.correction_adopted != view.correction_issued {
+                        face.correction_wait += now.saturating_duration_since(face.measured_at);
+                    }
+                    face.measured_at = now;
+                    let completion = end.cloned()
+                        .or_else(|| (face.correction_wait >= FACE_CORRECTION_WAIT).then(|| interrupted("correction_pending")).flatten())
+                        .or_else(|| (now >= face.held_limit).then(|| interrupted("held_beyond_10000_ms")).flatten());
+                    if completion.is_some() {
+                        view.heading_request = None;
+                    }
+                    completion
+                }
+                // Not in the slot and never seen taken: zone entry cleared it unsent.
+                None if face.taken_at.is_none() => interrupted("zone_entry"),
+                None => {
+                    let taken_at = face.taken_at.expect("matched above");
+                    if now >= taken_at + FACE_RECORD_LIMIT { interrupted("update_not_recorded") } else { None }
+                }
+            };
+            drop(view);
+            match completion {
+                Some(completion) => self.complete(&face.id, completion),
+                None => self.faces.push(face),
+            }
         }
     }
 
-    /// Complete the waiting face once its owned heading update is in the packet trace, or end it
-    /// `interrupted` / `correction_pending` when it waited `FACE_CORRECTION_WAIT` unsent.
-    fn poll_face(&mut self, now: Instant) {
-        let Some(face) = self.face.as_mut() else { return };
-        let sent = self.control.owned_position_updates(&face.id).into_iter()
-            .find(|row| row.reason.as_deref() == Some("heading"));
-        if let Some(row) = sent {
-            let face = self.face.take().expect("checked above");
-            self.complete(&face.id, json!({"result":"heading_sent","heading":face.heading,
-                "update":{"n":row.n,"seq":row.seq}}));
-            return;
-        }
-        if face.taken || now < face.deadline {
-            return;
-        }
-        let withdrawn = {
-            let mut view = self.controller_slots.controller_view.lock().unwrap();
-            let ours = view.heading_request.as_ref().is_some_and(|request| request.command == face.id);
-            if ours {
-                view.heading_request = None;
-            }
-            ours
-        };
-        if withdrawn {
-            let face = self.face.take().expect("checked above");
-            self.complete(&face.id, json!({"result":"interrupted","reason":"correction_pending"}));
-        } else {
-            face.taken = true;
-        }
-    }
-
-    /// A new movement command supersedes the running move or goto, and a face still waiting for
-    /// its heading update (central-6ly1.4). The superseded motion owes no rest: the body moves on.
+    /// A new movement command supersedes the running move or goto, a goto still waiting for its
+    /// stop's rest (the new motion keeps the body moving, so that rest never goes out), and a face
+    /// still waiting for its heading update (central-6ly1.4).
     fn supersede_motion(&mut self, by: &str, now: Instant) {
         if let Some(motion) = self.motion.take() {
             self.complete(&motion.id, json!({"result":"superseded","by":by}));
@@ -396,7 +448,31 @@ impl Host {
             extra.insert("by".into(), json!(by));
             self.finish_goto(goto, "superseded", extra, now, false);
         }
-        self.end_face(json!({"result":"superseded","by":by}));
+        if !self.rest_waits.is_empty() {
+            self.abandon_rest_waits("superseded", Some(by));
+            self.ending_motion = None;
+        }
+        self.settle_faces(now, Some(&json!({"result":"superseded","by":by})));
+    }
+
+    /// Every receipt still owing a completion completes now: the session is ending, or the host
+    /// lost the zone or readiness. Moves and gotos end `interrupted` with `reason`; rest waits name
+    /// `reason` as the missing rest's cause; queued faces end `interrupted`.
+    fn complete_owing(&mut self, reason: &'static str, now: Instant) {
+        if let Some(motion) = self.motion.take() {
+            self.complete(&motion.id, json!({"result":"interrupted","reason":reason}));
+        }
+        if let Some(goto) = self.goto.take() {
+            let mut extra = serde_json::Map::new();
+            extra.insert("reason".into(), json!(reason));
+            self.finish_goto(goto, "interrupted", extra, now, false);
+        }
+        self.abandon_rest_waits(reason, None);
+        self.settle_faces(now, Some(&json!({"result":"interrupted","reason":reason})));
+        // A face its network owner took but never recorded is not coming now.
+        for face in std::mem::take(&mut self.faces) {
+            self.complete(&face.id, json!({"result":"interrupted","reason":reason}));
+        }
     }
 
     fn apply_completion(&mut self, done: Completion) {
@@ -433,12 +509,16 @@ impl Host {
     }
     /// No network owner will drain again: publish what it already settled, end every explicit off
     /// still queued as not sent, fence the rest, and close admission. Repeated calls are harmless.
-    fn finish_session(&self, gs: &GameState) {
+    fn finish_session(&mut self, gs: &GameState) {
         if std::panic::catch_unwind(AssertUnwindSafe(|| {
             self.settle_attack_offs(gs);
             self.abandon_attack_offs();
         })).is_err() {
             tracing::error!("could not recover attack-off evidence during session teardown");
+        }
+        // No step will run again: every owed completion is written before the session ends.
+        if std::panic::catch_unwind(AssertUnwindSafe(|| self.complete_owing("not_ready", Instant::now()))).is_err() {
+            tracing::error!("could not write owed completions during session teardown");
         }
         self.control.end_session("not_ready");
     }
@@ -468,28 +548,37 @@ impl Host {
             .publish_outcome(id, status, reason.map(str::to_owned), evidence);
     }
     fn halt(&mut self, reason: &str, command: Option<&str>) {
+        self.halt_inner(reason, command, false);
+    }
+    /// `keep_rest` leaves a death's goto stop flush running: its ending command, its window and
+    /// its rest wait stay, so the rest still goes out while the link is ready.
+    fn halt_inner(&mut self, reason: &str, command: Option<&str>, keep_rest: bool) {
         let motion = self.motion.take();
         let goto = self.goto.take();
-        let ending = self.ending_motion.take();
+        let ending = if keep_rest { None } else { self.ending_motion.take() };
         if motion.is_some() || goto.is_some() || ending.is_some() {
             let mut view = self.controller_slots.controller_view.lock().unwrap();
             view.active_motion_command = None;
-            view.position_commands = ipc::PositionCommands::None;
+            if !keep_rest {
+                view.position_commands = ipc::PositionCommands::None;
+            }
         }
         // A zone or readiness loss sends no rest: every completion is written now (A2.6).
         let interrupted = self.interruption(reason);
-        if let Some(motion) = motion {
+        if let Some(motion) = &motion {
             self.control
                 .publish_event(json!({"kind":"motion_stopped","id":motion.id.as_ref(),"reason":reason}));
-            self.complete(&motion.id, json!({"result":"interrupted","reason":interrupted}));
         }
-        if let Some(goto) = goto {
-            let mut extra = serde_json::Map::new();
-            extra.insert("reason".into(), json!(interrupted));
-            self.finish_goto(goto, "interrupted", extra, Instant::now(), false);
+        self.motion = motion;
+        self.goto = goto;
+        if keep_rest {
+            if let Some(motion) = self.motion.take() {
+                self.complete(&motion.id, json!({"result":"interrupted","reason":interrupted}));
+            }
+            self.settle_faces(Instant::now(), Some(&json!({"result":"interrupted","reason":interrupted})));
+        } else {
+            self.complete_owing(interrupted, Instant::now());
         }
-        self.abandon_rest_waits(interrupted);
-        self.end_face(json!({"result":"interrupted","reason":interrupted}));
         self.jump = false;
         self.attack_until = None;
         self.attack_start = None;
@@ -509,12 +598,28 @@ impl Host {
         self.observe(gs);
         if !ready {
             self.command.actions().fence_loot(if player_dead(gs) { "dead" } else { "not_ready" });
-            self.halt("not_ready", None);
-            return;
+            // A death while the session is still ready sends the running goto's stop: it ends
+            // `interrupted` / `dead` now, and the body keeps stepping, with no wish, until its
+            // rest is in the trace (or the wait lapses). Any other readiness loss sends nothing.
+            if self.dead_seen && self.link_ready {
+                if let Some(goto) = self.goto.take() {
+                    let mut extra = serde_json::Map::new();
+                    extra.insert("reason".into(), json!("dead"));
+                    self.finish_goto(goto, "interrupted", extra, now, true);
+                }
+                self.poll_rest_waits(now);
+            }
+            if self.dead_seen && self.link_ready && !self.rest_waits.is_empty() {
+                self.halt_inner("not_ready", None, true);
+            } else {
+                self.halt("not_ready", None);
+                return;
+            }
+        } else {
+            // Completions whose evidence reached the trace since the last step.
+            self.poll_rest_waits(now);
+            self.settle_faces(now, None);
         }
-        // Completions whose evidence reached the trace since the last step.
-        self.poll_rest_waits(now);
-        self.poll_face(now);
         if let Some((claim, reason)) = self.halt_on_claim.take() {
             let (state, packets) = claim.progress();
             match state {
@@ -666,6 +771,7 @@ impl Host {
             view.position_commands.include(self.ending_motion.take().as_ref());
         }
         view.pos = body.pos;
+        view.airborne = body.airborne_start_z().is_some();
         view.heading = self.heading;
         view.initialized = true;
         view.publish_disclosures(body.disclosures());
@@ -965,18 +1071,22 @@ impl Host {
                     self.control.poll_claims(now);
                     return;
                 }
-                self.end_face(json!({"result":"superseded","by":id}));
+                // A queued older face is superseded; one the network owner already took is sent
+                // and still completes `heading_sent` when its packet appears.
+                self.settle_faces(now, Some(&json!({"result":"superseded","by":id})));
                 self.heading = heading;
                 {
                     let mut view = self.controller_slots.controller_view.lock().unwrap();
                     view.heading = heading;
-                    view.heading_request = Some(ipc::HeadingRequest { command: id.as_str().into(), heading });
+                    view.heading_request = Some(ipc::HeadingRequest { command: id.as_str().into(), heading, taken: false });
                 }
-                self.face = Some(FaceWait {
+                self.faces.push(FaceWait {
                     id: id.as_str().into(),
                     heading,
-                    deadline: now + FACE_CORRECTION_WAIT,
-                    taken: false,
+                    correction_wait: Duration::ZERO,
+                    measured_at: now,
+                    held_limit: now + FACE_HELD_LIMIT,
+                    taken_at: None,
                 });
                 claim.finish();
                 let _ = self.control.publish_outcome_owing(&id, Status::AppliedLocal,
@@ -1242,9 +1352,9 @@ impl Host {
                         self.control.mailbox_enqueued(&id);
                         if camp {
                             self.control.start_lifecycle(&id);
-                            if explicit_camp {
-                                self.halt_on_claim = Some((claim.clone(), "camp"));
-                            }
+                            // Both an explicit camp and a `say "/camp"` that starts one sit the
+                            // player: either interrupts motion once its packets are sent.
+                            self.halt_on_claim = Some((claim.clone(), "camp"));
                         }
                         self.action_ids.insert(context.id(), id);
                     }
@@ -1603,6 +1713,7 @@ impl Host {
         let dead = player_dead(gs);
         self.control.set_dead(dead);
         if !ready { self.control.set_ready(false); }
+        self.link_ready = ready;
         self.step(&gs, col.as_deref(), ready && !dead, now, dt);
         self.update_knowledge(&gs);
         // A completion that arrived during this tick is applied before the publish, after the fences.
@@ -1729,7 +1840,8 @@ async fn run_bound(
         published_position: None,
         goto: None,
         rest_waits: Vec::new(),
-        face: None,
+        faces: Vec::new(),
+        link_ready: false,
         jump: false,
         dead_seen: false,
         server_position: Value::Null,
@@ -2067,7 +2179,7 @@ mod tests {
 
     #[test]
     fn finish_session_closes_a_poisoned_journal() {
-        let host = host();
+        let mut host = host();
         host.control.poison_journal();
         host.finish_session(&GameState::new());
         assert!(host.control.is_closed());
@@ -2185,7 +2297,8 @@ mod tests {
         published_position: None,
         goto: None,
         rest_waits: Vec::new(),
-        face: None,
+        faces: Vec::new(),
+        link_ready: false,
         jump: false,
         dead_seen: false,
         server_position: Value::Null,
@@ -2553,7 +2666,8 @@ mod transaction_admission_tests {
         published_position: None,
         goto: None,
         rest_waits: Vec::new(),
-        face: None,
+        faces: Vec::new(),
+        link_ready: false,
         jump: false,
         dead_seen: false,
         server_position: Value::Null,

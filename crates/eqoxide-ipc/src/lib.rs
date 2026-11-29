@@ -115,6 +115,11 @@ pub struct HeadingRequest {
     pub command: Arc<str>,
     /// EQ-CCW degrees, the convention of [`ControllerView::heading`].
     pub heading: f32,
+    /// Set by the net streamer, under the view lock, when it takes the request for its send. A
+    /// taken request is never sent twice and is no longer the host's to withdraw; it stays in the
+    /// slot until the host has seen its packet, a newer request replaces it, or zone entry clears
+    /// it.
+    pub taken: bool,
 }
 
 /// A snapshot of the controller the render thread republishes for the net thread to stream to the
@@ -162,6 +167,19 @@ pub struct ControllerView {
     /// this heading, owned by `command`. The host withdraws it, under the same lock, when it gives
     /// up waiting, so the update is either sent or withdrawn, never both.
     pub heading_request: Option<HeadingRequest>,
+    /// A finished `goto` that owes the server a stop (central-6ly1.4). When no rest is owed by the
+    /// stop flush (the body was already at rest and told), the streamer sends one rest now, owned
+    /// by this command, on the same terms as any rest: not in mid-air and not while a correction is
+    /// unadopted. Any rest sent clears it. The host clears it when the zone or readiness is lost.
+    pub rest_request: Option<Arc<str>>,
+    /// The body is in an airborne stretch: jumping, hopping or falling. It is the controller's
+    /// own airborne tracking (`CharacterController::airborne_start_z().is_some()`), so it is
+    /// false on the ground and also while swimming, climbing or levitating, which end the
+    /// stretch. While it is true the net streamer sends no rest update: a zero-delta, animation-0
+    /// update says "standing here", which is false in mid-air (central-6ly1.4). Moving updates go
+    /// on at their throttle. A publisher that does not set it (the graphical client) leaves it
+    /// false and keeps the old behaviour.
+    pub airborne: bool,
     /// Server corrections the net streamer has handed to `ControllerSlots::pos_correction`,
     /// counted under this view's lock before the slot is written (net thread only).
     pub correction_issued: u64,
@@ -2506,6 +2524,7 @@ impl ControllerSlots {
         view.position_commands = PositionCommands::None;
         // A departed zone's heading request owes the new zone nothing.
         view.heading_request = None;
+        view.rest_request = None;
         if view.zone_epoch.is_some() { view.initialized = false; }
         view.invalidate_disclosures();
         // #925: the relocation really happened, so it still counts — but its destination named a

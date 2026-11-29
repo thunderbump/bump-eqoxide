@@ -1287,3 +1287,17 @@ fn stop_cancels_an_unclaimed_goto() {
         (CommandStatus::Refused, Some("superseded_by_safety_command")));
     assert_eq!(receipt.completion_pending, None);
 }
+
+/// PR #18 round 1, finding 7 (backstop): the session's end completes any receipt still owing,
+/// whatever the host kept track of.
+///
+/// MUTATION CHECK: drop the owing loop from `end_session` → RED.
+#[test]
+fn the_session_end_completes_every_owing_receipt() {
+    let control = control(10, 1000);
+    owing(&control, "walk");
+    control.end_session("not_ready");
+    let receipt = control.command("walk").unwrap();
+    assert_eq!(receipt.completion_pending, Some(false));
+    assert_eq!(receipt.completion.unwrap()["reason"], "not_ready");
+}

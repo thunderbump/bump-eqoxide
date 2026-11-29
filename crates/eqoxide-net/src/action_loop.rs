@@ -3700,10 +3700,22 @@ impl ActionLoop {
         // at the same position, so the heading update replaces it. It is taken under the view lock
         // only while no correction waits for adoption, so the host, which withdraws it under the
         // same lock, sees it either still queued or taken for this send.
-        let heading = if unadopted || self.last_sent_moving || self.stepped_since_send {
+        let rest_pending = self.last_sent_moving || self.stepped_since_send;
+        let heading = if unadopted || view.airborne || rest_pending {
             None
         } else {
-            self.controller.controller_view.lock().unwrap().heading_request.take()
+            let mut live = self.controller.controller_view.lock().unwrap();
+            live.heading_request.as_mut().filter(|request| !request.taken).map(|request| {
+                request.taken = true;
+                request.clone()
+            })
+        };
+        // A finished goto's stop, when the stop flush owes none: one rest now, owned by it.
+        let rest_now = at_rest && rest_owed && !view.airborne;
+        let forced_rest = if heading.is_some() || rest_now || unadopted || view.airborne || rest_pending {
+            None
+        } else {
+            self.controller.controller_view.lock().unwrap().rest_request.take()
         };
         if let Some(request) = heading {
             // The current position, zero delta, animation 0: only the heading changes.
@@ -3713,14 +3725,27 @@ impl ActionLoop {
             self.send_position_update(stream, gs, pos, pos, request.heading, Heading, commands);
             self.last_pos_send = Instant::now();
             self.last_sent_pos = pos;
-        } else if at_rest && rest_owed {
-            // `from == to`: zero delta and animation 0, the native "standing here" update.
+        } else if rest_now {
+            // `from == to`: zero delta and animation 0, the native "standing here" update. Never in
+            // mid-air (central-6ly1.4): while the controller's airborne tracking is set (a jump, a
+            // hop or a fall; not swimming, climbing or levitating), the rest stays owed and goes out
+            // on the first resting step after landing.
             use eqoxide_core::game_state::PositionSendReason::Rest;
             let mut commands = std::mem::take(&mut self.position_commands);
             commands.include(view.active_motion_command.as_ref());
             if self.last_sent_moving {
                 commands.merge(self.last_position_commands.clone());
             }
+            self.send_position_update(stream, gs, pos, pos, view.heading, Rest, commands);
+            self.last_pos_send = Instant::now();
+            self.last_sent_pos = pos;
+            // This rest is the stop a finished goto asked for, if it asked.
+            self.controller.controller_view.lock().unwrap().rest_request = None;
+        } else if let Some(command) = forced_rest {
+            // It closes the window like any rest, so the window's attribution ends here too.
+            use eqoxide_core::game_state::PositionSendReason::Rest;
+            let mut commands = std::mem::take(&mut self.position_commands);
+            commands.include(Some(&command));
             self.send_position_update(stream, gs, pos, pos, view.heading, Rest, commands);
             self.last_pos_send = Instant::now();
             self.last_sent_pos = pos;
@@ -5049,7 +5074,7 @@ mod tests {
     fn request_heading(nav: &ActionLoop, command: &str, heading: f32) {
         let mut view = nav.controller.controller_view.lock().unwrap();
         view.heading = heading;
-        view.heading_request = Some(eqoxide_ipc::HeadingRequest { command: command.into(), heading });
+        view.heading_request = Some(eqoxide_ipc::HeadingRequest { command: command.into(), heading, taken: false });
     }
 
     /// central-6ly1.4: a heading request goes out on the next tick, inside the 280 ms spacing and
@@ -5070,7 +5095,10 @@ mod tests {
         let sent = last_send(&nav).expect("sent at once");
         assert_eq!((sent.reason, sent.heading, sent.delta, sent.animation, sent.pos),
             (PositionSendReason::Heading, 90.0, [0.0; 3], 0, [3.0, 4.0, 0.0]));
-        assert!(nav.controller.controller_view.lock().unwrap().heading_request.is_none(), "taken");
+        assert!(nav.controller.controller_view.lock().unwrap().heading_request.as_ref().is_some_and(|r| r.taken),
+            "marked taken, left for the host to settle");
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().seq, sent.seq, "a taken request is never sent twice");
         let rows = trace.page(0, 10, Some("OP_CLIENT_UPDATE"), Some("face")).packets;
         assert_eq!(rows.len(), 1, "owned by the face");
         assert_eq!(drain_client_updates(&peer).await.len(), 1);
@@ -5127,6 +5155,71 @@ mod tests {
         assert_eq!(trace.page(0, 10, Some("OP_CLIENT_UPDATE"), Some("move")).packets.len(), 2);
     }
 
+    /// central-6ly1.4 (PR #18 round 1): no rest update in mid-air. While the view says airborne,
+    /// a resting step sends no rest; moving updates go on at their throttle; the first resting step
+    /// after the landing sends the owed rest. A heading request waits too.
+    ///
+    /// MUTATION CHECKS: drop `!view.airborne` from the rest branch → RED; drop `view.airborne` from
+    /// the heading guard → RED.
+    #[tokio::test]
+    async fn no_rest_or_heading_update_is_sent_while_airborne() {
+        use eqoxide_core::game_state::PositionSendReason;
+        let (mut stream, _peer, mut nav, mut gs) = rest_fixture([0.0; 3]).await;
+        nav.last_pos_send = Instant::now() - Duration::from_millis(300);
+        nav.controller.controller_view.lock().unwrap().airborne = true;
+        publish_step(&nav, [0.0, 0.0, 3.0]);
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Moving, "the arc streams");
+        publish_step(&nav, [0.0, 0.0, 3.0]); // the apex: a resting step
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Moving, "no rest at the apex");
+        request_heading(&nav, "face", 90.0);
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Moving, "the heading waits");
+        nav.controller.controller_view.lock().unwrap().airborne = false;
+        publish_step(&nav, [0.0, 0.0, 0.0]); // the landing step moves
+        nav.stream_position(&mut stream, &mut gs);
+        publish_step(&nav, [0.0, 0.0, 0.0]); // and the next one rests
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Rest, "the rest on landing");
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Heading, "then the heading");
+
+        // Airborne with nothing owed (a body dropped from rest): the heading still waits.
+        let (mut stream, _peer, mut nav, mut gs) = rest_fixture([0.0; 3]).await;
+        nav.controller.controller_view.lock().unwrap().airborne = true;
+        request_heading(&nav, "face", 90.0);
+        nav.stream_position(&mut stream, &mut gs);
+        assert!(last_send(&nav).is_none(), "no zero-delta heading update in mid-air");
+    }
+
+    /// PR #18 round 1: a finished goto whose stop the flush does not owe asks for one rest. It is
+    /// sent once, owned by the goto, and not in mid-air; a rest the flush sends anyway clears it.
+    ///
+    /// MUTATION CHECKS: drop the forced-rest branch → RED; send it while airborne → RED.
+    #[tokio::test]
+    async fn a_rest_request_sends_one_owned_rest_when_none_is_owed() {
+        use crate::{packet_telemetry::SessionTrace, transport::with_packet_trace};
+        use eqoxide_core::game_state::PositionSendReason;
+        let trace = SessionTrace::new(Instant::now());
+        let (mut stream, _peer, mut nav, mut gs) =
+            with_packet_trace(trace.clone(), rest_fixture([0.0; 3])).await;
+        nav.last_pos_send = Instant::now();
+        {
+            let mut view = nav.controller.controller_view.lock().unwrap();
+            view.rest_request = Some("goto".into());
+            view.airborne = true;
+        }
+        nav.stream_position(&mut stream, &mut gs);
+        assert!(last_send(&nav).is_none(), "not in mid-air");
+        nav.controller.controller_view.lock().unwrap().airborne = false;
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(last_send(&nav).unwrap().reason, PositionSendReason::Rest);
+        nav.stream_position(&mut stream, &mut gs);
+        assert_eq!(trace.page(0, 10, Some("OP_CLIENT_UPDATE"), Some("goto")).packets.len(), 1, "once");
+        assert!(nav.controller.controller_view.lock().unwrap().rest_request.is_none());
+    }
+
     /// central-6ly1.4: zone entry drops a departed zone's heading request.
     ///
     /// MUTATION CHECK: drop the clear from `begin_zone_in` → RED.
@@ -5134,9 +5227,11 @@ mod tests {
     fn zone_entry_drops_a_heading_request() {
         let nav = new_loop();
         request_heading(&nav, "face", 90.0);
+        nav.controller.controller_view.lock().unwrap().rest_request = Some("goto".into());
         let mut gs = GameState::new();
         nav.controller.begin_zone_in(&mut gs);
         assert!(nav.controller.controller_view.lock().unwrap().heading_request.is_none());
+        assert!(nav.controller.controller_view.lock().unwrap().rest_request.is_none(), "nor a rest request");
     }
 
     /// One CPU physics step published at `pos`.

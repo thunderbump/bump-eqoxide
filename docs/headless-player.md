@@ -384,15 +384,27 @@ them, but what they did is known later. Their receipt then also owes a **complet
   until its completion is written: with 64 receipts live or owing, the 65th ordinary command gets
   503 `live_command_limit` ([HTTP control](#http-control)).
 - A refused operation owes none. `jump` owes none.
-- An interruption's completion (a zone or readiness fence, death, a lifecycle start, supersession,
-  a stop) is written by the host in the tick of its cause. The one exception is a `goto` that owes
-  its rest update (below): it ended in that tick, and its completion follows once the rest update
-  is known, within 1 s.
+- An interruption's completion (a zone or readiness fence, a lifecycle start, supersession, a stop)
+  is written by the host in the tick of its cause, **except a completion that must name a packet.**
+  A goto's completion names its rest update, and a face's names its heading update. It is written
+  once that packet is in the trace, so it may trail its cause by a bounded wait. The motion
+  itself always ended in the tick of the cause. When the packet never came, `rest_update` is null
+  and `rest_update_missing` says why (below).
+- When the session ends, by any path including host teardown, every receipt still owing completes:
+  a move, goto or face `interrupted` / `not_ready`, a goto waiting for its rest with
+  `rest_update_missing: "not_ready"`. The control journal completes any receipt the host lost track
+  of the same way.
 
 `move_for` completions: `expired`; `stopped` with `by` (the stop's ID); `superseded` with `by` (the
 later `move_for` or `goto`); `interrupted` with `reason` `sit`, `dead`, `zone_entry`, `not_ready` or
-`camp`. The `motion_expired` and `motion_stopped` events are unchanged and are published for
-`move_for` only.
+`camp`. `camp` covers both an explicit `camp` and a `say "/camp"` that starts one. The
+`motion_expired` and `motion_stopped` events are unchanged and are published for `move_for` only.
+
+**Clocks.** `move_for` runs on the host's wall clock and `goto` on physics time. `move_for` is a
+dead-man lease of at most 2 s: it must end that long after its claim even if the host stalls, so
+the body never runs on after a caller goes silent. Its shipped timing is also part of the routine
+census. A goto lasts up to 120 s, and its rules measure movement, which happens only on physics
+steps. A host stall therefore neither shortens a goto nor ends it `blocked` (design A7).
 
 #### `goto`
 
@@ -429,26 +441,39 @@ Obstacles:
 
 A server correction is counted in `corrections`, and steering resumes from the corrected position.
 The `blocked` window restarts there, so the progress the correction erased does not end the goto.
+Under continuous corrections (each within 1 s of the last) a goto therefore never reports
+`blocked`. It ends `timeout`, with a high `corrections` count.
 
 Every goto completion carries `result`, `at_ms`, `final_position` (the local body position),
 `distance_2d`, `dz` (body z minus goal z, or null without `z`), `elapsed_ms` (physics time),
-`corrections`, `fell` (true when the body dropped more than STEP_UP below where it left the ground,
-by the controller's airborne tracking), `server_position` (the state's `self.server_position` at
-that moment, or null) and `rest_update`. `stopped` and `superseded` add `by`, `interrupted` adds
-`reason`, and `blocked` adds `progress` (the 2-D distance gained over the window, which can be
-negative).
+`corrections`, `fell` (true when, during the goto, the body dropped more than STEP_UP below where
+its airborne stretch began, by the controller's airborne tracking), `server_position` (the state's
+`self.server_position` at that moment, or null) and `rest_update`. `stopped` and `superseded` add
+`by`, `interrupted` adds `reason`, and `blocked` adds `progress` (the 2-D distance gained over the
+window, which can be negative).
 
-`rest_update` is `{n, seq}` of the owned rest `OP_CLIENT_UPDATE` sent when the goto stopped: `n` is
-its row in the [packet trace](#packet-trace) and `seq` that row's `fields.sequence`. Every end
-except a zone or readiness loss, death and supersession goes through the existing stop flush
-([Self-position updates](#self-position-updates)), so the server sees a stop. The completion is
-written once that rest update is in the trace. When the body was already at rest and that rest was
-sent during the goto (stopped against a wall, then `blocked`), it names that row. If none arrives
-within 1 s, `rest_update` is null and `rest_update_missing` is `no_rest_within_1000_ms`; if a zone or
-readiness loss or death cuts the wait short, `rest_update_missing` names it (`zone_entry`,
-`not_ready` or `dead`). A zone or readiness loss, death and supersession write `rest_update: null`
-at once without `rest_update_missing`: no rest is owed (the body is fenced, or moves on). A goal
-already within tolerance moves nothing: no rest update is sent for it and `rest_update` is null.
+**`rest_update`** is `{n, seq}` of the owned rest `OP_CLIENT_UPDATE` sent after the goto ended: `n`
+is its row in the [packet trace](#packet-trace) and `seq` that row's `fields.sequence`. It is
+matched by owner and trace order: the first rest owned by the goto with an `n` above every update
+the goto owned when it ended, never by position. Which ends send a rest:
+
+| End | Rest update | Completion written |
+| --- | --- | --- |
+| `arrived`, `arrived_z_mismatch`, `blocked`, `timeout`, `stopped`, `interrupted` / `sit` or `camp` | Sent through the stop flush. When the flush owes none (the body was already at rest and said so, as against a wall), the end asks for one more rest, owned by the goto | When the rest is in the trace |
+| `interrupted` / `dead` while the zone and link are still ready | The same: the body keeps stepping, with no wish, until the rest is sent | When the rest is in the trace |
+| `interrupted` / `zone_entry` or `not_ready`, and death after readiness is lost | None: the session is fenced | At once, `rest_update: null` |
+| `superseded` | None: the new motion keeps the body moving | At once, `rest_update: null` |
+| Already within tolerance at the claim (`arrived` at once) | None. This is the accepted no-motion exception: nothing moved, so no stop is owed | At once, `rest_update: null` |
+
+The wait is 1 s from the end, or from the landing when the body is airborne (below), at most 10 s
+in the air. Without a rest, `rest_update` is null and `rest_update_missing` says why:
+
+- `no_rest_within_1000_ms`: the wait lapsed;
+- `airborne_beyond_10000_ms`: the body was still airborne 10 s after the end;
+- `superseded`, with `superseded_by`: a `goto` or `move_for` started before the rest went out. A
+  stop and a new movement command in the same tick are the usual case. The new motion keeps the
+  body moving, so the stop never reaches the wire and the first goto says so;
+- `zone_entry`, `not_ready` or `dead`: that loss cut the wait short.
 
 A goto 10 units east with the default tolerance, from the census session
 (`runtime_census_tests`). It stops on entering the tolerance, 1.6 units short:
@@ -459,22 +484,52 @@ A goto 10 units east with the default tolerance, from the census session
  "server_position":null}
 ```
 
+#### No rest update in mid-air
+
+A rest update says "standing here" with zero delta and animation 0, so none is sent while the body
+is airborne. **The gate is the controller's airborne tracking**
+(`CharacterController::airborne_start_z().is_some()`, published as the controller view's
+`airborne`). It is set from the step where a jump, an auto-hop or a fall leaves the ground until
+the landing. It is not "off the ground": swimming, climbing and levitating end the airborne
+stretch, so a swimmer at rest still sends its rest. A teleport or server correction also ends it,
+so a body dropped by one is not airborne. While airborne:
+
+- position updates go on as `moving` at the usual 280 ms throttle, so the server sees the arc;
+- the rest a motion owes, and a face's heading update, wait. The first resting step after the
+  landing sends the rest;
+- a goto that ends, or is stopped, in the air waits for that landing rest and names it. The 1 s
+  wait restarts on every airborne step, so it runs from the landing. An ordinary jump (31 u/s up,
+  gravity 120 u/s²) is in the air 0.52 s and rises 4 units. A fall from 190 units takes about
+  2 s, and its goto completes about 1 s after landing. A body still in the air 10 s after the end
+  (about 1 200 units at the 128 u/s terminal speed) completes with `airborne_beyond_10000_ms`.
+
+On the ground nothing changes: a grounded rest goes out exactly when it did before.
+
 #### `face` and `jump`
 
 `face` turns the controller at once (`applied_local`, evidence `{"kind":"controller_heading",
 "heading"}`) and queues one heading-only position update: the current position, zero delta,
 animation 0, the new heading, reason `heading`, owned by the face. It bypasses the 280 ms rest
-spacing. It waits behind a motion's own stop flush, and while a server correction is unadopted it
-waits for adoption, for at most 2 s. Completions:
+spacing. It waits behind a motion's own stop flush, an airborne body, and an unadopted server
+correction. Completions:
 
 - `heading_sent` with `heading` and `update: {n, seq}` of the owned update. It proves the update
   was sent, not that the server applied it;
-- `superseded` with `by`: a newer face, or a `goto` or `move_for` that starts while the update waits;
-- `interrupted` with `reason` `correction_pending` (2 s unsent), `not_ready`, `zone_entry` or
-  `dead`.
+- `superseded` with `by`: a newer face, or a `goto` or `move_for` that starts while the update is
+  still queued. Once the network owner has taken an update it is sent, and that face completes
+  `heading_sent`, even if a newer face follows;
+- `interrupted` with `reason`:
+  - `correction_pending`: queued 2 s in total behind an unadopted correction;
+  - `held_beyond_10000_ms`: queued 10 s for any other reason (a stop flush owed, a long fall);
+  - `zone_entry`: the zone entry cleared it before it was sent;
+  - `not_ready`, `dead`: the session lost readiness, or the player died, before it was sent;
+  - `update_not_recorded`: the network owner took it, but its packet was not in the trace within
+    1 s. It is recorded in the same network tick, so this is a failure bound, not a wait.
 
 `jump` sets the controller's jump for the next physics step (`applied_local`, evidence
 `{"kind":"controller_jump"}`) and owes no completion. Its position updates belong to no command.
+On the wire it sends moving updates through its arc and one rest on landing. No rest is sent at
+the apex.
 
 ### Terminal outcomes by operation
 
@@ -503,16 +558,21 @@ window. See [Which unknown outcomes require relog](#which-unknown-outcomes-requi
 | `goto` (completion) | `timeout` | Physics time reached `timeout_ms` | — | No | [Goto rules][outcome-goto] |
 | `goto` (completion) | `stopped`, with `by` | A `stop` claimed; waits for the rest update | — | No | [Dispatch][outcome-dispatch] |
 | `goto` (completion) | `superseded`, with `by` | A later `goto` or `move_for` claimed; `rest_update: null` | — | No | [Supersession][outcome-supersede] |
-| `goto` (completion) | `interrupted`, with `reason` `sit`, `camp` | Sit or camp claim sent; waits for the rest update | — | No | [Host step][outcome-step] |
-| `goto` (completion) | `interrupted`, with `reason` `dead`, `zone_entry`, `not_ready` | Death, zone entry, readiness loss; `rest_update: null` at once | — | No | [Halt][outcome-halt] |
+| `goto` (completion) | `interrupted`, with `reason` `sit`, `camp` | Sit, camp or `say "/camp"` claim sent; waits for the rest update | — | No | [Host step][outcome-step] |
+| `goto` (completion) | `interrupted`, with `reason` `dead` | Death while the session is still ready; waits for the rest update | — | No | [Host step][outcome-step] |
+| `goto` (completion) | `interrupted`, with `reason` `zone_entry`, `not_ready` (also a death once readiness is lost) | Zone entry, readiness loss, session end; `rest_update: null` at once | — | No | [Halt][outcome-halt] |
+| `goto` (completion) | `arrived` at once, `rest_update: null` | Already within tolerance at the claim: the accepted no-motion exception, no rest owed | — | No | [Dispatch][outcome-dispatch] |
 | `face` | `applied_local` / — | Heading applied, heading update queued | `controller_heading` / absent | No | [Dispatch][outcome-dispatch] |
 | `face` | `refused` / `moving` | A `goto` or `move_for` is running | — | No | [Dispatch][outcome-dispatch] |
 | `face` | `refused` / `entity_not_received` | `entity_id` not in the roster | — | No | [Dispatch][outcome-dispatch] |
 | `face` | `refused` / `invalid_operation` | Not exactly one of `heading`, `entity_id`; out of range; unknown field | — | No | [Admission][outcome-validate] |
 | `face` (completion) | `heading_sent`, with `heading`, `update` | The owned heading update is in the packet trace | — | No | [Face][outcome-face], [heading send][outcome-heading-send] |
 | `face` (completion) | `superseded`, with `by` | A newer face, or movement starting while the update waits | — | No | [Face][outcome-face] |
-| `face` (completion) | `interrupted`, with `reason` `correction_pending` | Unsent 2 s after the claim (an unadopted correction holds it) | — | No | [Face][outcome-face] |
-| `face` (completion) | `interrupted`, with `reason` `not_ready`, `zone_entry` or `dead` | Readiness loss, zone entry or death while unsent | — | No | [Halt][outcome-halt] |
+| `face` (completion) | `interrupted`, with `reason` `correction_pending` | Queued 2 s in total behind an unadopted correction | — | No | [Face][outcome-face] |
+| `face` (completion) | `interrupted`, with `reason` `held_beyond_10000_ms` | Queued 10 s behind a stop flush or an airborne body | — | No | [Face][outcome-face] |
+| `face` (completion) | `interrupted`, with `reason` `zone_entry` | Zone entry cleared it unsent | — | No | [Face][outcome-face] |
+| `face` (completion) | `interrupted`, with `reason` `update_not_recorded` | Taken by the network owner, no packet in the trace within 1 s | — | No | [Face][outcome-face] |
+| `face` (completion) | `interrupted`, with `reason` `not_ready` or `dead` | Readiness loss, session end or death while unsent | — | No | [Halt][outcome-halt] |
 | `jump` | `applied_local` / — | Jump set for the next physics step | `controller_jump` / absent | No | [Dispatch][outcome-dispatch] |
 | `jump` | `refused` / `stand_before_moving` | Sitting or no controller body | — | No | [Dispatch][outcome-dispatch] |
 | `jump` | `refused` / `in_water` | Body in water | — | No | [Dispatch][outcome-dispatch] |
@@ -616,38 +676,38 @@ HTTP errors without a new receipt are listed under [HTTP control](#http-control)
 | `busy_same_kind` | Outstanding target, ordinary say, or tell of the same kind |
 | `lifecycle_pending` | Lifecycle live, except stop, attack-off, and the camp toggle |
 
-[outcome-dispatch]: ../crates/eqoxide-headless/src/runtime.rs#L805
-[outcome-entity]: ../crates/eqoxide-headless/src/runtime.rs#L1371
+[outcome-dispatch]: ../crates/eqoxide-headless/src/runtime.rs#L911
+[outcome-entity]: ../crates/eqoxide-headless/src/runtime.rs#L1481
 [outcome-target]: ../crates/eqoxide-net/src/action_loop.rs#L2375
 [outcome-attack]: ../crates/eqoxide-command/src/combat.rs#L359
-[outcome-off]: ../crates/eqoxide-headless/src/runtime.rs#L449
+[outcome-off]: ../crates/eqoxide-headless/src/runtime.rs#L529
 [outcome-camp-toggle]: ../crates/eqoxide-command/src/lifecycle.rs#L21
 [outcome-camp]: ../crates/eqoxide-net/src/gameplay.rs#L258
 [outcome-camp-tracker]: ../crates/eqoxide-command/src/actions.rs#L286
-[outcome-end]: ../crates/eqoxide-headless/src/runtime.rs#L436
+[outcome-end]: ../crates/eqoxide-headless/src/runtime.rs#L512
 [outcome-loot-reply]: ../crates/eqoxide-net/src/packet_handler.rs#L3310
 [outcome-loot-drain]: ../crates/eqoxide-net/src/gameplay.rs#L356
 [outcome-expire]: ../crates/eqoxide-command/src/actions.rs#L313
 [outcome-shop]: ../crates/eqoxide-net/src/action_loop.rs#L2870
 [outcome-open]: ../crates/eqoxide-net/src/action_loop.rs#L1158
-[outcome-await]: ../crates/eqoxide-headless/src/runtime.rs#L1400
+[outcome-await]: ../crates/eqoxide-headless/src/runtime.rs#L1510
 [outcome-buy]: ../crates/eqoxide-net/src/action_loop.rs#L1016
 [outcome-move]: ../crates/eqoxide-net/src/action_loop.rs#L3105
 [outcome-sell]: ../crates/eqoxide-net/src/action_loop.rs#L1316
 [outcome-shop-end]: ../crates/eqoxide-net/src/action_loop.rs#L1389
 [outcome-sell-expire]: ../crates/eqoxide-net/src/action_loop.rs#L1288
-[outcome-poll]: ../crates/eqoxide-headless/src/control.rs#L683
+[outcome-poll]: ../crates/eqoxide-headless/src/control.rs#L696
 [outcome-fence]: ../crates/eqoxide-headless/src/control.rs#L545
-[outcome-retire]: ../crates/eqoxide-headless/src/control.rs#L938
-[outcome-admission]: ../crates/eqoxide-headless/src/control.rs#L1252
-[outcome-step]: ../crates/eqoxide-headless/src/runtime.rs#L501
-[outcome-supersede]: ../crates/eqoxide-headless/src/runtime.rs#L390
-[outcome-halt]: ../crates/eqoxide-headless/src/runtime.rs#L470
-[outcome-goto]: ../crates/eqoxide-headless/src/runtime.rs#L151
+[outcome-retire]: ../crates/eqoxide-headless/src/control.rs#L951
+[outcome-admission]: ../crates/eqoxide-headless/src/control.rs#L1265
+[outcome-step]: ../crates/eqoxide-headless/src/runtime.rs#L590
+[outcome-supersede]: ../crates/eqoxide-headless/src/runtime.rs#L442
+[outcome-halt]: ../crates/eqoxide-headless/src/runtime.rs#L550
+[outcome-goto]: ../crates/eqoxide-headless/src/runtime.rs#L162
 [outcome-validate]: ../crates/eqoxide-headless/src/control.rs#L181
-[outcome-face]: ../crates/eqoxide-headless/src/runtime.rs#L359
+[outcome-face]: ../crates/eqoxide-headless/src/runtime.rs#L390
 [outcome-heading-send]: ../crates/eqoxide-net/src/action_loop.rs#L3696
-[outcome-tracker]: ../crates/eqoxide-headless/src/runtime.rs#L750
+[outcome-tracker]: ../crates/eqoxide-headless/src/runtime.rs#L856
 
 ### Known windows
 
@@ -716,8 +776,12 @@ HTTP errors without a new receipt are listed under [HTTP control](#http-control)
 - **A goto that is already within tolerance can supersede a running motion.** It completes at
   once with `rest_update: null`; the stop flush that follows belongs to the superseded command,
   whose completion (`superseded`) does not name it either.
-- **A jump sends two rest updates**, at its apex and on landing: the stop flush decides rest per
-  physics step, and the apex step barely moves. Neither is owned by a command.
+- **A drop deeper than the controller's ground probe** (about 199 units) reads to the controller as
+  no floor. It keeps the body at the edge instead of walking it off, and a goto there ends
+  `blocked`.
+- **A goto that ends while already at rest sends one extra rest.** Its stop flush owed none (the
+  rest went out when the body stopped, during the goto), so the end asks for one more. The
+  completion names only that one. The census `goto blocked` phase shows both.
 - **`face` and `moving`** are decided at dispatch, against the host's running motion, so a
   `face` admitted while a goto runs is refused, and one admitted just after a goto ended is not.
   A face right after a goto waits behind that goto's stop flush.
@@ -791,15 +855,20 @@ drained commands for a tick waits for the next 20 ms step, so it can take two st
 The rest decision is made per physics step, not per network tick. A step that covers at most
 0.01 units is at rest; one over 0.1 units is motion that makes the next stop immediate. Rest updates
 for a creep or a turn in place come no closer than 280 ms apart. While a server correction
-is waiting for the controller to apply it, no rest update is sent. The graphical client does not
-publish the step signal and keeps the plain cadence.
+is waiting for the controller to apply it, no rest update is sent. While the body is airborne
+(the controller's airborne tracking: a jump, an auto-hop or a fall, not swimming, climbing or
+levitating) no rest update is sent either; it goes out on the first resting step after the
+landing ([No rest update in mid-air](#no-rest-update-in-mid-air)). The graphical client does not
+publish the step signal or the airborne flag, and keeps the plain cadence.
 
 A `face` command's heading update (reason `heading`) is the one update outside that spacing. It
 goes out on the next network tick, owned by the face, unless the last update said moving or the
 body moved since (the stop flush goes first, so a heading never stands in for another command's
-stop), and not while a correction is unadopted. It replaces a rest that only a drift or the turn
-itself made due: it is the same zero-delta, animation-0 update at the same position. A `goto` owns
-its moving updates and the rest at its end, as `move_for` does. `self.motion_active` is true while
+stop), and not while the body is airborne or a correction is unadopted. It replaces a rest that
+only a drift or the turn itself made due: it is the same zero-delta, animation-0 update at the same
+position. A `goto` owns its moving updates and the rest at its end, as `move_for` does. When a goto
+ends with no rest owed by the flush, it asks for one rest, sent on the next network tick on the
+same terms as any rest, and owned by the goto. `self.motion_active` is true while
 a `move_for` or a `goto` runs.
 
 `self.last_position_send` is the last update the client attempted, or null before the first:

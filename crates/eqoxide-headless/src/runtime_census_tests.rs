@@ -554,6 +554,15 @@ impl Census {
         panic!("{id} did not complete in {limit} ticks: {:?}", self.host.control.command(id));
     }
 
+    /// The one owned rest row of `id`.
+    fn rest_row(&self, id: &str) -> Value {
+        let rows: Vec<Value> = self.trace.page(0, 2000, Some("OP_CLIENT_UPDATE"), Some(id)).packets.iter()
+            .map(|p| serde_json::to_value(p).unwrap())
+            .filter(|row| row["fields"]["reason"] == "rest").collect();
+        assert_eq!(rows.len(), 1, "{id}: {rows:?}");
+        rows[0].clone()
+    }
+
     /// The trace row a completion's `rest_update` or `update` names: it must be the owned
     /// `OP_CLIENT_UPDATE` with that wire sequence and the given reason.
     fn assert_names_row(&self, id: &str, update: &Value, reason: &str) {
@@ -580,8 +589,8 @@ async fn census_goto_face_jump_when_drains_resume_after_geometry() {
 
 /// central-6ly1.4's wire, phase by phase. A goto sends moving updates on the way and exactly one
 /// rest at its end, owned by it and named by its completion; already within tolerance it sends
-/// nothing; a face sends one heading update; a jump sends moving updates and two rests (apex and
-/// landing).
+/// nothing; a face sends one heading update; a jump sends moving updates and one rest, on
+/// landing; a stop or goto end in mid-air sends its rest on landing.
 async fn goto_face_jump_session(resume: Resume) {
     println!("census ordering: {resume:?}");
     let mut s = Census::new(resume).await;
@@ -602,7 +611,9 @@ async fn goto_face_jump_session(resume: Resume) {
     let done = s.until_completed("goto-blocked", 400).await;
     assert_eq!(done["result"], "blocked", "{done}");
     s.assert_names_row("goto-blocked", &done["rest_update"], "rest");
-    assert_eq!(exact(&s.phase("goto blocked")), expect(&[("OP_CLIENT_UPDATE rest (goto-blocked)", 1)]));
+    // Two rests: the stop flush's when the body came to rest at the wall, during the goto, and the
+    // one the goto's end asks for, which its completion names (never a row from before the end).
+    assert_eq!(exact(&s.phase("goto blocked")), expect(&[("OP_CLIENT_UPDATE rest (goto-blocked)", 2)]));
 
     s.put("goto-timeout", json!({"kind":"goto","x":80.0,"y":0.0,"timeout_ms":300})).await;
     let done = s.until_completed("goto-timeout", 100).await;
@@ -636,8 +647,92 @@ async fn goto_face_jump_session(resume: Resume) {
     s.put("jump", json!({"kind":"jump"})).await;
     s.ticks(60).await;
     assert_eq!(s.host.control.command("jump").unwrap().status, Status::AppliedLocal);
-    // The existing stop flush decides rest per physics step, so the step at the jump's apex,
-    // which barely moves, reads as a stop: one rest there and one on landing. Neither is owned:
-    // a jump is not a motion command.
-    assert_eq!(exact(&s.phase("jump")), expect(&[(UNATTRIBUTED_REST, 2)]));
+    // No rest in mid-air: the apex step barely moves, but the body is airborne, so the only rest
+    // is the landing's. It is not owned: a jump is not a motion command.
+    let jumped = s.phase("jump");
+    assert!(count(&jumped, MOVING) >= 1, "the arc is streamed as moving: {jumped:?}");
+    assert_eq!(exact(&jumped), expect(&[(UNATTRIBUTED_REST, 1)]));
+
+    // A stop in mid-air: the move's rest waits for the landing.
+    s.put("air-walk", json!({"kind":"move_for","east":-1.0,"north":0.0,"duration_ms":2000})).await;
+    s.ticks(10).await;
+    s.put("air-jump", json!({"kind":"jump"})).await;
+    s.ticks(6).await;
+    assert!(s.host.body.as_ref().unwrap().airborne_start_z().is_some(), "premise: in the air");
+    s.put("air-stop", json!({"kind":"stop"})).await;
+    let done = s.until_completed("air-walk", 10).await;
+    assert_eq!(done["result"], "stopped", "{done}");
+    s.ticks(40).await;
+    let rest = s.rest_row("air-walk");
+    assert!(rest["fields"]["position"][2].as_f64().unwrap() < 3.2, "sent on the ground: {rest}");
+    let stopped = s.phase("stop while airborne");
+    assert!(count(&stopped, MOVING) >= 1, "{stopped:?}");
+    assert_eq!(exact(&stopped), expect(&[("OP_CLIENT_UPDATE rest (air-walk)", 1)]));
+
+    // A goto that ends in mid-air names the landing's rest.
+    s.put("air-jump2", json!({"kind":"jump"})).await;
+    s.ticks(3).await;
+    let here = s.host.body.as_ref().unwrap().pos;
+    s.put("air-goto", json!({"kind":"goto","x":here[0] - 40.0,"y":here[1],"timeout_ms":100})).await;
+    let done = s.until_completed("air-goto", 100).await;
+    assert_eq!(done["result"], "timeout", "{done}");
+    s.assert_names_row("air-goto", &done["rest_update"], "rest");
+    let n = done["rest_update"]["n"].as_u64().unwrap();
+    let row = serde_json::to_value(&s.trace.page(n - 1, 1, None, None).packets[0]).unwrap();
+    assert!(row["fields"]["position"][2].as_f64().unwrap() < 3.2, "the landing's rest: {row}");
+    assert_eq!(exact(&s.phase("goto ends while airborne")), expect(&[("OP_CLIENT_UPDATE rest (air-goto)", 1)]));
+
+    // A stop and a new goto in the same tick: the new motion supersedes the stop's rest, which
+    // never goes out; the first goto says so.
+    s.put("walk-a", json!({"kind":"goto","x":40.0,"y":0.0,"timeout_ms":10_000})).await;
+    s.ticks(15).await;
+    s.put("stop-a", json!({"kind":"stop"})).await;
+    s.put("walk-b", json!({"kind":"goto","x":40.0,"y":10.0,"timeout_ms":10_000})).await;
+    let done = s.until_completed("walk-a", 5).await;
+    assert_eq!((&done["result"], &done["by"], &done["rest_update"], &done["rest_update_missing"], &done["superseded_by"]),
+        (&json!("stopped"), &json!("stop-a"), &Value::Null, &json!("superseded"), &json!("walk-b")), "{done}");
+    let done = s.until_completed("walk-b", 300).await;
+    assert_eq!(done["result"], "arrived", "{done}");
+    s.assert_names_row("walk-b", &done["rest_update"], "rest");
+    assert_eq!(exact(&s.phase("stop then goto in one tick")), expect(&[("OP_CLIENT_UPDATE rest (walk-b)", 1)]));
+
+    // Death during a goto while the session stays ready: the goto's stop goes out and is named.
+    s.put("doomed", json!({"kind":"goto","x":0.0,"y":40.0,"timeout_ms":10_000})).await;
+    s.ticks(15).await;
+    s.gs.player_dead_since = Some(Instant::now());
+    s.gs.cur_hp = 0;
+    let done = s.until_completed("doomed", 60).await;
+    assert_eq!((&done["result"], &done["reason"]), (&json!("interrupted"), &json!("dead")), "{done}");
+    s.assert_names_row("doomed", &done["rest_update"], "rest");
+    assert_eq!(exact(&s.phase("goto death")), expect(&[("OP_CLIENT_UPDATE rest (doomed)", 1)]));
+}
+
+/// Dry floor at z 0 to east 20, then a pool: floor −40 with water up to −1.
+fn pool() -> eqoxide_zone_geometry::collision::Collision {
+    use eqoxide_zone_geometry::collision::{Collision, ServerTriangle};
+    let quad = |a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]| [ServerTriangle([a, b, c]), ServerTriangle([a, c, d])];
+    let mut triangles = Vec::new();
+    triangles.extend(quad([-100.0, -100.0, 0.0], [20.0, -100.0, 0.0], [20.0, 100.0, 0.0], [-100.0, 100.0, 0.0]));
+    triangles.extend(quad([20.0, -100.0, -40.0], [100.0, -100.0, -40.0], [100.0, 100.0, -40.0], [20.0, 100.0, -40.0]));
+    let mut col = Collision::from_server_triangles(triangles, 32.0).unwrap();
+    col.set_water(Some(Arc::new(eqoxide_core::region_map::RegionMap::water_slab(-40.0, -1.0))));
+    col
+}
+
+/// Opus finding 4: a goto that ends while swimming still sends its rest (a swimmer is not
+/// airborne) and names it.
+#[tokio::test]
+async fn census_goto_ending_in_water_names_its_rest() {
+    let mut s = Census::new(Resume::AfterGeometry).await;
+    s.map = pool;
+    s.enter_zone("qeynos2").await;
+    s.ticks(5).await;
+    s.put("swim", json!({"kind":"goto","x":40.0,"y":0.0,"timeout_ms":10_000})).await;
+    let done = s.until_completed("swim", 300).await;
+    assert_eq!(done["result"], "arrived", "{done}");
+    let body = s.host.body.as_ref().unwrap();
+    assert!(body.in_water && body.airborne_start_z().is_none(), "ended swimming: {:?}", body.pos);
+    s.assert_names_row("swim", &done["rest_update"], "rest");
+    let swam = s.phase("goto in water");
+    assert_eq!(exact(&swam), expect(&[("OP_CLIENT_UPDATE rest (swim)", 1)]), "{swam:?}");
 }

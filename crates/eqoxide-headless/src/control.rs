@@ -599,11 +599,24 @@ impl Control {
 
     /// Close admission and settle live receipts after the network session ends.
     pub fn end_session(&self, reason: &'static str) {
-        let _mutation = self.mutation();
-        let mut journal = self.journal();
-        journal.ready = false;
-        journal.closed = true;
-        drop(self.fence(journal, reason, |_| true));
+        {
+            let _mutation = self.mutation();
+            let mut journal = self.journal();
+            journal.ready = false;
+            journal.closed = true;
+            drop(self.fence(journal, reason, |_| true));
+        }
+        // The host writes its own completions first (`Host::complete_owing`); anything it lost
+        // track of still completes, so no receipt owes past the session (design A2.6).
+        let owing: Vec<String> = {
+            let journal = self.journal();
+            let mut ids: Vec<_> = journal.owing.iter().cloned().collect();
+            ids.sort_unstable();
+            ids
+        };
+        for id in owing {
+            let _ = self.complete(&id, json!({"result":"interrupted","reason":reason}));
+        }
     }
 
     #[cfg(test)]
